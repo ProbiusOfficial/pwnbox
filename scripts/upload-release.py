@@ -15,6 +15,7 @@ token 从环境变量 GITHUB_TOKEN / GH_TOKEN 读，或用 --token-file 指向�
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -108,6 +109,25 @@ def existing_assets(s, rel):
     return {a["name"]: a for a in r.json()}
 
 
+def sha_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for c in iter(lambda: f.read(8 << 20), b""):
+            h.update(c)
+    return h.hexdigest()
+
+
+# 只比大小是会漏的：改几个字节但总长不变的 manifest/SHA256SUMS 会被误判为"已存在"，
+# 于是新清单永远传不上去。有 digest 就按哈希比。
+def same_content(asset, path):
+    if asset["size"] != os.path.getsize(path):
+        return False
+    digest = (asset.get("digest") or "")
+    if not digest.startswith("sha256:"):
+        return True
+    return digest.split(":", 1)[1].lower() == sha_file(path)
+
+
 def upload(s, rel, path, name):
     size = os.path.getsize(path)
     url = rel["upload_url"].split("{")[0]
@@ -170,8 +190,8 @@ def main():
     for p, name in todo:
         full = os.path.join(ROOT, p)
         size = os.path.getsize(full)
-        if name in have and have[name]["size"] == size:
-            print(f"  跳过（已存在且大小一致）  {name}")
+        if name in have and same_content(have[name], full):
+            print(f"  跳过（远端内容已一致）    {name}")
             skip += 1
             continue
         if name in have:
