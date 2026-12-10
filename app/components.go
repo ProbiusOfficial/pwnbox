@@ -801,21 +801,28 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 	}
 
-	// 文件都已就位，按清单核对一遍再登记，状态立刻能变绿
+	// 文件都已就位，按清单核对一遍再登记，状态立刻能变绿。
+	// 核对不上的要说明原因——否则用户只看到「未安装」，不知道缺什么。
 	if m, err := loadManifest(); err == nil {
 		a.emitComp("bundle", "install", 75, "核对文件")
+		var incomplete []string
 		for i := range m.Components {
 			c := &m.Components[i]
 			if c.Kind != "zip" {
 				continue
 			}
-			if ok, _ := localFilesPresent(c); !ok {
+			ok, why := localFilesPresent(c)
+			if !ok {
+				incomplete = append(incomplete, fmt.Sprintf("%s（%s）", c.ID, why))
 				continue
 			}
 			_ = saveComponentRecord(componentRecord{
 				ID: c.ID, Version: c.Version, Sha256: c.Sha256,
 				Installed: time.Now().Format(time.RFC3339),
 			})
+		}
+		if len(incomplete) > 0 {
+			notes = append(notes, "导入后仍不完整："+strings.Join(incomplete, "、"))
 		}
 	}
 
