@@ -9,9 +9,16 @@
 
 和 make-release.py 的区别：那个是给 Release 用的分组件资产，
 这个是给「整台机器搬过去」用的单文件合并包。
+
+**内容一律从 dist/components 里的组件 zip 复制**，不从 dist/pwnbox-sandbox
+的源目录猜文件名——两处命名并不完全相同（源目录里是 vmlinuz-6.12-lts.info，
+清单要的是 kernels/vmlinuz-6.12-lts.info），照源目录拼路径会静默漏文件。
 """
 
 import argparse
+import glob
+import hashlib
+import json
 import os
 import sys
 import time
@@ -20,10 +27,11 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "dist", "pwnbox-sandbox")
 ASSETS = os.path.join(SRC, "assets")
+COMPONENTS = os.path.join(ROOT, "dist", "components")
 
-# 大文件不再压缩：镜像 tar 内部已经是打包好的层，压不动多少，还慢
-STORE_THRESHOLD = 64 << 20
+STORE_THRESHOLD = 64 << 20  # 大文件不再压缩：tar 压不动多少，还慢
 CHUNK = 8 << 20
+FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
 
 def human(n):
@@ -34,14 +42,36 @@ def human(n):
     return f"{n / (1 << 30):.2f} GB"
 
 
-def add_file(zf, src, arc, stored=False):
-    """把一个文件写进 zip，返回字节数。"""
-    mode = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
-    info = zipfile.ZipInfo(arc, date_time=(1980, 1, 1, 0, 0, 0))
-    info.compress_type = mode
+def entry(name, stored):
+    info = zipfile.ZipInfo(name, date_time=FIXED_TIME)
+    info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
     info.external_attr = 0o644 << 16
+    return info
+
+
+def add_zip_entries(zf, src_zip):
+    """把组件 zip 里的条目原样搬过来，返回 (条目数, 原始字节数)。"""
+    count = 0
+    total = 0
+    with zipfile.ZipFile(src_zip) as zin:
+        for info in zin.infolist():
+            if info.is_dir():
+                continue
+            out = entry(info.filename, info.file_size > STORE_THRESHOLD)
+            with zin.open(info) as fin, zf.open(out, "w") as fout:
+                while True:
+                    chunk = fin.read(CHUNK)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+            count += 1
+            total += info.file_size
+    return count, total
+
+
+def add_file(zf, src, arc, stored=False):
     size = os.path.getsize(src)
-    with open(src, "rb") as fin, zf.open(info, "w") as fout:
+    with open(src, "rb") as fin, zf.open(entry(arc, stored), "w") as fout:
         while True:
             chunk = fin.read(CHUNK)
             if not chunk:
@@ -50,17 +80,17 @@ def add_file(zf, src, arc, stored=False):
     return size
 
 
-def add_tree(zf, base, arcbase):
-    count = 0
-    for dirpath, _, files in os.walk(base):
-        for name in sorted(files):
-            src = os.path.join(dirpath, name)
-            rel = os.path.relpath(src, base).replace("\\", "/")
-            arc = f"{arcbase}/{rel}"
-            stored = os.path.getsize(src) > STORE_THRESHOLD
-            add_file(zf, src, arc, stored)
-            count += 1
-    return count
+def find_component(prefix):
+    hits = sorted(glob.glob(os.path.join(COMPONENTS, f"pwnbox-{prefix}-*.zip")))
+    return hits[-1] if hits else ""
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(CHUNK), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def main():
@@ -70,9 +100,11 @@ def main():
     ap.add_argument("--out", default="", help="输出路径，默认 dist/pwnbox-offline-<ver>-win64.zip")
     args = ap.parse_args()
 
-    for need in ("qemu", "assets"):
-        if not os.path.isdir(os.path.join(SRC, need)):
-            sys.exit(f"缺少源目录：{os.path.join(SRC, need)}（先跑一次 make-package.py）")
+    manifest_path = os.path.join(COMPONENTS, "manifest.json")
+    if not os.path.exists(manifest_path):
+        sys.exit("缺少 dist/components/manifest.json，先跑 make-release.py")
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = json.load(f)
 
     out = args.out or os.path.join(
         ROOT, "dist", f"pwnbox-offline-{args.version}-win64{'-noimage' if args.no_image else ''}.zip")
@@ -81,69 +113,45 @@ def main():
 
     total = 0
     with zipfile.ZipFile(out, "w") as zf:
-        # 1. 运行时放根目录，导入时会自动挪进安装目录
-        rt = os.path.join(SRC, "runtime_windows_amd64.exe")
-        if os.path.exists(rt):
-            n = add_file(zf, rt, "runtime_windows_amd64.exe")
-            total += n
-            print(f"  运行时        {human(n):>10}")
-        else:
-            print("  运行时        跳过（源目录里没有）")
+        for prefix, label in (("runtime", "运行时"), ("qemu", "QEMU"), ("kernel", "内核与 initramfs")):
+            zp = find_component(prefix)
+            if not zp:
+                sys.exit(f"缺少组件包 {prefix}，先跑 make-release.py")
+            n, size = add_zip_entries(zf, zp)
+            total += size
+            print(f"  {label:<12}{human(size):>10}  （{n} 个文件，来自 {os.path.basename(zp)}）")
 
-        # 2. QEMU 整棵树
-        n = add_tree(zf, os.path.join(SRC, "qemu"), "qemu")
-        qsize = sum(os.path.getsize(os.path.join(d, f))
-                    for d, _, fs in os.walk(os.path.join(SRC, "qemu")) for f in fs)
-        total += qsize
-        print(f"  QEMU          {human(qsize):>10}  （{n} 个文件）")
-
-        # 3. 内核：文件名要改成程序认的目录结构
-        img = os.path.join(ASSETS, "initramfs-6.12-lts-amd64.img")
-        kv = os.path.join(ASSETS, "vmlinuz-6.12-lts-amd64")
-        if os.path.exists(img):
-            total += add_file(zf, img, "initramfs/initramfs-6.12-lts-amd64.img",
-                              os.path.getsize(img) > STORE_THRESHOLD)
-            bv = img + ".build-version"
-            if os.path.exists(bv):
-                add_file(zf, bv, "initramfs/initramfs-6.12-lts-amd64.img.build-version")
-        if os.path.exists(kv):
-            total += add_file(zf, kv, "kernels/vmlinuz-6.12-lts-amd64",
-                              os.path.getsize(kv) > STORE_THRESHOLD)
-            info = kv + ".info"
-            if os.path.exists(info):
-                add_file(zf, info, "kernels/vmlinuz-6.12-lts.info")
-        # kernels/current 决定默认内核，缺了程序不知道用哪个
-        cur = zipfile.ZipInfo("kernels/current", date_time=(1980, 1, 1, 0, 0, 0))
-        cur.compress_type = zipfile.ZIP_STORED
-        cur.external_attr = 0o644 << 16
-        zf.writestr(cur, "6.12-lts")
-        ksize = (os.path.getsize(img) if os.path.exists(img) else 0) + \
-                (os.path.getsize(kv) if os.path.exists(kv) else 0)
-        print(f"  内核与 initramfs {human(ksize):>10}")
-
-        # 4. 镜像：最大的一块，压不动，直接 store
         tar = os.path.join(ASSETS, "pwnbox-pwn-ubuntu24.oci.tar")
         if args.no_image:
-            print("  工具链镜像     跳过（--no-image）")
+            print("  工具链镜像      跳过（--no-image）")
         elif os.path.exists(tar):
-            total += add_file(zf, tar, "incoming/pwnbox-pwn-ubuntu24.oci.tar", stored=True)
+            # 落地名要和 image 组件的 files[0].path 一致
+            img = next((c for c in manifest["components"] if c["id"] == "image"), None)
+            arc = "incoming/" + (img["files"][0]["path"] if img else "pwnbox-pwn-ubuntu24.oci.tar")
+            total += add_file(zf, tar, arc, stored=True)
             print(f"  工具链镜像    {human(os.path.getsize(tar)):>10}")
-        else:
-            print("  工具链镜像     缺失，导入后仍要做题前补装")
+
+    # 自检：清单里每个 zip 组件要求的文件都必须在包里，少一个就报错
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+    missing = []
+    for comp in manifest["components"]:
+        if comp["kind"] != "zip":
+            continue
+        for f in comp["files"]:
+            if f["path"] not in names:
+                missing.append(f"{comp['id']}: {f['path']}")
+    if missing:
+        print("\n!! 离线包缺文件（清单要求但没打进包）：")
+        for m in missing:
+            print("   -", m)
+        sys.exit(1)
 
     size = os.path.getsize(out)
     print("-" * 46)
     print(f"原始合计 {human(total)} → 压缩后 {human(size)}，耗时 {time.time() - t0:.0f}s")
-    print(f"SHA256  {hash_sha256(out)}")
-
-
-def hash_sha256(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(CHUNK), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    print(f"条目 {len(names)} 个，清单要求的文件全部在内（自检通过）")
+    print(f"SHA256  {sha256(out)}")
 
 
 if __name__ == "__main__":
