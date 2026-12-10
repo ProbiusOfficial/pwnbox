@@ -134,6 +134,14 @@
           <div class="ai-rail" id="aiRail"><i class="pulse"></i><span>AI 接管已开放</span><span class="grow"></span><span>http://127.0.0.1:9222/raw</span></div>
           <div class="tabs" id="tabs" role="tablist"><button class="add" id="addTab" type="button" title="新增终端">+</button></div>
           <div class="stack" id="stack"><div class="drop-overlay" id="stackDrop"><span>放到当前目录</span></div></div>
+          <div class="boot-screen" id="bootScreen" hidden>
+            <div class="boot-card">
+              <i class="boot-spin"></i>
+              <b id="bootStageLabel">准备本地服务</b>
+              <span id="bootStageHint"></span>
+              <em id="bootStageSecs">0s</em>
+            </div>
+          </div>
         </div>
       </div>
     </div>

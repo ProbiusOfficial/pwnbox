@@ -456,3 +456,25 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
 .comp-row .comp-import:hover { color:var(--ink); border-color:var(--line-strong); }
 .comp-row .bar { flex:none; width:110px; height:4px; border-radius:999px; background:var(--surface-3); overflow:hidden; }
 .comp-row .bar > i { display:block; height:100%; width:0; background:var(--primary); transition:width .2s ease; }
+
+/* ---- 启动屏：向导收起后也要看得见在做什么 ---- */
+.ws-main { position:relative; }
+.boot-screen {
+  position:absolute; inset:0; z-index:30;
+  display:grid; place-items:center;
+  background:var(--surface);
+}
+.boot-screen[hidden] { display:none; }
+.boot-card {
+  display:flex; flex-direction:column; align-items:center; gap:9px;
+  max-width:360px; padding:24px 30px; text-align:center;
+}
+.boot-spin {
+  width:19px; height:19px; border-radius:50%;
+  border:2px solid var(--line-strong); border-top-color:var(--primary);
+  animation:bootspin .85s linear infinite;
+}
+@keyframes bootspin { to { transform:rotate(360deg); } }
+.boot-card b { font:14px/1.4 var(--font-serif); color:var(--ink); font-weight:400; }
+.boot-card span { font-size:11px; line-height:1.75; color:var(--muted); }
+.boot-card em { font:10px var(--font-mono); font-style:normal; color:var(--faint); letter-spacing:.04em; }

@@ -2141,6 +2141,7 @@ async function reconnect() {
       }
       if (typeof syncConnStatus === 'function') syncConnStatus();
     }
+    hideBootScreen();
     setStatus('已连接', 'ok', true);
     toast('已重新连接沙箱', 'ok');
   } catch (err) {
@@ -2154,22 +2155,53 @@ async function reconnect() {
 /* ---------- 首次启动的阶段显示 ---------- */
 
 const BOOT_STAGES = {
-  daemon: '准备本地服务',
-  vm: '启动虚拟机',
-  image: '解包工具链镜像（首次约 1 分钟）',
-  start: '启动做题容器',
-  ready: '就绪',
+  daemon: {
+    label: '准备本地服务', short: '准备本地服务',
+    hint: '启动本地服务进程',
+  },
+  vm: {
+    label: '启动虚拟机', short: '启动虚拟机',
+    hint: '分配内存、引导 Linux 内核',
+  },
+  image: {
+    label: '解包工具链镜像（首次约 1 分钟）', short: '解包工具链镜像',
+    hint: '把 545MB 镜像层写进虚拟机磁盘。只在首次启动或更换镜像时发生，之后秒开。',
+  },
+  start: {
+    label: '启动做题容器', short: '启动做题容器',
+    hint: '容器起来后终端就能用了',
+  },
+  ready: { label: '就绪', short: '就绪', hint: '' },
 };
 let bootStage = 'daemon';
 
-// 阶段文案同时写进状态栏和还没收起的向导卡片：卡片挡着时也能看见"在动"
+// 阶段文案同时写进状态栏、主屏和还没收起的向导卡片：
+// 向导一收起，前面只剩一个转圈的"连接中 15s"，看不出到底卡在哪。
 function paintBoot(secs) {
-  const label = BOOT_STAGES[bootStage] || bootStage;
-  setStatus(`连接中… ${secs}s`, 'busy', true);
+  const stage = BOOT_STAGES[bootStage] || { label: bootStage, short: bootStage, hint: '' };
+  setStatus(`连接中 · ${stage.short} ${secs}s`, 'busy', true);
+
+  const screen = $('#bootScreen');
+  if (screen) {
+    screen.hidden = false;
+    const label = $('#bootStageLabel');
+    if (label) label.textContent = stage.label;
+    const hint = $('#bootStageHint');
+    if (hint) hint.textContent = stage.hint || '';
+    const sec = $('#bootStageSecs');
+    if (sec) sec.textContent = `已用 ${secs}s`;
+  }
+
   const card = $('#setupWizard');
-  if (!card || card.hidden) return;
-  const msg = $('#setupMsg');
-  if (msg) msg.textContent = `正在启动沙箱：${label} · 已用 ${secs}s`;
+  if (card && !card.hidden) {
+    const msg = $('#setupMsg');
+    if (msg) msg.textContent = `正在启动沙箱：${stage.label} · 已用 ${secs}s`;
+  }
+}
+
+function hideBootScreen() {
+  const screen = $('#bootScreen');
+  if (screen) screen.hidden = true;
 }
 
 window.runtime.EventsOn('pwnbox:boot', (p) => {
@@ -2221,6 +2253,7 @@ async function boot() {
     if (!panes.length) await createTerminal('shell', WORKSPACE);
     refreshSettings();
   } catch (err) {
+    hideBootScreen();
     setStatus('启动失败', 'error', true);
     $('#setupWizard').hidden = true;
     showBootError(err);
@@ -2555,7 +2588,7 @@ function syncComponentsNext() {
   const hint = $('#compHint');
   if (hint) {
     hint.textContent = ready
-      ? '必需组件已就绪，可以进入沙箱；镜像缺失时做题容器会起不来。'
+      ? '必需组件已就绪。首次进入沙箱要把镜像写进虚拟机磁盘，约 1 分钟，之后秒开。'
       : '运行时与虚拟机体必须先就绪才能启动沙箱；工具链镜像可以稍后再下。';
   }
 }
