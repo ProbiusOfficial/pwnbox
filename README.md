@@ -9,7 +9,15 @@
 **无需安装 Docker，无需配置 WSL2 / Hyper-V。** 内置 QEMU 与真实 Linux 内核，将目录拷进 U 盘即可在任意 Windows 机器上双击做题，专为 PWN 入门教学与统一环境分发设计。
 
 - 源码与问题反馈：<https://github.com/ProbiusOfficial/pwnbox>
-- 快速跳转：[界面与功能](#界面与功能) · [内置工具链](#内置工具链) · [为什么选择 pwnbox](#为什么选择-pwnbox) · [快速开始](#快速开始) · [仓库结构](#仓库结构) · [相关文档](#相关文档)
+- 快速跳转：[界面与功能](#界面与功能) · [内置工具链](#内置工具链) · [为什么选择 pwnbox](#为什么选择-pwnbox) · [快速开始](#快速开始) · [离线与便携](#离线与便携) · [仓库结构](#仓库结构) · [相关文档](#相关文档)
+
+<details open>
+<summary><b>赞助支持</b>（如果 pwnbox 对你的学习或教学有帮助，欢迎请作者喝杯咖啡）</summary>
+<p align="center">
+  <img src="app/frontend/src/assets/images/sponsor.png" width="160" alt="支付宝赞助" /><br/>
+  <sub>支付宝 · 赞助</sub>
+</p>
+</details>
 
 ---
 
@@ -105,7 +113,7 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 
 1. 下载 `pwnbox.exe` —— **约 13 MB**
    —— <https://github.com/ProbiusOfficial/pwnbox/releases/latest>
-2. 双击运行，向导里选安装位置 → 「下一步」
+2. 双击运行，向导里选安装位置 → 「下一步（在线下载组件）」
 3. 向导会列出所需的四个组件，点「下载」即可：
 
    | 组件 | 体积 | 说明 |
@@ -121,14 +129,14 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 > `pwnbox-<组件>-<版本>.zip` 选进去即可，和在线下载装出来的结果一样。
 > 也可以点「导入离线包」，一次性导入别人用「导出离线包」打出来的整合包。
 
-之后的小更新完全不用重新下载这些：**设置 → 更新 → 检查更新**，改界面的改动走差分补丁，
+之后的小更新无需重下这些组件：**设置 → 更新 → 检查更新**，日常界面与交互改动走差分补丁，
 通常 **1 MB 以内**，装完自动重启。
 
 > 安装目录请避开网盘同步目录（OneDrive / 坚果云等），否则每次启动都会触发大文件同步。
 
 ### 方式二：全量安装器（没网 / 要装到自选目录）
 
-1. 下载 `pwnbox-full-setup-0.1.1-win64.exe`（约 152 MB）—— 自带运行时、QEMU 与内核
+1. 从 [Releases](https://github.com/ProbiusOfficial/pwnbox/releases/latest) 下载 `pwnbox-full-setup-<版本>-win64.exe`（约 152 MB）—— 自带运行时、QEMU 与内核
 2. 双击 → 选安装位置 → 「开始安装」
 3. 镜像仍需单独准备（见下方），装完导入一次即可
 
@@ -143,7 +151,7 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 镜像约 546 MB，三种拿到它的方式：
 
 - 应用内「设置 → 更新 → 工具链镜像 → 下载」
-- 已有的 `.oci.tar` 直接拖进「镜像」页，或用「导入离线包」
+- 已有的 `.oci.tar` 可在「镜像」页点「导入离线包」（或在向导 / 设置页单行点「导入」）选择导入
 - 夸克网盘 <https://pan.quark.cn/s/aa30d0a30ee5>
 
 镜像校验（不一致就是没下完整）：
@@ -164,8 +172,8 @@ SHA256  d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502
 
 ## 校验
 
-`dist/SHA256SUMS.txt` 里是每个产物的哈希（全量安装器、镜像、组件包）。
-Release 页面也会贴上当次发布的哈希，下载后建议核一次：
+Release 页面附有 `SHA256SUMS.txt`（本地构建时生成于 `dist/SHA256SUMS.txt`），
+包含主程序、全量安装器、镜像与各组件包的哈希，下载后建议核验一次：
 
 ```powershell
 Get-FileHash .\pwnbox.exe -Algorithm SHA256
