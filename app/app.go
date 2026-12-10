@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -70,6 +71,9 @@ type App struct {
 
 	daemonMu sync.Mutex
 	daemonAt time.Time
+
+	// updating 防止连续点击/双实例把同一批文件替换两次
+	updating atomic.Bool
 
 	rawMu     sync.Mutex
 	rawServer *http.Server
@@ -136,6 +140,8 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	// 上一轮更新留下的 .old / .update 只能等旧进程退出后才删得掉
+	cleanupUpdateLeftovers()
 	if saved := strings.TrimSpace(readImagePreference()); saved != "" {
 		a.image = saved
 	}

@@ -34,8 +34,11 @@ go run ./cmd/embedcompress -in embed/guest_agent_linux_amd64 -out embed/guest_ag
 
 ```bash
 cd app
-wails build -clean -s -o pwnbox.exe
+wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.1.1"
 ```
+
+版本号**必须**从命令行注入 `-ldflags "-X main.appVersion=<ver>"`。源码里的默认值是
+`0.1.0-dev`，带 `-dev` 后缀的构建会被更新检查判定为开发版，不要用它发版。
 
 `-s` 跳过前端构建（前端没有构建流程）。**必须用 `wails build`**，
 直接 `go build` 出来的二进制启动会弹
@@ -124,7 +127,7 @@ pwnbox-sandbox/
 **打单文件安装器**（不含 545 MB 镜像）：
 
 ```bash
-python scripts/make-installer.py           # → dist/pwnbox-setup-0.1.0-win64.exe
+python scripts/make-installer.py           # → dist/pwnbox-full-setup-0.1.1-win64.exe
 ```
 
 **打学员分发包 zip**：
@@ -156,4 +159,69 @@ curl -X POST -H "Authorization: Bearer <token>" \
 # 容器里工具链完整
 python3 -c "import pwn; print(pwn.__version__)"
 gdb -q -batch -ex "pi print('pwndbg ok')"
+```
+
+## 7. 发版：主程序与组件分开
+
+分发结构是「一个主程序 + 四个独立组件」，不再用一个 685 MB 的包：
+
+| 资产 | 体积 | 变动频率 | 装到哪 |
+|---|---|---|---|
+| `pwnbox.exe` | 13 MB | 每次改动 | 安装目录 |
+| `pwnbox-runtime-<v>-win64.zip` | 16 MB | 偶尔 | 安装目录 |
+| `pwnbox-qemu-<v>-win64.zip` | 63 MB | 极少 | `data/qemu` |
+| `pwnbox-kernel-<v>.zip` | 55 MB | 极少 | `data/initramfs` `data/kernels` |
+| `pwnbox-pwn-ubuntu24.oci.tar` | 546 MB | 换环境时 | `data/incoming` 后导入 |
+| `manifest.json` | 几 KB | 每次 | — |
+
+**版本解耦**：`scripts/components.json` 维护组件版本，组件内容变了才升版本号。
+app 版本与组件版本互不牵连——换 QEMU 不必让 pwnbox 版本号跟着涨。
+
+### 发版
+
+```bash
+cd app
+wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.1.1"
+cp build/bin/pwnbox.exe ../dist/pwnbox-sandbox/
+
+cd ..
+python scripts/make-release.py --version 0.1.1 \
+    --from 0.1.0 --from-exe dist/old-0.1.0-pwnbox.exe
+```
+
+产物在 `dist/components/`：4 个组件包 + `manifest.json`。
+
+- 组件内容与 `components.json` 版本都没变 → **复用上次的包**，只重算 app 节点与补丁
+- `--only app` 完全跳过组件
+- `--force` 强制重打
+
+Release 资产名不能改，客户端按固定规则拼 URL：
+
+```
+https://github.com/ProbiusOfficial/pwnbox/releases/latest/download/manifest.json
+https://github.com/ProbiusOfficial/pwnbox/releases/latest/download/<asset>
+```
+
+### 客户端怎么工作
+
+**主程序更新**（设置 → 更新）：比对 `app.version`，有匹配 `from` 的补丁就只下 `.bsdiff`
+（通常 1 MB 以内），否则下完整 `pwnbox.exe`（13 MB）。校验 sha256 → 旧 exe 改名 `.old`
+→ 落新文件 → 重启（新进程带 `--after-update=<pid>`，等旧进程退出再初始化）。
+旧 `.old` 要等新版本活满 20 秒才删，启动即崩还能回滚。
+
+**组件安装**（首次向导 / 设置页组件区）：逐组件下载 → 校验 → 解压 → **逐个文件复核 sha256**
+→ 写 `data/run/components.json` 登记。状态判定只看"文件在不在、大小对不对"，
+避免每次启动哈希 170 MB 的 qemu。
+
+**安全边界**：清单里所有路径都过 `safeJoin`（拒绝 `..`、绝对路径、盘符），
+下载客户端禁止 https→http 降级、限制重定向次数、连接 2 分钟无数据即放弃。
+
+**离线**：`PWNBOX_OFFLINE=1` 不发出任何网络请求，只用本地缓存清单；
+镜像与 QEMU 也可通过「设置 → 导出离线包」整包带走。
+
+本地联调把 `PWNBOX_UPDATE_URL` 指到自建 http 服务即可：
+
+```bash
+python -m http.server 8080 --directory dist/components
+set PWNBOX_UPDATE_URL=http://127.0.0.1:8080/manifest.json
 ```

@@ -1,5 +1,31 @@
 export namespace main {
 	
+	export class ComponentStatus {
+	    id: string;
+	    version: string;
+	    installed: string;
+	    size: number;
+	    state: string;
+	    detail: string;
+	    tier: number;
+	    required: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new ComponentStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.version = source["version"];
+	        this.installed = source["installed"];
+	        this.size = source["size"];
+	        this.state = source["state"];
+	        this.detail = source["detail"];
+	        this.tier = source["tier"];
+	        this.required = source["required"];
+	    }
+	}
 	export class EnvStatus {
 	    runtime_ok: boolean;
 	    runtime_path: string;
@@ -88,6 +114,34 @@ export namespace main {
 	        this.tag = source["tag"];
 	        this.digest = source["digest"];
 	        this.size = source["size"];
+	    }
+	}
+	export class UpdateStatus {
+	    current: string;
+	    latest: string;
+	    hasUpdate: boolean;
+	    published: string;
+	    patchAsset: string;
+	    downloadSize: number;
+	    fullSize: number;
+	    components: number;
+	    note: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new UpdateStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.current = source["current"];
+	        this.latest = source["latest"];
+	        this.hasUpdate = source["hasUpdate"];
+	        this.published = source["published"];
+	        this.patchAsset = source["patchAsset"];
+	        this.downloadSize = source["downloadSize"];
+	        this.fullSize = source["fullSize"];
+	        this.components = source["components"];
+	        this.note = source["note"];
 	    }
 	}
 	export class diskUsage {

@@ -88,39 +88,44 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 
 ## 快速开始
 
-### 方式一：下载现成包（推荐）
+### 方式一：只下主程序（推荐）
 
-1. 下载 `pwnbox-sandbox-win64.zip` —— 约 685 MB
-
-   - 下载地址：<https://github.com/ProbiusOfficial/pwnbox/releases/latest>
-   - 镜像已包含在包内，不需要另外下载
-
-2. 解压到本地硬盘（不要放网盘同步目录，否则每次开机都会重传 685 MB）
-3. 双击 `pwnbox.exe`，向导里点「开始安装」，再点「使用内置镜像」
-4. 首次启动要解包镜像，约 1 分钟；之后每次秒开
-
-镜像就在包里，不需要另外下载，也不用手动挑文件。
-
-**下载后可校验完整性**（建议做，传输中断会产出能下载但解压报错的文件）：
-
-```
-SHA256  92dad39f3c3db344006e2d7ca600a3d98121deb049f6805c5809bc86b23c4b26
-```
-
-```powershell
-Get-FileHash .\pwnbox-sandbox-win64.zip -Algorithm SHA256
-```
-
-### 方式二：单文件安装器（要装到自选目录时用）
-
-1. 下载程序 `pwnbox-setup-0.1.0-win64.exe`（约 152 MB）
+1. 下载 `pwnbox.exe` —— **约 13 MB**
    —— <https://github.com/ProbiusOfficial/pwnbox/releases/latest>
-2. 下载基础镜像 `pwnbox-pwn-ubuntu24.oci.tar`（约 546 MB）
-   —— 夸克网盘 <https://pan.quark.cn/s/aa30d0a30ee5>
-3. 双击安装器 → 选安装位置 → 点「开始安装」
-4. 导入镜像时选刚下载的 `.oci.tar`
+2. 双击运行，向导里选安装位置 → 「下一步」
+3. 向导会列出所需的四个组件，点「下载」即可：
 
-适合把程序装到 `D:\tools\pwnbox`、数据放到另一块盘这种场景。
+   | 组件 | 体积 | 说明 |
+   |---|---|---|
+   | 运行时 | 16 MB | 本地服务，**装完才能进主界面** |
+   | QEMU 虚拟机体 | 63 MB | 起虚拟机 |
+   | 启动内核 | 55 MB | vmlinuz + initramfs |
+   | 工具链镜像 | 546 MB | pwntools / pwndbg / gdb，可以稍后再装 |
+
+4. 前三个就绪后就能进沙箱；镜像装完才能做题，首次启动解包约 1 分钟。
+
+之后的小更新完全不用重新下载这些：**设置 → 更新 → 检查更新**，改界面的改动走差分补丁，
+通常 **1 MB 以内**，装完自动重启。
+
+### 方式二：全量安装器（没网 / 要装到自选目录）
+
+1. 下载 `pwnbox-full-setup-0.1.1-win64.exe`（约 152 MB）—— 自带运行时、QEMU 与内核
+2. 双击 → 选安装位置 → 「开始安装」
+3. 镜像仍需单独准备（见下方），装完导入一次即可
+
+适合机房、教学批量分发，或目标机器网络不稳的场景。
+
+### 方式三：从源码构建
+
+见 [docs/build.md](docs/build.md)。
+
+## 工具链镜像
+
+镜像约 546 MB，三种拿到它的方式：
+
+- 应用内「设置 → 更新 → 工具链镜像 → 下载」
+- 已有的 `.oci.tar` 直接拖进「镜像」页，或用「导入离线包」
+- 夸克网盘 <https://pan.quark.cn/s/aa30d0a30ee5>
 
 镜像校验（不一致就是没下完整）：
 
@@ -128,12 +133,24 @@ Get-FileHash .\pwnbox-sandbox-win64.zip -Algorithm SHA256
 SHA256  d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502
 ```
 
-> 网盘只放这一份基础镜像。程序本体走 Releases，更新时不必重新上传 546 MB；
-> 换镜像也只需要在应用里重新导入一次，安装目录不受影响。
+> 换镜像只需要重新导入一次，安装目录与已装的组件都不受影响。
 
-### 方式三：从源码构建
+## 离线与便携
 
-见 [docs/build.md](docs/build.md)。
+下载过一次之后，整个安装目录（含 `data/`）可以整块拷到 U 盘，在没有网络的机器上直接运行。
+
+- 教学分发：设置 → 更新 → **导出离线包**，把运行时 / QEMU / 内核 / 镜像打成一个 zip
+- 已经拿到离线包的人：向导里点「导入离线包」，或者直接解压到对应目录
+- 完全离线时设置 `PWNBOX_OFFLINE=1`，程序不会发出任何网络请求
+
+## 校验
+
+`dist/SHA256SUMS.txt` 里是每个产物的哈希（全量安装器、镜像、组件包）。
+Release 页面也会贴上当次发布的哈希，下载后建议核一次：
+
+```powershell
+Get-FileHash .\pwnbox.exe -Algorithm SHA256
+```
 
 ## 仓库结构
 

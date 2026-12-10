@@ -10,12 +10,24 @@ export function AppVersion() {
   return window['go']['main']['App']['AppVersion']();
 }
 
+export function ApplyUpdate() {
+  return window['go']['main']['App']['ApplyUpdate']();
+}
+
 export function AttachTerminal(arg1, arg2) {
   return window['go']['main']['App']['AttachTerminal'](arg1, arg2);
 }
 
+export function CheckUpdate() {
+  return window['go']['main']['App']['CheckUpdate']();
+}
+
 export function ClearRawLog() {
   return window['go']['main']['App']['ClearRawLog']();
+}
+
+export function ComponentsStatus() {
+  return window['go']['main']['App']['ComponentsStatus']();
 }
 
 export function CreateDirectory(arg1) {
@@ -58,6 +70,14 @@ export function EnvStatus() {
   return window['go']['main']['App']['EnvStatus']();
 }
 
+export function ExportComponents(arg1) {
+  return window['go']['main']['App']['ExportComponents'](arg1);
+}
+
+export function FetchComponent(arg1) {
+  return window['go']['main']['App']['FetchComponent'](arg1);
+}
+
 export function ImportBundledImage() {
   return window['go']['main']['App']['ImportBundledImage']();
 }
@@ -90,6 +110,10 @@ export function OpenRawLog() {
   return window['go']['main']['App']['OpenRawLog']();
 }
 
+export function OpenReleases() {
+  return window['go']['main']['App']['OpenReleases']();
+}
+
 export function OpenUninstaller() {
   return window['go']['main']['App']['OpenUninstaller']();
 }
@@ -100,6 +124,10 @@ export function PickDataDir() {
 
 export function PickFolder(arg1, arg2) {
   return window['go']['main']['App']['PickFolder'](arg1, arg2);
+}
+
+export function PrepareInstall(arg1, arg2) {
+  return window['go']['main']['App']['PrepareInstall'](arg1, arg2);
 }
 
 export function RawControlEnabled() {
@@ -148,6 +176,10 @@ export function SetDataDir(arg1) {
 
 export function SetReleaseOnClose(arg1) {
   return window['go']['main']['App']['SetReleaseOnClose'](arg1);
+}
+
+export function StartRuntime() {
+  return window['go']['main']['App']['StartRuntime']();
 }
 
 export function StartSandbox() {

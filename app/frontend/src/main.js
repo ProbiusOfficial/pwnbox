@@ -1426,12 +1426,48 @@ function switchView(view) {
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
   if (view === 'images') { refreshImages(); refreshDisk(); }
   if (view === 'settings') refreshSettings();
+  if (view === 'about') initAbout();
 }
 $('#nav').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-view]');
   if (btn) switchView(btn.dataset.view);
 });
 $('#envSwitch').addEventListener('click', () => switchView('images'));
+
+/* ---------- about ---------- */
+
+let aboutReady = false;
+
+function openExternal(url) {
+  const rt = window.runtime || {};
+  if (rt.BrowserOpenURL) rt.BrowserOpenURL(url);
+  else window.open(url, '_blank');
+}
+
+function initAbout() {
+  if (!aboutReady) {
+    aboutReady = true;
+
+    // 点邮箱复制，避免手抄错
+    $('#aboutMail').addEventListener('click', (e) => {
+      e.preventDefault();
+      const mail = e.currentTarget.textContent.trim();
+      navigator.clipboard?.writeText(mail)
+        .then(() => toast('已复制邮箱', 'ok'), () => toast(mail));
+    });
+
+    $('#aboutLinks').addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (btn?.dataset.url) openExternal(btn.dataset.url);
+    });
+  }
+
+  if ($('#aboutVersion').textContent === '—') {
+    api.AppVersion()
+      .then((v) => { $('#aboutVersion').textContent = typeof v === 'string' && v ? v : '—'; })
+      .catch(() => {});
+  }
+}
 
 /* ---------- window controls (frameless) ---------- */
 
@@ -1672,8 +1708,121 @@ async function refreshSettings() {
   refreshAiMode();
   refreshDataDir();
   try { if ($('#setVersion')) $('#setVersion').textContent = await api.AppVersion(); } catch (_) {}
+  try { $('#updCurrent').textContent = await api.AppVersion(); } catch (_) {}
+  renderSettingsComponents();
+  if (!window.__updChecked) { window.__updChecked = true; checkUpdate(true); }
 }
 $('#setRaw').textContent = '未开放';
+
+/* ---------- 更新 ---------- */
+
+function renderUpdate(st) {
+  $('#updCurrent').textContent = st.current || '—';
+  $('#updLatest').textContent = st.latest || '未知';
+  if (!st.hasUpdate) {
+    $('#updSize').textContent = '—';
+    $('#updApply').hidden = true;
+    $('#updHint').textContent = st.note || '已是最新版本';
+    return;
+  }
+  $('#updSize').textContent = `${fmtBytes(st.downloadSize)}${st.patchAsset ? ' · 差分补丁' : ' · 完整程序'}`;
+  $('#updHint').textContent = st.components
+    ? `程序更新后再装 ${st.components} 个落后组件（见下方列表），镜像与虚拟机体不在程序更新里。`
+    : '只替换 pwnbox.exe，镜像与虚拟机体不受影响。';
+  $('#updApply').hidden = false;
+}
+
+async function checkUpdate(quiet) {
+  const btn = $('#updCheck');
+  if (!quiet) {
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+    $('#updLatest').textContent = '检查中…';
+  }
+  try {
+    const st = await api.CheckUpdate();
+    renderUpdate(st);
+    if (!quiet) toast(st.hasUpdate ? `发现新版本 ${st.latest}` : '已是最新版本', 'ok');
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    $('#updLatest').textContent = '检查失败';
+    $('#updHint').textContent = msg;
+    if (!quiet) toast(msg, 'error');
+  } finally {
+    if (!quiet) { btn.disabled = false; btn.textContent = '检查更新'; }
+  }
+}
+
+$('#updCheck').addEventListener('click', () => checkUpdate(false));
+
+$('#exportComp')?.addEventListener('click', async () => {
+  const btn = $('#exportComp');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '导出中…';
+  try {
+    const dir = (await api.DataDir()) || '';
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const dst = `${dir}\\export\\pwnbox-components-${stamp}.zip`;
+    await api.ExportComponents(dst);
+    toast('离线包已导出：' + dst, 'ok');
+  } catch (err) {
+    toast((err && err.message) || String(err), 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '导出离线包';
+  }
+});
+
+$('#updManual').addEventListener('click', () => {
+  try { api.OpenReleases(); } catch (_) { window.runtime?.BrowserOpenURL?.('https://github.com/ProbiusOfficial/pwnbox/releases/latest'); }
+});
+
+$('#updApply').addEventListener('click', async () => {
+  const btn = $('#updApply');
+  if (btn.disabled) return;
+  const ok = await askConfirm({
+    title: '下载并安装更新',
+    message: '更新完成后应用会自动重启，当前终端会话会中断（容器内的文件不受影响）。',
+    okText: '开始更新',
+  });
+  if (!ok) return;
+
+  btn.disabled = true;
+  btn.textContent = '更新中…';
+  $('#updCheck').disabled = true;
+  $('#updBar').hidden = false;
+  $('#updFill').style.width = '0%';
+  $('#updFill').style.background = 'var(--primary-soft)';
+  $('#updText').textContent = '准备…';
+
+  try {
+    await api.ApplyUpdate();   // 成功会重启进程，走不到这一行
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    $('#updFill').style.width = '100%';
+    $('#updFill').style.background = 'var(--danger-soft)';
+    $('#updText').textContent = '更新失败：' + msg;
+    toast(msg, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '下载并安装';
+    $('#updCheck').disabled = false;
+  }
+});
+
+window.runtime?.EventsOn?.('pwnbox:update', (p) => {
+  if (!p) return;
+  const bar = $('#updBar');
+  if (!bar) return;
+  bar.hidden = false;
+  $('#updFill').style.width = `${p.pct || 0}%`;
+  $('#updText').textContent = p.msg || p.phase || '';
+  if (p.phase === 'error') {
+    $('#updFill').style.background = 'var(--danger-soft)';
+    toast(p.msg || '更新失败', 'error');
+  }
+});
 
 function updateReleaseHint(release) {
   $('#releaseHint').textContent = release
@@ -2098,7 +2247,7 @@ function wizShow(step) {
   // 复位上一轮留下的残留文案：否则"已导入，正在校验环境…"会和新的阶段叠在一起
   $('#setupMsg').textContent = '';
   const imp = $('#setupImportText');
-  if (imp) { imp.style.color = ''; imp.textContent = '未选择镜像文件'; }
+  if (imp) { imp.style.color = ''; imp.textContent = ''; }
   const impBar = $('#setupImportBar');
   if (impBar) impBar.hidden = true;
   const impFill = $('#setupImportFill');
@@ -2109,8 +2258,9 @@ function wizShow(step) {
   if (step === 1) {
     $('#setupTitle').textContent = '安装 pwnbox';
     $('#setupSub').textContent = '只释放运行所需的文件，工具链镜像单独导入，安装包保持最小。';
-    next.textContent = '开始安装';
-    next.disabled = !(wizard.status && wizard.status.payload_ok);
+    const hasPayload = Boolean(wizard.status && wizard.status.payload_ok);
+    next.textContent = hasPayload ? '开始安装' : '下一步（在线下载组件）';
+    next.disabled = false;
     skip.hidden = false;
     $('#setupBundle').hidden = true;
   } else if (step === 2) {
@@ -2121,15 +2271,14 @@ function wizShow(step) {
     skip.hidden = true;
     $('#setupBundle').hidden = true;
   } else {
-    $('#setupTitle').textContent = '导入工具链镜像';
+    $('#setupTitle').textContent = '准备运行组件';
+    $('#setupSub').textContent = '首次运行需要下载或导入这些组件，装好一次即可；已就绪的会直接跳过。';
     const bundled = Boolean(wizard.status && wizard.status.bundle_image);
-    $('#setupSub').textContent = bundled
-      ? '安装包里已带有工具链镜像，直接导入即可（约 545 MB，只需一次）。'
-      : '镜像到位后即可启动做题容器。';
     $('#setupBundle').hidden = !bundled;
-    next.textContent = bundled ? '选择其他文件…' : '选择镜像文件…';
-    next.disabled = false;
+    next.textContent = '继续';
+    next.disabled = true;
     skip.hidden = false;
+    renderComponents();
   }
 }
 
@@ -2284,9 +2433,13 @@ async function importFromWizard(via) {
 
 $('#setupNext')?.addEventListener('click', async () => {
   if (wizard.busy) return;
-  if (wizard.step === 1) { startInstall(); return; }
+  if (wizard.step === 1) {
+    if (wizard.status && wizard.status.payload_ok) { startInstall(); }
+    else { prepareOnlineInstall(); }
+    return;
+  }
   if (wizard.step === 2 && wizard.failed) { startInstall(); return; }
-  if (wizard.step === 3) { importFromWizard(); return; }
+  if (wizard.step === 3) { finishComponents(); return; }
 });
 
 // 分发包自带镜像时的一键导入（不用学员去文件对话框里翻 assets\）
@@ -2294,6 +2447,182 @@ $('#setupBundle')?.addEventListener('click', () => {
   if (wizard.busy) return;
   importFromWizard(() => api.ImportBundledImage());
 });
+
+/* ---------- 首启：组件清单 ---------- */
+
+const COMP_LABEL = {
+  runtime: { name: '运行时', note: '本地服务，没它界面起不来' },
+  qemu: { name: 'QEMU 虚拟机体', note: '287 个文件，装完才能开虚拟机' },
+  kernel: { name: '启动内核', note: 'vmlinuz + initramfs' },
+  image: { name: '工具链镜像', note: 'pwntools / pwndbg / gdb，可稍后再装' },
+};
+
+function compRow(c) {
+  const meta = COMP_LABEL[c.id] || { name: c.id, note: '' };
+  const stateText = { ok: '已就绪', missing: '未安装', outdated: '可升级', unknown: '未知' }[c.state] || c.state;
+  // 状态与详情重复时只留一行，避免"已就绪 / 已就绪"
+  const detail = c.detail && c.detail !== stateText ? c.detail : meta.note;
+  const action = c.state === 'ok' ? '重新安装' : (c.state === 'outdated' ? '升级' : '下载');
+  return `<div class="comp-row" data-id="${esc(c.id)}" data-state="${esc(c.state)}">
+      <span class="comp-dot"></span>
+      <span class="comp-name"><b>${esc(meta.name)}</b><i>${esc(detail)}</i></span>
+      <span class="comp-size">${c.size ? fmtBytes(c.size) : '—'}</span>
+      <span class="comp-state">${esc(stateText)}</span>
+      <button class="btn sm" data-comp="${esc(c.id)}" type="button">${action}</button>
+    </div>`;
+}
+
+let compCache = [];
+
+function fillComponentList(list, comps) {
+  if (!list) return;
+  if (!comps.length) {
+    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
+      <span class="comp-name"><b>没有可用清单</b><i>检查网络，或用「导入离线包」</i></span></div>`;
+    return;
+  }
+  list.innerHTML = comps.map(compRow).join('');
+  list.querySelectorAll('button[data-comp]').forEach((b) => {
+    b.addEventListener('click', () => fetchComponent(b.dataset.comp));
+  });
+}
+
+async function renderComponents() {
+  const list = $('#compList');
+  if (!list) return;
+  let comps = [];
+  try {
+    comps = (await api.ComponentsStatus()) || [];
+  } catch (err) {
+    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
+      <span class="comp-name"><b>拿不到组件清单</b><i>${esc(err.message || String(err))}</i></span></div>`;
+    return;
+  }
+  compCache = comps;
+  fillComponentList(list, comps);
+  syncComponentsNext();
+}
+
+// 设置页里的组件区：装完也能补下载（比如镜像当时跳过了）
+async function renderSettingsComponents() {
+  const list = $('#settingsCompList');
+  if (!list) return;
+  try {
+    const comps = (await api.ComponentsStatus()) || [];
+    fillComponentList(list, comps);
+    const behind = comps.filter((c) => c.state !== 'ok').length;
+    const el = $('#updComponents');
+    if (el) el.textContent = behind ? `${behind} 项待安装` : '全部就绪';
+  } catch (err) {
+    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
+      <span class="comp-name"><b>拿不到组件清单</b><i>${esc(err.message || String(err))}</i></span></div>`;
+  }
+}
+
+function syncComponentsNext() {
+  const ready = compCache.filter((c) => c.required !== false)
+    .every((c) => c.state === 'ok');
+  const next = $('#setupNext');
+  if (next) {
+    next.disabled = !ready;
+    next.textContent = ready ? '继续' : '安装必需组件后可继续';
+  }
+  const hint = $('#compHint');
+  if (hint) {
+    hint.textContent = ready
+      ? '必需组件已就绪，可以进入沙箱；镜像缺失时做题容器会起不来。'
+      : '运行时与虚拟机体必须先就绪才能启动沙箱；工具链镜像可以稍后再下。';
+  }
+}
+
+async function fetchComponent(id) {
+  const row = document.querySelector(`.comp-row[data-id="${id}"]`);
+  const btn = row ? row.querySelector('button[data-comp]') : null;
+  if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+  const bar = $('#setupImportBar');
+  const fill = $('#setupImportFill');
+  const txt = $('#setupImportText');
+  if (bar) bar.hidden = false;
+  if (fill) { fill.style.width = '0%'; fill.style.background = 'var(--primary)'; }
+  if (txt) { txt.style.color = ''; txt.textContent = '准备下载…'; }
+  try {
+    await api.FetchComponent(id);
+    toast('组件已就绪', 'ok');
+    if (bar) bar.hidden = true;
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = '安装失败：' + msg; }
+    toast(msg, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = '重试'; }
+    return;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '下载'; }
+  await renderComponents();
+  await renderSettingsComponents();
+}
+
+// 组件下载进度：和镜像导入共用同一块进度条
+window.runtime?.EventsOn?.('pwnbox:component', (p) => {
+  if (!p) return;
+  const row = document.querySelector(`.comp-row[data-id="${p.id}"]`);
+  const bar = $('#setupImportBar');
+  const fill = $('#setupImportFill');
+  const txt = $('#setupImportText');
+  if (bar) bar.hidden = false;
+  if (fill) fill.style.width = Math.max(0, Math.min(100, p.pct || 0)) + '%';
+  if (txt) {
+    txt.style.color = p.phase === 'error' ? 'var(--danger)' : '';
+    txt.textContent = p.msg || p.phase || '';
+  }
+  if (row && p.phase === 'done') row.dataset.state = 'ok';
+  if (p.phase === 'done') renderComponents();
+});
+
+// 裸 exe：没有本地 payload，先备目录再进组件页
+async function prepareOnlineInstall() {
+  const btn = $('#setupNext');
+  btn.disabled = true;
+  btn.textContent = '准备中…';
+  try {
+    await api.PrepareInstall(wizard.installDir, wizard.dataDir);
+    btn.disabled = false;
+    wizShow(3);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    $('#setupMsg').textContent = '准备安装目录失败：' + msg;
+    btn.disabled = false;
+    btn.textContent = '下一步（在线下载组件）';
+    toast(msg, 'error');
+  }
+}
+
+// 组件都齐了：先把本地服务拉起来，再进沙箱
+async function finishComponents() {
+  const missing = compCache.filter((c) => c.required !== false && c.state !== 'ok');
+  if (missing.length) {
+    toast(`还有 ${missing.length} 个必需组件未就绪`, 'warn');
+    return;
+  }
+  const btn = $('#setupNext');
+  const txt = $('#setupImportText');
+  btn.disabled = true;
+  if (txt) {
+    txt.style.color = '';
+    txt.textContent = '正在启动本地服务…';
+  }
+  try {
+    await api.StartRuntime();
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = msg; }
+    toast(msg, 'error');
+    btn.disabled = false;
+    return;
+  }
+  wizardSuppressed = true;
+  $('#setupWizard').hidden = true;
+  boot();
+}
 
 $('#setupSkip')?.addEventListener('click', async () => {
   wizardSuppressed = true;

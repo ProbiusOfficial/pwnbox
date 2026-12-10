@@ -396,3 +396,58 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
   display:flex; justify-content:flex-end; gap:8px; margin-top:18px;
   padding-top:14px; border-top:1px solid var(--line);
 }
+
+/* ---- 关于页：一列到底，不加卡片边框 ---- */
+.about-page { display:flex; overflow:auto; }
+/* margin:auto 而不是 justify-content:center —— 窗口过矮时前者不会把顶部切掉 */
+.about-inner {
+  width:min(420px,100%); margin:auto;
+  padding:32px 20px;
+  display:flex; flex-direction:column; align-items:center; text-align:center;
+}
+.about-avatar {
+  width:74px; height:74px; border-radius:50%;
+  object-fit:cover; background:var(--surface-2);
+  border:1px solid var(--line);
+}
+.about-name { margin:13px 0 0; font:20px/1.2 var(--font-serif); letter-spacing:.2px; }
+.about-tag { margin:6px 0 0; font-size:11px; color:var(--muted); }
+.about-mail {
+  margin-top:10px; padding-bottom:2px;
+  font:11px var(--font-mono); color:var(--muted); text-decoration:none;
+  border-bottom:1px dotted var(--line-strong);
+}
+.about-mail:hover { color:var(--primary); border-color:var(--primary); }
+.about-qr {
+  margin:28px 0 0; padding:7px 7px 9px;
+  border:1px solid var(--line); border-radius:14px;
+  /* 纸色底 = 码自带的静区，接缝看不出来；条码必须浅底，不跟主题走 */
+  background:#fcfaf5;
+}
+.about-qr img { display:block; width:168px; height:168px; }
+.about-qr figcaption { margin-top:8px; font:9px var(--font-mono); color:#8b857a; letter-spacing:.06em; }
+.about-nav { display:flex; flex-wrap:wrap; justify-content:center; gap:18px; margin-top:28px; }
+.about-nav button { border:0; padding:0; background:transparent; color:var(--muted); font-size:11.5px; }
+.about-nav button:hover { color:var(--primary); }
+.about-foot { margin:22px 0 0; font:9.5px var(--font-mono); color:var(--faint); letter-spacing:.03em; }
+.about-foot b { font-weight:400; }
+
+/* ---- 首启：组件清单 ---- */
+.comp-list { display:flex; flex-direction:column; gap:6px; margin:4px 0 2px; }
+.comp-row {
+  display:flex; align-items:center; gap:10px;
+  padding:8px 10px; border:1px solid var(--line); border-radius:8px;
+  background:var(--surface-2);
+}
+.comp-row .comp-dot { flex:none; width:7px; height:7px; border-radius:50%; background:var(--line-strong); }
+.comp-row[data-state="ok"] .comp-dot { background:var(--success); }
+.comp-row[data-state="missing"] .comp-dot,
+.comp-row[data-state="outdated"] .comp-dot { background:var(--primary); }
+.comp-row .comp-name { font-size:11.5px; color:var(--ink); }
+.comp-row .comp-name i { display:block; font-style:normal; font-size:9.5px; color:var(--muted); }
+.comp-row .comp-size { margin-left:auto; font:9.5px var(--font-mono); color:var(--faint); }
+.comp-row .comp-state { font:9.5px var(--font-mono); color:var(--muted); min-width:74px; text-align:right; }
+.comp-row[data-state="ok"] .comp-state { color:var(--success); }
+.comp-row .btn { flex:none; }
+.comp-row .bar { flex:none; width:110px; height:4px; border-radius:999px; background:var(--surface-3); overflow:hidden; }
+.comp-row .bar > i { display:block; height:100%; width:0; background:var(--primary); transition:width .2s ease; }

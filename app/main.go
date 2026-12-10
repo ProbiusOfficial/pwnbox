@@ -12,6 +12,9 @@ import (
 var assets embed.FS
 
 func main() {
+	// 更新后的重启会带 --after-update=<pid>：等旧进程退出再初始化，避免抢端口
+	waitForPreviousInstance()
+
 	// Create an instance of the app structure
 	app := NewApp()
 

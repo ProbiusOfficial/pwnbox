@@ -12,8 +12,13 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// appVersion 显示在"应用和功能"里的版本号，发版时改这里。
-const appVersion = "0.1.0"
+// appVersion 显示在"应用和功能"里的版本号，也是增量更新比对版本的基准。
+// 发版时由构建命令注入，别在这里改：
+//
+//	wails build -ldflags "-X main.appVersion=0.1.1"
+//
+// 源码里保留 -dev 后缀，避免把本地开发版误认成正式版（更新检查会因此判定"已是最新"）。
+var appVersion = "0.1.0-dev"
 
 const uninstallRegKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox`
 

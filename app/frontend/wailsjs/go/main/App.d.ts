@@ -6,9 +6,15 @@ export function AITakeoverMode():Promise<string>;
 
 export function AppVersion():Promise<string>;
 
+export function ApplyUpdate():Promise<void>;
+
 export function AttachTerminal(arg1:string,arg2:string):Promise<void>;
 
+export function CheckUpdate():Promise<main.UpdateStatus>;
+
 export function ClearRawLog():Promise<void>;
+
+export function ComponentsStatus():Promise<Array<main.ComponentStatus>>;
 
 export function CreateDirectory(arg1:string):Promise<void>;
 
@@ -30,6 +36,10 @@ export function DiskUsage():Promise<main.diskUsage>;
 
 export function EnvStatus():Promise<main.EnvStatus>;
 
+export function ExportComponents(arg1:string):Promise<void>;
+
+export function FetchComponent(arg1:string):Promise<void>;
+
 export function ImportBundledImage():Promise<main.ImageInfo>;
 
 export function ImportImage():Promise<main.ImageInfo>;
@@ -46,11 +56,15 @@ export function OpenRawControl():Promise<void>;
 
 export function OpenRawLog():Promise<void>;
 
+export function OpenReleases():Promise<void>;
+
 export function OpenUninstaller():Promise<void>;
 
 export function PickDataDir():Promise<string>;
 
 export function PickFolder(arg1:string,arg2:string):Promise<string>;
+
+export function PrepareInstall(arg1:string,arg2:string):Promise<void>;
 
 export function RawControlEnabled():Promise<boolean>;
 
@@ -75,6 +89,8 @@ export function SetAITakeoverMode(arg1:string):Promise<void>;
 export function SetDataDir(arg1:string):Promise<void>;
 
 export function SetReleaseOnClose(arg1:boolean):Promise<void>;
+
+export function StartRuntime():Promise<void>;
 
 export function StartSandbox():Promise<void>;
 

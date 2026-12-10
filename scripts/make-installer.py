@@ -38,7 +38,8 @@ ASSET_FILES = [
 STORE_EXT = (".img", ".zst", ".tar", ".gz", ".xz", ".7z")
 
 MARKER = b"\nPWNBOX-PAYLOAD-V1:"
-VERSION = "0.1.0"
+# 版本号跟 Go 侧 appVersion 保持一致；改版本时两处一起改，或从这里传参
+VERSION = "0.1.1"
 
 
 def rm_tree(path: str) -> None:
@@ -131,7 +132,7 @@ def main() -> None:
     zip_mb = os.path.getsize(archive) / (1024 * 1024)
     print(f"[2/3] payload.zip：{zip_mb:.0f} MB，耗时 {time.time() - t0:.0f}s")
 
-    setup_name = f"pwnbox-setup-{VERSION}-win64.exe"
+    setup_name = f"pwnbox-full-setup-{VERSION}-win64.exe"
     setup_path = os.path.join(OUT, setup_name)
     offset = os.path.getsize(base_exe)
     with open(setup_path, "wb") as out:
