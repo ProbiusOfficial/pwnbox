@@ -28,23 +28,24 @@ const (
 	fetchIdleLimit = 2 * time.Minute // 连续这么久没有新字节就放弃连接
 )
 
-// fetchClient 统一出口：限制重定向、禁止 https->http 降级、卡住不动的连接会被看门狗掐断。
-var fetchClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 30 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("下载重定向次数过多")
-		}
-		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return errors.New("下载被重定向到明文 HTTP，已拒绝")
-		}
-		return nil
-	},
+// newFetchClient 每次下载现构一个：代理要能跟着设置变，不能钉死在包初始化时。
+func newFetchClient() *http.Client {
+	tr := newTransport()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.TLSHandshakeTimeout = 15 * time.Second
+	tr.IdleConnTimeout = 90 * time.Second
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("下载重定向次数过多")
+			}
+			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("下载被重定向到明文 HTTP，已拒绝")
+			}
+			return nil
+		},
+	}
 }
 
 // idleReader 记录最后一次收到字节的时间，供看门狗判断连接是否已经停住。
@@ -229,7 +230,7 @@ func downloadOnce(url, part string, expectSize int64, onProgress progressFunc) e
 		}
 	}()
 
-	resp, err := fetchClient.Do(req)
+	resp, err := newFetchClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("连接下载源失败：%w", err)
 	}

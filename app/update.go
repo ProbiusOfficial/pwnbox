@@ -56,7 +56,7 @@ func downloadManifest() (*ManifestV3, error) {
 	}
 	req.Header.Set("User-Agent", fetchUA())
 	req.Header.Set("Accept", "application/json")
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := &http.Client{Timeout: 20 * time.Second, Transport: newTransport()}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("无法连接更新服务器：%w", err)
