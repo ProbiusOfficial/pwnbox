@@ -781,7 +781,7 @@ func (a *App) ImportBundleDialog() (string, error) {
 // 包内结构就是导出时的 data/ 结构（qemu/、initramfs/、kernels/、incoming/），
 // 所以不必逐个组件判断，解完重新扫一遍状态即可。
 func (a *App) ImportBundle(path string) (string, error) {
-	_, dataRoot := componentRoots()
+	installRoot, dataRoot := componentRoots()
 	if dataRoot == "" {
 		return "", errors.New("无法定位数据目录")
 	}
@@ -790,7 +790,35 @@ func (a *App) ImportBundle(path string) (string, error) {
 		return "", err
 	}
 
-	note := ""
+	var notes []string
+
+	// 运行时不属于数据目录，包里放在根上，得挪到安装目录才认
+	rtSrc := filepath.Join(dataRoot, "runtime_windows_amd64.exe")
+	if _, err := os.Stat(rtSrc); err == nil {
+		a.emitComp("bundle", "install", 70, "安放运行时")
+		if err := moveFile(rtSrc, filepath.Join(installRoot, "runtime_windows_amd64.exe")); err != nil {
+			notes = append(notes, "运行时没能落到安装目录："+err.Error())
+		}
+	}
+
+	// 文件都已就位，按清单核对一遍再登记，状态立刻能变绿
+	if m, err := loadManifest(); err == nil {
+		a.emitComp("bundle", "install", 75, "核对文件")
+		for i := range m.Components {
+			c := &m.Components[i]
+			if c.Kind != "zip" {
+				continue
+			}
+			if ok, _ := localFilesPresent(c); !ok {
+				continue
+			}
+			_ = saveComponentRecord(componentRecord{
+				ID: c.ID, Version: c.Version, Sha256: c.Sha256,
+				Installed: time.Now().Format(time.RFC3339),
+			})
+		}
+	}
+
 	// 包里带了镜像 tar 就顺手导进去，省得用户再点一次
 	matches, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.tar"))
 	matches2, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.oci"))
@@ -798,9 +826,10 @@ func (a *App) ImportBundle(path string) (string, error) {
 	if len(matches) > 0 {
 		a.emitComp("bundle", "install", 80, "导入镜像（耗时取决于磁盘）")
 		if _, err := a.importImageFrom(matches[0]); err != nil {
-			note = "离线包已解开，但镜像导入失败：" + err.Error()
+			notes = append(notes, "镜像导入失败："+err.Error())
 		}
 	}
+
 	a.emitComp("bundle", "done", 100, "离线包已导入")
-	return note, nil
+	return strings.Join(notes, "；"), nil
 }

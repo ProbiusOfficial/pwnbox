@@ -23,6 +23,7 @@ rows = [
     ('pwnbox-sandbox/assets/pwnbox-pwn-ubuntu24.oci.tar', 'pwnbox-pwn-ubuntu24.oci.tar    # 工具链镜像（组件）'),
     ('components/pwnbox-0.1.0-to-0.1.1.bsdiff', 'pwnbox-0.1.0-to-0.1.1.bsdiff    # 增量补丁（0.1.0 → 0.1.1）'),
     ('pwnbox-sandbox-win64.zip', 'pwnbox-sandbox-win64.zip    # 学员全量包（仅本地/离线用，不上传）'),
+    ('pwnbox-offline-0.1.1-win64.zip', 'pwnbox-offline-0.1.1-win64.zip    # 离线包（一键装齐，导入用）'),
 ]
 
 lines = []
