@@ -29,7 +29,10 @@ rows = [
 lines = []
 for rel, label in rows:
     p = os.path.join(DIST, rel)
-    lines.append((sha(p) if os.path.exists(p) else 'MISSING') + '  ' + label)
+    # 清理后某些产物会被删掉（可重打），清单只列实际存在的，不留 MISSING 噪音
+    if not os.path.exists(p):
+        continue
+    lines.append(sha(p) + '  ' + label)
 
 out = os.path.join(DIST, 'SHA256SUMS.txt')
 io.open(out, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
