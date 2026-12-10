@@ -13,6 +13,7 @@ package main
 
 import (
 	"archive/zip"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,12 @@ import (
 )
 
 const componentEvent = "pwnbox:component"
+
+// manifest_snapshot.json 是构建时打进 exe 的清单快照。
+// 有了它，机器完全没网（甚至上面的缓存清单也没有）时，首启仍能列出四个组件并接受本地导入。
+//
+//go:embed manifest_snapshot.json
+var embeddedManifest []byte
 
 // ---------- manifest ----------
 
@@ -84,7 +91,8 @@ func manifestCachePath() string {
 	return filepath.Join(dataRoot, "run", "manifest.json")
 }
 
-// loadManifest 优先联网；失败时退回上次成功缓存的清单，保证"断网也能看到组件状态"。
+// loadManifest 按「联网 → 上次缓存 → 内置快照」逐级降级，
+// 保证断网、没网、企业代理全都挡不住组件列表。
 func loadManifest() (*ManifestV3, error) {
 	if !offlineMode() {
 		if m, err := downloadManifest(); err == nil {
@@ -93,13 +101,20 @@ func loadManifest() (*ManifestV3, error) {
 				_ = os.WriteFile(manifestCachePath(), raw, 0o644)
 			}
 			return m, nil
-		} else if cached, cerr := readCachedManifest(); cerr == nil {
-			return cached, nil
-		} else {
-			return nil, err
 		}
 	}
-	return readCachedManifest()
+	if m, err := readCachedManifest(); err == nil {
+		return m, nil
+	}
+	return parseEmbeddedManifest()
+}
+
+func parseEmbeddedManifest() (*ManifestV3, error) {
+	var m ManifestV3
+	if err := json.Unmarshal(embeddedManifest, &m); err != nil || len(m.Components) == 0 {
+		return nil, errors.New("内置组件清单损坏，请重新下载程序")
+	}
+	return &m, nil
 }
 
 func readCachedManifest() (*ManifestV3, error) {
@@ -583,4 +598,209 @@ func (a *App) StartRuntime() error {
 		return fmt.Errorf("本地服务未能启动：%w", err)
 	}
 	return nil
+}
+
+// ---------- 本地导入 ----------
+
+var componentNames = map[string]string{
+	"runtime": "运行时",
+	"qemu":    "QEMU 虚拟机体",
+	"kernel":  "启动内核",
+	"image":   "工具链镜像",
+}
+
+// ImportComponentDialog 弹出文件选择框，把选中文件当作某个组件的安装包。
+// 网络差、机房没网、或者想用网盘下的包时走这条路。
+func (a *App) ImportComponentDialog(id string) (string, error) {
+	m, err := loadManifest()
+	if err != nil {
+		return "", err
+	}
+	comp := m.component(id)
+	if comp == nil {
+		return "", fmt.Errorf("清单里没有组件 %s", id)
+	}
+
+	name := componentNames[comp.ID]
+	if name == "" {
+		name = comp.ID
+	}
+	filters := []wailsRuntime.FileFilter{{DisplayName: "组件包 (*.zip)", Pattern: "*.zip"}}
+	if comp.Kind != "zip" {
+		filters = []wailsRuntime.FileFilter{{DisplayName: "镜像包 (*.tar, *.oci)", Pattern: "*.tar;*.oci"}}
+	}
+	path, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title:   "选择「" + name + "」的安装包",
+		Filters: filters,
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(path) == "" {
+		return "已取消", nil
+	}
+	return a.ImportComponent(id, path)
+}
+
+// ImportComponent 从本地文件安装组件。
+//
+// 校验口径：**以解压后的文件内容为准**，而不是压缩包本身的 sha256。
+// 重新打包（换压缩级别、换 zip 工具）会让包哈希变但内容不变，那种情况不该拦；
+// 反过来包里少了文件、或者内容确实是别的版本，必须报出来。
+func (a *App) ImportComponent(id, path string) (string, error) {
+	m, err := loadManifest()
+	if err != nil {
+		return "", err
+	}
+	comp := m.component(id)
+	if comp == nil {
+		return "", fmt.Errorf("清单里没有组件 %s", id)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("读不到这个文件：%w", err)
+	}
+	if st.IsDir() {
+		return "", errors.New("请选文件，不要选目录")
+	}
+
+	note := ""
+	if comp.Size > 0 && st.Size() != comp.Size {
+		note = fmt.Sprintf("体积与清单不同（%s / 期望 %s）", humanMB(st.Size()), humanMB(comp.Size))
+	}
+
+	a.emitComp(id, "install", 60, "校验 "+filepath.Base(path))
+	switch comp.Kind {
+	case "zip":
+		base := componentBaseDir(comp.Target)
+		if base == "" {
+			return "", errors.New("无法定位安装目录")
+		}
+		a.emitComp(id, "install", 65, "解压 "+filepath.Base(path))
+		if err := a.unzipInto(path, base, id); err != nil {
+			return "", err
+		}
+		missing, mismatched := verifyComponentFiles(comp)
+		if len(missing) > 0 {
+			a.emitComp(id, "error", 0, "包内缺少文件")
+			return "", fmt.Errorf("这个包里缺少：%s", strings.Join(shortList(missing), "、"))
+		}
+		if len(mismatched) > 0 {
+			note = joinNote(note, fmt.Sprintf("%d 个文件与清单不一致，可能是别的版本", len(mismatched)))
+		}
+
+	case "file":
+		if len(comp.Files) == 0 {
+			return "", errors.New("清单缺少文件信息")
+		}
+		_, dataRoot := componentRoots()
+		incoming := filepath.Join(dataRoot, "incoming")
+		if err := os.MkdirAll(incoming, 0o755); err != nil {
+			return "", err
+		}
+		dst := safeJoin(incoming, comp.Files[0].Path)
+		if dst == "" {
+			return "", fmt.Errorf("清单里的镜像文件名非法：%s", comp.Files[0].Path)
+		}
+		a.emitComp(id, "install", 70, "落地镜像包")
+		if err := copyFile(path, dst, 0o644); err != nil {
+			return "", err
+		}
+		a.emitComp(id, "install", 75, "导入镜像（耗时取决于磁盘）")
+		if _, err := a.importImageFrom(dst); err != nil {
+			return "", fmt.Errorf("镜像导入失败：%w", err)
+		}
+
+	default:
+		return "", fmt.Errorf("未知组件类型 %s", comp.Kind)
+	}
+
+	if err := saveComponentRecord(componentRecord{
+		ID: comp.ID, Version: comp.Version, Sha256: comp.Sha256,
+		Installed: time.Now().Format(time.RFC3339),
+	}); err != nil {
+		return note, err
+	}
+	a.emitComp(id, "done", 100, "已就绪")
+	return note, nil
+}
+
+// verifyComponentFiles 逐文件比对，返回缺失与不一致两组（都不为空说明包能用但版本存疑）。
+func verifyComponentFiles(comp *ManifestComponent) (missing, mismatched []string) {
+	base := componentBaseDir(comp.Target)
+	for _, f := range comp.Files {
+		p := safeJoin(base, f.Path)
+		if p == "" {
+			missing = append(missing, f.Path)
+			continue
+		}
+		got, err := fileSHASum(p)
+		if err != nil {
+			missing = append(missing, f.Path)
+			continue
+		}
+		if !strings.EqualFold(got, f.Sha256) {
+			mismatched = append(mismatched, f.Path)
+		}
+	}
+	return
+}
+
+func joinNote(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "；" + b
+}
+
+func shortList(items []string) []string {
+	const max = 4
+	if len(items) <= max {
+		return items
+	}
+	out := append([]string{}, items[:max]...)
+	return append(out, fmt.Sprintf("等 %d 项", len(items)))
+}
+
+// ImportBundleDialog 导入一整包离线组件（qemu / 内核 / 镜像按目录结构解到数据目录）。
+func (a *App) ImportBundleDialog() (string, error) {
+	path, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title:   "选择离线包（导出组件包生成的那个 zip）",
+		Filters: []wailsRuntime.FileFilter{{DisplayName: "离线包 (*.zip)", Pattern: "*.zip"}},
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(path) == "" {
+		return "已取消", nil
+	}
+	return a.ImportBundle(path)
+}
+
+// ImportBundle 把离线包解开到数据目录。
+// 包内结构就是导出时的 data/ 结构（qemu/、initramfs/、kernels/、incoming/），
+// 所以不必逐个组件判断，解完重新扫一遍状态即可。
+func (a *App) ImportBundle(path string) (string, error) {
+	_, dataRoot := componentRoots()
+	if dataRoot == "" {
+		return "", errors.New("无法定位数据目录")
+	}
+	a.emitComp("bundle", "install", 5, "解压离线包")
+	if err := a.unzipInto(path, dataRoot, "bundle"); err != nil {
+		return "", err
+	}
+
+	note := ""
+	// 包里带了镜像 tar 就顺手导进去，省得用户再点一次
+	matches, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.tar"))
+	matches2, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.oci"))
+	matches = append(matches, matches2...)
+	if len(matches) > 0 {
+		a.emitComp("bundle", "install", 80, "导入镜像（耗时取决于磁盘）")
+		if _, err := a.importImageFrom(matches[0]); err != nil {
+			note = "离线包已解开，但镜像导入失败：" + err.Error()
+		}
+	}
+	a.emitComp("bundle", "done", 100, "离线包已导入")
+	return note, nil
 }

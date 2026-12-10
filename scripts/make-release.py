@@ -37,6 +37,7 @@ manifest 的 files[] 是"解压/落地后的相对路径"：runtime 相对安装
 import argparse
 import hashlib
 import json
+import shutil
 import os
 import re
 import sys
@@ -519,7 +520,17 @@ def main():
         print(f"{asset:<46}{human(size):>14}  {digest[:12]:<12}  {status}")
     print("-" * 88)
     print(f"总资产体积（不含镜像副本）：{human(sum(s for _, s, _, _ in rows))}")
+    # 同步一份快照进 app/，由 go:embed 打进 exe —— 没网时首启靠它列出组件。
+    # 必须**剔除 app 节点**：快照里有 exe 自己的 sha256，嵌进 exe 后哈希就变了，
+    # 下次启动会以为"本地文件被改过"，从而反复提示更新（自我引用）。
+    snap = os.path.join(ROOT, "app", "manifest_snapshot.json")
+    # generated 也去掉：每次打包时间不同，留着会让快照每次都产生无意义 diff
+    slim = {k: v for k, v in manifest.items() if k not in ("app", "generated")}
+    with open(snap, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(slim, f, ensure_ascii=False, indent=2)
+        f.write("\n")
     print(f"manifest.json → {MANIFEST_PATH}")
+    print(f"离线快照      → {snap}（仅组件，已嵌入 exe，需重新构建）")
     print(f"状态缓存      → {STATE_PATH}")
 
 

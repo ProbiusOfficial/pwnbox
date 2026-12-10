@@ -1774,6 +1774,27 @@ $('#exportComp')?.addEventListener('click', async () => {
   }
 });
 
+// 导入离线包：解压到数据目录，组件状态随后自动刷新
+async function importBundle(btn) {
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '导入中…'; }
+  try {
+    const note = await api.ImportBundleDialog();
+    if (note !== '已取消') {
+      toast(note ? `离线包已导入，注意：${note}` : '离线包已导入', note ? 'error' : 'ok');
+      await renderComponents();
+      await renderSettingsComponents();
+    }
+  } catch (err) {
+    toast((err && err.message) || String(err), 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = label; }
+  }
+}
+
+$('#importComp')?.addEventListener('click', (e) => importBundle(e.currentTarget));
+$('#setupBundleImport')?.addEventListener('click', (e) => importBundle(e.currentTarget));
+
 $('#updManual').addEventListener('click', () => {
   try { api.OpenReleases(); } catch (_) { window.runtime?.BrowserOpenURL?.('https://github.com/ProbiusOfficial/pwnbox/releases/latest'); }
 });
@@ -2461,14 +2482,15 @@ function compRow(c) {
   const meta = COMP_LABEL[c.id] || { name: c.id, note: '' };
   const stateText = { ok: '已就绪', missing: '未安装', outdated: '可升级', unknown: '未知' }[c.state] || c.state;
   // 状态与详情重复时只留一行，避免"已就绪 / 已就绪"
-  const detail = c.detail && c.detail !== stateText ? c.detail : meta.note;
-  const action = c.state === 'ok' ? '重新安装' : (c.state === 'outdated' ? '升级' : '下载');
+  // 状态、明细、体积全部收进副标题：右侧只留按钮，各行右边缘才能对齐
+  const base = c.detail && c.detail !== stateText ? c.detail : meta.note;
+  const detail = [stateText, base, c.size ? fmtBytes(c.size) : ''].filter(Boolean).join(' · ');
+  const action = c.state === 'ok' ? '重装' : (c.state === 'outdated' ? '升级' : '下载');
   return `<div class="comp-row" data-id="${esc(c.id)}" data-state="${esc(c.state)}">
       <span class="comp-dot"></span>
       <span class="comp-name"><b>${esc(meta.name)}</b><i>${esc(detail)}</i></span>
-      <span class="comp-size">${c.size ? fmtBytes(c.size) : '—'}</span>
-      <span class="comp-state">${esc(stateText)}</span>
-      <button class="btn sm" data-comp="${esc(c.id)}" type="button">${action}</button>
+      <button class="btn sm ghost comp-import" data-import="${esc(c.id)}" type="button" title="从本地文件安装（网不好时用）">导入</button>
+      <button class="btn sm comp-fetch" data-comp="${esc(c.id)}" type="button">${action}</button>
     </div>`;
 }
 
@@ -2484,6 +2506,9 @@ function fillComponentList(list, comps) {
   list.innerHTML = comps.map(compRow).join('');
   list.querySelectorAll('button[data-comp]').forEach((b) => {
     b.addEventListener('click', () => fetchComponent(b.dataset.comp));
+  });
+  list.querySelectorAll('button[data-import]').forEach((b) => {
+    b.addEventListener('click', () => importComponent(b.dataset.import));
   });
 }
 
@@ -2533,6 +2558,43 @@ function syncComponentsNext() {
       ? '必需组件已就绪，可以进入沙箱；镜像缺失时做题容器会起不来。'
       : '运行时与虚拟机体必须先就绪才能启动沙箱；工具链镜像可以稍后再下。';
   }
+}
+
+// 本地导入：网络差或没网时，从 U 盘/网盘拿到的包直接装
+async function importComponent(id) {
+  const row = document.querySelector(`.comp-row[data-id="${id}"]`);
+  const btn = row ? row.querySelector('button[data-import]') : null;
+  if (btn) { btn.disabled = true; btn.textContent = '选择文件…'; }
+  const bar = $('#setupImportBar');
+  const fill = $('#setupImportFill');
+  const txt = $('#setupImportText');
+  if (bar) bar.hidden = false;
+  if (fill) { fill.style.width = '0%'; fill.style.background = 'var(--primary)'; }
+  if (txt) { txt.style.color = ''; txt.textContent = '等待选择文件…'; }
+
+  let note = '';
+  try {
+    note = await api.ImportComponentDialog(id);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = '导入失败：' + msg; }
+    toast(msg, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = '重试'; }
+    if (bar) bar.hidden = true;
+    return;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '导入'; }
+
+  if (note === '已取消') {
+    if (bar) bar.hidden = true;
+    if (txt) txt.textContent = '';
+    return;
+  }
+  if (bar) bar.hidden = true;
+  if (txt) { txt.style.color = ''; txt.textContent = ''; }
+  toast(note ? `已导入，注意：${note}` : '组件已就绪', note ? 'error' : 'ok');
+  await renderComponents();
+  await renderSettingsComponents();
 }
 
 async function fetchComponent(id) {

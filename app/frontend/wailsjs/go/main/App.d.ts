@@ -40,7 +40,15 @@ export function ExportComponents(arg1:string):Promise<void>;
 
 export function FetchComponent(arg1:string):Promise<void>;
 
+export function ImportBundle(arg1:string):Promise<string>;
+
+export function ImportBundleDialog():Promise<string>;
+
 export function ImportBundledImage():Promise<main.ImageInfo>;
+
+export function ImportComponent(arg1:string,arg2:string):Promise<string>;
+
+export function ImportComponentDialog(arg1:string):Promise<string>;
 
 export function ImportImage():Promise<main.ImageInfo>;
 

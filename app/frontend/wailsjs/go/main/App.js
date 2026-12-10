@@ -78,8 +78,24 @@ export function FetchComponent(arg1) {
   return window['go']['main']['App']['FetchComponent'](arg1);
 }
 
+export function ImportBundle(arg1) {
+  return window['go']['main']['App']['ImportBundle'](arg1);
+}
+
+export function ImportBundleDialog() {
+  return window['go']['main']['App']['ImportBundleDialog']();
+}
+
 export function ImportBundledImage() {
   return window['go']['main']['App']['ImportBundledImage']();
+}
+
+export function ImportComponent(arg1, arg2) {
+  return window['go']['main']['App']['ImportComponent'](arg1, arg2);
+}
+
+export function ImportComponentDialog(arg1) {
+  return window['go']['main']['App']['ImportComponentDialog'](arg1);
 }
 
 export function ImportImage() {
