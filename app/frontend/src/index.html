@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>pwnbox</title>
+  <link href="/assets/xterm/xterm.min.css" rel="stylesheet"/>
+  <link href="/main.css" rel="stylesheet"/>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand" title="pwnbox">
+    <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="2.5" y="2.5" width="19" height="19" rx="5" stroke="currentColor" stroke-width="1.4"/>
+      <path d="M9.2 16.8V7.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M9.2 7.4h3.9a2.85 2.85 0 0 1 0 5.7H9.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="15.7" y="15.3" width="3" height="3" rx=".6" fill="var(--primary)"/>
+    </svg>
+    <span>pwnbox</span>
+  </div>
+  <nav class="nav" id="nav">
+    <button class="active" data-view="sandbox" type="button">沙箱</button>
+    <button data-view="images" type="button">镜像</button>
+    <button data-view="settings" type="button">设置</button>
+  </nav>
+  <div class="top-actions">
+    <button class="icon-btn" id="themeBtn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
+    <button class="btn ghost" id="rawBtn" type="button">AI 接管</button>
+  </div>
+  <div class="win-controls">
+    <button class="win-btn" id="winMin" type="button" title="最小化" aria-label="最小化">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6h6.8" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>
+    </button>
+    <button class="win-btn" id="winMax" type="button" title="最大化" aria-label="最大化">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.7" y="2.7" width="6.6" height="6.6" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.15"/></svg>
+    </button>
+    <button class="win-btn close" id="winClose" type="button" title="关闭" aria-label="关闭">
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 3.2l5.6 5.6M8.8 3.2l-5.6 5.6" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main class="main">
+  <section class="view active" id="view-sandbox">
+  <div class="boot-error" id="bootError" hidden>
+    <div class="be-card" role="alert">
+      <div class="be-head"><span class="be-dot"></span><span>沙箱未能启动</span></div>
+      <p class="be-msg" id="bootErrorMsg"></p>
+      <div class="be-actions">
+        <button class="btn primary sm" id="bootRetry" type="button">重新连接</button>
+        <button class="btn sm" id="bootWizard" type="button">配置环境</button>
+        <button class="btn sm" id="bootSettings" type="button">检查设置</button>
+      </div>
+      <p class="be-tip">若提示缺少运行时，请确认 runtime 与 app 位于同一目录，或设置环境变量 PWNBOX_RUNTIME 指向它。</p>
+    </div>
+  </div>
+  <!-- 首次运行向导：安装位置 / 数据目录 / 释放运行文件 / 导入镜像 -->
+  <div class="setup" id="setupWizard" hidden>
+    <div class="setup-card" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+      <div class="setup-head">
+        <span class="setup-step" id="setupStep">1 / 3</span>
+        <h2 id="setupTitle">安装 pwnbox</h2>
+        <p id="setupSub">只释放运行所需的文件，工具链镜像单独导入，安装包保持最小。</p>
+      </div>
+
+      <div class="setup-body" id="setupStep1">
+        <div class="setup-row">
+          <label for="setupInstallPath">安装位置</label>
+          <code id="setupInstallPath"></code>
+          <button class="btn sm" id="setupPickInstall" type="button">选择</button>
+        </div>
+        <div class="setup-row">
+          <label for="setupDataPath">运行数据目录</label>
+          <code id="setupDataPath"></code>
+          <button class="btn sm" id="setupPickData" type="button">选择</button>
+        </div>
+        <p class="setup-hint">数据目录存放虚拟机磁盘、镜像与启动文件。放在安装位置旁边可以整体拷走，换机器继续用。</p>
+        <ul class="setup-check" id="setupChecks"></ul>
+      </div>
+
+      <div class="setup-body" id="setupStep2" hidden>
+        <div class="setup-progress"><div class="setup-fill" id="setupFill"></div></div>
+        <p class="setup-phase" id="setupPhase">准备释放…</p>
+        <p class="setup-hint" id="setupPhaseHint"></p>
+      </div>
+
+      <div class="setup-body" id="setupStep3" hidden>
+        <p class="setup-msg" id="setupMsg">运行环境已就绪，但还没有工具链镜像。</p>
+        <p class="setup-hint">镜像约 545 MB，包含 pwntools、pwndbg、gdb、ROPgadget 等。没有它无法启动做题容器。</p>
+        <div class="setup-progress" id="setupImportBar" hidden><div class="setup-fill" id="setupImportFill"></div></div>
+        <p class="setup-phase" id="setupImportText"></p>
+      </div>
+
+      <div class="setup-actions">
+        <button class="btn sm ghost" id="setupSkip" type="button">稍后再说</button>
+        <button class="btn sm" id="setupBundle" type="button" hidden>使用内置镜像</button>
+        <button class="btn sm primary" id="setupNext" type="button">开始安装</button>
+      </div>
+    </div>
+  </div>
+    <div class="workspace">
+      <div class="ws-toolbar">
+        <button class="btn primary sm" id="newTerm" type="button">+ 终端</button>
+        <button class="btn sm" id="newGdb" type="button">gdb</button>
+        <button class="btn sm" id="splitH" type="button" title="左右分屏 (Ctrl+Shift+D)">▤ 分屏</button>
+        <button class="btn sm" id="splitV" type="button" title="上下分屏 (Ctrl+Shift+E)">▥ 分屏</button>
+        <span class="sep"></span>
+        <span>环境 <b id="envName">pwnbox/pwn:ubuntu24</b></span>
+        <button class="link" id="envSwitch" type="button" title="到镜像页切换做题环境">切换 →</button>
+        <span class="sep"></span>
+        <span>目录 <b id="toolCwd">/root</b></span>
+        <span class="grow"></span>
+        <button class="btn sm" id="resetBtn" type="button">重置</button>
+        <button class="btn sm danger" id="destroyBtn" type="button">销毁</button>
+      </div>
+      <div class="ws-body">
+        <aside class="file-sidebar" id="fileSidebar">
+          <div class="sidebar-head">
+            <button class="sb-toggle" id="sbToggle" type="button" title="折叠文件树" aria-label="折叠文件树">◧</button>
+            <span>FILES</span>
+            <button class="sb-add" id="sbUpload" type="button" title="上传文件" aria-label="上传文件">⬆</button>
+            <button class="sb-add" id="sbAdd" type="button" title="新建空文件" aria-label="新建空文件">+</button>
+          </div>
+          <div class="tree" id="fileTree" tabindex="0"></div>
+          <div class="sb-foot"><i class="dot"></i><span id="sbCount">0 项</span></div>
+          <div class="sb-resize" id="sbResize" title="拖动调整宽度"></div>
+        </aside>
+        <div class="ws-main">
+          <div class="ai-rail" id="aiRail"><i class="pulse"></i><span>AI 接管已开放</span><span class="grow"></span><span>http://127.0.0.1:9222/raw</span></div>
+          <div class="tabs" id="tabs" role="tablist"><button class="add" id="addTab" type="button" title="新增终端">+</button></div>
+          <div class="stack" id="stack"><div class="drop-overlay" id="stackDrop"><span>放到当前目录</span></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="view" id="view-images">
+    <div class="scroll">
+      <div class="section-head"><span class="section-title">存储</span><span class="meta">DISK</span></div>
+      <div class="panel storage-panel">
+        <div class="storage-head">
+          <div class="storage-total"><b id="diskTotal">—</b><small>数据目录占用</small></div>
+          <div class="storage-metrics">
+            <div class="metric"><label>虚拟机</label><b id="diskVM">—</b></div>
+            <div class="metric"><label>镜像层</label><b id="diskImages">—</b></div>
+            <div class="metric"><label>内核</label><b id="diskKernels">—</b></div>
+          </div>
+        </div>
+        <div class="storage-bar"><i id="diskBar"></i></div>
+        <div class="storage-foot">
+          <span id="diskFree">—</span>
+          <span class="grow"></span>
+          <button class="btn sm ghost" id="diskRefresh" type="button">刷新</button>
+          <button class="btn sm ghost" id="diskOpen" type="button">打开目录</button>
+        </div>
+        <div class="storage-path"><label>数据目录</label><span class="mono ellipsis" id="diskDir">—</span></div>
+      </div>
+
+      <div class="section-head images-head"><span class="section-title">本地镜像</span><span class="grow"></span><button class="btn sm ghost" id="importImage" type="button">导入离线包</button><button class="btn sm ghost" id="refreshImages" type="button">刷新</button></div>
+      <div class="import-bar" id="importBar" hidden><i id="importFill"></i><span id="importText"></span></div>
+      <div class="image-grid" id="imageList"></div>
+      <div class="hint">所有镜像均运行在本地虚拟机中，不依赖 Docker。切换镜像后点击沙箱页「重置」生效。</div>
+    </div>
+  </section>
+
+  <section class="view" id="view-settings">
+    <div class="scroll">
+      <div class="settings-grid">
+        <div class="panel">
+          <div class="section-head"><span class="section-title">运行时</span><span class="meta">本地服务</span></div>
+          <div class="kv"><label>地址</label><span>127.0.0.1:19735</span></div>
+          <div class="kv"><label>状态</label><span id="setHealth">读取中…</span></div>
+          <div class="kv"><label>加速器</label><span id="setAccel">—</span></div>
+        </div>
+        <div class="panel">
+          <div class="section-head"><span class="section-title">外部接口</span><span class="meta">RAW · LOCAL ONLY</span></div>
+          <div class="kv"><label>端点</label><span class="mono">POST http://127.0.0.1:9222/raw</span></div>
+          <div class="kv"><label>状态</label><span id="setRaw">未开放</span></div>
+          <div class="kv"><label>动作</label><span class="mono">click · type · key · eval · terminal-write · screen · exec-visible · new-terminal · open-file · run-file · upload</span></div>
+          <div class="kv"><label>日志</label><span class="mono ellipsis" id="setRawLogPath" title="外部操作日志路径">—</span></div>
+          <div class="raw-log" id="rawLogBox" title="最近外部操作">尚无记录</div>
+          <div class="panel-actions">
+            <button class="btn sm" id="copyRaw" type="button">复制接入示例</button>
+            <button class="btn sm ghost" id="openRawLog" type="button">打开日志</button>
+            <button class="btn sm ghost" id="clearRawLog" type="button">清空</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="section-head"><span class="section-title">AI 接管</span><span class="meta">POLICY</span></div>
+          <div class="kv"><label>方式</label>
+            <select id="aiMode">
+              <option value="visible">界面可见</option>
+              <option value="silent">静默执行</option>
+            </select>
+          </div>
+          <div class="hint" id="aiModeHint">界面可见：AI 的命令必须发到终端，你能看到全过程</div>
+          <div class="panel-actions">
+            <button class="btn sm ghost" id="copyAiPrompt" type="button">复制 AI 接管提示词</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="section-head"><span class="section-title">数据目录</span><span class="meta">STORAGE</span></div>
+          <div class="kv"><label>当前</label><span class="mono ellipsis" id="setDataDir">—</span></div>
+          <div class="kv"><label>便携默认</label><span class="mono ellipsis" id="setDataDirDefault">—</span></div>
+          <div class="panel-actions">
+            <button class="btn sm ghost" id="pickDataDir" type="button">选择目录</button>
+            <button class="btn sm ghost" id="usePortableDir" type="button">用程序目录</button>
+            <button class="btn sm ghost" id="openDataDir" type="button">打开</button>
+          </div>
+          <div class="hint">更改后需重启应用生效；镜像与内核将复制到新目录，虚拟机磁盘会重新创建。</div>
+        </div>
+        <div class="panel">
+          <div class="section-head"><span class="section-title">关闭应用</span><span class="meta">SESSION</span></div>
+          <label class="switch-row" for="releaseToggle">
+            <input type="checkbox" id="releaseToggle"/>
+            <span class="switch-text">
+              <b>关闭时释放沙箱</b>
+              <i id="releaseHint">关闭窗口即停止虚拟机，释放内存；下次启动需冷启约 1 分钟</i>
+            </span>
+          </label>
+        </div>
+        <div class="panel">
+          <div class="section-head"><span class="section-title">卸载</span><span class="meta">REMOVE</span></div>
+          <div class="kv"><label>版本</label><span class="mono" id="setVersion">—</span></div>
+          <div class="kv"><label>入口</label><span>设置 → 应用 → 已安装的应用 → pwnbox</span></div>
+          <div class="panel-actions">
+            <button class="btn sm danger" id="uninstallBtn" type="button">运行卸载脚本</button>
+          </div>
+          <div class="hint">卸载会删除安装目录与数据目录（含虚拟机磁盘、镜像、做题文件），不可恢复。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="ctx-menu" id="ctxMenu" role="menu"></div>
+<div class="ctx-menu" id="tabMenu" role="menu"></div>
+<div class="raw-feed" id="rawFeed">
+  <div class="rf-head"><i class="pulse"></i><span>外部控制动态</span><span class="grow"></span><button id="rawFeedClose" type="button" aria-label="关闭">×</button></div>
+  <div class="rf-body" id="rawFeedBody"></div>
+</div>
+<div class="modal-layer" id="modalLayer" hidden>
+  <div class="modal-card" id="modalCard" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalMsg">
+    <div class="modal-head"><span class="modal-dot" id="modalDot"></span><span id="modalTitle">确认操作</span></div>
+    <p class="modal-msg" id="modalMsg"></p>
+    <p class="modal-detail" id="modalDetail" hidden></p>
+    <div class="modal-actions">
+      <button class="btn sm" id="modalCancel" type="button">取消</button>
+      <button class="btn sm primary" id="modalOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+<input type="file" id="filePicker" multiple hidden/>
+<footer class="statusbar">
+  <span class="item"><i class="dot"></i><b id="stState">就绪</b></span>
+  <span class="sep"></span>
+  <span class="item">环境 <b id="stEnv">pwnbox/pwn:ubuntu24</b></span>
+  <span class="item">终端 <b id="stTerms">0</b></span>
+  <span class="sep"></span>
+  <span class="item">RAW <b id="stRaw">127.0.0.1:9222 · 未开放</b></span>
+  <span class="grow"></span>
+  <button class="btn sm ghost reconnect" id="reconnectBtn" type="button" title="重新连接沙箱（容器重启或断开后使用）">重新连接</button>
+  <span class="item right">QEMU · <b id="stAccel">WHPX/TCG</b></span>
+</footer>
+<script src="/assets/xterm/xterm.min.js"></script>
+<script src="/main.js"></script>
+</body>
+</html>

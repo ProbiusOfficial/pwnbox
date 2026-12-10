@@ -1,0 +1,10 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "pwnbox",
+  "outputfilename": "app",
+  "wailsjsdir": "./frontend",
+  "author": {
+    "name": "探姬",
+    "email": "admin@probius.xyz"
+  }
+}

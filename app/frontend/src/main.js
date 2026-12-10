@@ -1,0 +1,2330 @@
+const api = window.go.main.App;
+const $ = (sel, root = document) => root.querySelector(sel);
+const HOME = '/root';
+const WORKSPACE = '/root/workspace';
+
+let panes = [];
+// 页签 = 一组 pane（split 树）。root 为 {k:'leaf',id,el} 或 {k:'split',dir,ratio,el,a,b,parent,slot}
+let groups = [];
+let activeId = null;    // 当前聚焦的 pane id
+let activeGid = null;   // 当前页签（group）id
+let seq = 0;
+let gseq = 0;
+let currentDir = WORKSPACE;
+let selectedPath = null;
+let treeRows = [];
+let rawFeedOpen = false;
+let fsRefreshTimer = null;
+let sbWidth = Number(localStorage.getItem('pwnbox.sbWidth') || 196);
+
+const statusEl = $('#stState');
+let baseStatus = '就绪';
+const stack = $('#stack');
+const tabs = $('#tabs');
+const treeEl = $('#fileTree');
+const ctxMenu = $('#ctxMenu');
+const tabMenu = $('#tabMenu');
+
+function setStatus(text, kind = '', sticky = false) {
+  if (sticky) baseStatus = text;
+  statusEl.textContent = text;
+  statusEl.dataset.kind = kind;
+  statusEl.parentElement.dataset.kind = kind;
+}
+
+function toast(text, kind = '') {
+  setStatus(text, kind);
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => setStatus(baseStatus, 'ok'), 2600);
+}
+
+// 应用内确认弹窗，替代 WebView2 原生 confirm（原生框不跟主题）。
+// danger=true 时确定键为实心红，且默认焦点落在「取消」上，防误触回车。
+function askConfirm({ title = '确认操作', message = '', detail = '', okText = '确定', cancelText = '取消', danger = false } = {}) {
+  const layer = $('#modalLayer');
+  const okBtn = $('#modalOk');
+  const cancelBtn = $('#modalCancel');
+  const detailEl = $('#modalDetail');
+  const prevFocus = document.activeElement;
+
+  $('#modalTitle').textContent = title;
+  $('#modalMsg').textContent = message;
+  $('#modalDot').classList.toggle('danger', danger);
+  detailEl.textContent = detail;
+  detailEl.hidden = !detail;
+  okBtn.textContent = okText;
+  cancelBtn.textContent = cancelText;
+  okBtn.classList.toggle('solid-danger', danger);
+  okBtn.classList.toggle('primary', !danger);
+
+  layer.hidden = false;
+  (danger ? cancelBtn : okBtn).focus();
+
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      layer.hidden = true;
+      okBtn.removeEventListener('click', onOk);
+      cancelBtn.removeEventListener('click', onCancel);
+      layer.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey, true);
+      if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus();
+      resolve(v);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onBackdrop = (e) => { if (e.target === layer) finish(false); };
+    // 捕获阶段拦 Esc/Tab：弹窗打开时键盘和焦点必须留在弹窗内，不能漏给 xterm
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); return; }
+      if (e.key !== 'Tab') return;
+      e.preventDefault();
+      const order = [cancelBtn, okBtn];
+      const i = order.indexOf(document.activeElement);
+      const step = e.shiftKey ? -1 : 1;
+      order[(i + step + order.length) % order.length].focus();
+    };
+    okBtn.addEventListener('click', onOk);
+    cancelBtn.addEventListener('click', onCancel);
+    layer.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey, true);
+  });
+}
+
+// 状态栏只反映「当前聚焦 pane」的连接状态：关栏/拆浮窗产生的会话事件不再污染它，
+// 切页签或重连成功时会自动复位。
+function syncConnStatus() {
+  const p = activePane();
+  if (!p) { setStatus(baseStatus, 'ok'); return; }
+  if (p.type !== 'term') { setStatus('就绪', 'ok', true); return; }
+  if (p.conn === 'dead') setStatus('终端已断开 · 可新建终端', 'error');
+  else if (p.conn === 'down') setStatus('终端连接中断', 'error');
+  else setStatus('已连接', 'ok', true);
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function joinPath(dir, name) {
+  if (!name) return dir;
+  if (name.startsWith('/')) return name;
+  return (dir === '/' ? '' : dir) + '/' + name;
+}
+
+function baseName(p) {
+  const parts = p.split('/').filter(Boolean);
+  return parts[parts.length - 1] || '/';
+}
+
+function dirName(p) {
+  const i = p.lastIndexOf('/');
+  return i <= 0 ? HOME : p.slice(0, i);
+}
+
+const ICON_MAP = {
+  py: 'Py', pyc: 'Py', sh: 'Sh', bash: 'Sh', zsh: 'Sh',
+  c: 'C', h: 'H', cpp: 'C+', cc: 'C+', hpp: 'H+',
+  so: 'so', gdb: 'G', bin: 'B', elf: 'E', out: 'E',
+  txt: 'T', md: 'M', json: 'J', yml: 'Y', yaml: 'Y', toml: 'T', ini: 'T',
+  zip: 'Z', tar: 'Z', gz: 'Z', xz: 'Z', '7z': 'Z',
+  png: 'I', jpg: 'I', jpeg: 'I', gif: 'I', bmp: 'I', webp: 'I',
+  db: 'D', sqlite: 'D', lock: 'L', log: 'L', pem: 'K', key: 'K',
+};
+
+function extOf(name) {
+  const i = name.lastIndexOf('.');
+  return i > 0 ? name.slice(i + 1).toLowerCase() : '';
+}
+
+function iconOf(name, kind) {
+  if (kind === 'dir') return '▸';
+  const ext = extOf(name);
+  if (ICON_MAP[ext]) return ICON_MAP[ext];
+  if (name.startsWith('.')) return '⚙';
+  return '▢';
+}
+
+function iconCls(name, kind) {
+  if (kind === 'dir') return 'dir';
+  const ext = extOf(name);
+  return ext ? `ext-${ext}` : 'file';
+}
+
+function langOf(path) {
+  const ext = path.split('.').pop().toLowerCase();
+  if (ext === 'py') return 'Python';
+  if (ext === 'sh') return 'Shell';
+  if (ext === 'c' || ext === 'h') return 'C';
+  return 'Plain Text';
+}
+
+/* ---------- panes ---------- */
+
+function paneById(id) { return panes.find((p) => p.id === id); }
+function activePane() { return paneById(activeId); }
+function groupById(gid) { return groups.find((g) => g.id === gid); }
+function activeGroup() { return groupById(activeGid); }
+
+// 在 group 的 split 树里定位叶子，返回 {node, parent, slot}
+function findLeaf(g, pid) {
+  const walk = (node, parent, slot) => {
+    if (!node) return null;
+    if (node.k === 'leaf') return node.id === pid ? { node, parent, slot } : null;
+    return walk(node.a, node, 'a') || walk(node.b, node, 'b');
+  };
+  return walk(g.root, null, null);
+}
+
+function firstLeaf(node) {
+  if (!node) return null;
+  return node.k === 'leaf' ? node : (firstLeaf(node.a) || firstLeaf(node.b));
+}
+
+// 叶子节点在 DOM 里的落点：父 split 的 cell，或 group 容器本身
+function leafHolder(g, parent, slot) {
+  if (!parent) return g.el;
+  const cell = parent.el.querySelector(slot === 'a' ? '.cell.a' : '.cell.b');
+  return cell || parent.el;
+}
+
+function makeSplitEl(dir) {
+  const el = document.createElement('div');
+  el.className = `split ${dir}`;
+  el.innerHTML = '<div class="cell a"></div><div class="splitter"></div><div class="cell b"></div>';
+  return el;
+}
+
+function applyRatio(S) {
+  const a = S.el.querySelector('.cell.a');
+  const b = S.el.querySelector('.cell.b');
+  if (!a || !b) return;
+  a.style.flex = `${S.ratio} 1 0`;
+  b.style.flex = `${1 - S.ratio} 1 0`;
+}
+
+function fitSubtree(node, refresh = false) {
+  if (!node) return;
+  if (node.k === 'leaf') {
+    const p = paneById(node.id);
+    if (p && p.term) {
+      fitTerm(p.term, p.el);
+      if (refresh) p.term.refresh(0, p.term.rows - 1);
+    }
+    return;
+  }
+  fitSubtree(node.a, refresh);
+  fitSubtree(node.b, refresh);
+}
+
+function bindSplitter(S) {
+  const sp = S.el.querySelector('.splitter');
+  if (!sp) return;
+  sp.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    sp.setPointerCapture(e.pointerId);
+    const box = S.el.getBoundingClientRect();
+    const horiz = S.dir === 'h';
+    const total = horiz ? box.width : box.height;
+    if (total < 40) return;
+    const move = (ev) => {
+      const pos = horiz ? ev.clientX - box.left : ev.clientY - box.top;
+      S.ratio = Math.min(0.88, Math.max(0.12, pos / total));
+      applyRatio(S);
+      fitSubtree(S);
+    };
+    const up = () => {
+      sp.removeEventListener('pointermove', move);
+      sp.removeEventListener('pointerup', up);
+      fitSubtree(S, true);
+    };
+    sp.addEventListener('pointermove', move);
+    sp.addEventListener('pointerup', up);
+  });
+}
+
+// 把 newLeaf 作为 node 的兄弟插成一层 split
+function insertSplit(g, node, parent, slot, newLeaf, dir) {
+  const S = { k: 'split', dir, ratio: 0.5, el: makeSplitEl(dir), a: node, b: newLeaf, parent, slot };
+  node.parent = S; node.slot = 'a';
+  newLeaf.parent = S; newLeaf.slot = 'b';
+  leafHolder(g, parent, slot).appendChild(S.el);
+  S.el.querySelector('.cell.a').appendChild(node.el);
+  S.el.querySelector('.cell.b').appendChild(newLeaf.el);
+  applyRatio(S);
+  bindSplitter(S);
+  if (parent) { if (slot === 'a') parent.a = S; else parent.b = S; }
+  else g.root = S;
+  return S;
+}
+
+function renameTab(p, label) {
+  if (label.querySelector('input')) return;
+  const old = p.title;
+  const input = document.createElement('input');
+  input.className = 'tab-rename';
+  input.value = old;
+  label.textContent = '';
+  label.appendChild(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    const v = input.value.trim();
+    if (save && v) { p.title = v; label.textContent = v; }
+    else label.textContent = old;
+  };
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') finish(true);
+    else if (e.key === 'Escape') finish(false);
+  });
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('click', (e) => e.stopPropagation());
+  input.addEventListener('dblclick', (e) => e.stopPropagation());
+}
+
+function renderTabs() {
+  tabs.querySelectorAll('.tab').forEach((el) => el.remove());
+  for (const g of groups) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tab' + (g.id === activeGid ? ' active' : '');
+    btn.dataset.id = g.id;
+    const leafs = countLeafs(g.root);
+    const icon = leafs > 1 ? '▥' : '▤';
+    const label = document.createElement('span');
+    label.className = 'tab-title';
+    label.textContent = g.title;
+    label.title = leafs > 1 ? '双击重命名 · 本页签已分屏' : '双击重命名';
+    label.addEventListener('dblclick', (e) => { e.stopPropagation(); renameTab(g, label); });
+    btn.innerHTML = `<span>${icon}</span>`;
+    btn.appendChild(label);
+    btn.addEventListener('click', () => {
+      const last = g.activeId && paneById(g.activeId) ? g.activeId : (firstLeaf(g.root)?.id || '');
+      if (last) { activate(last); return; }
+      // 整组都被拆成浮窗时，页签负责把浮窗唤到最前
+      const dwin = panes.find((x) => x.gid === g.id && x.detached && x.floatWin);
+      if (dwin) {
+        dwin.floatWin.style.zIndex = String(++floatSeq + 40);
+        dwin.floatWin.focus();
+      }
+    });
+    btn.addEventListener('contextmenu', (e) => { e.preventDefault(); showTabCtx(e.clientX, e.clientY, g); });
+    tabs.insertBefore(btn, $('#addTab'));
+  }
+  $('#stTerms').textContent = String(panes.filter((p) => p.type !== 'editor').length);
+}
+
+function countLeafs(node) {
+  if (!node) return 0;
+  return node.k === 'leaf' ? 1 : countLeafs(node.a) + countLeafs(node.b);
+}
+
+function activate(id) {
+  activeId = id;
+  const p = paneById(id);
+  if (p) {
+    activeGid = p.gid;
+    const g = groupById(p.gid);
+    if (g) g.activeId = id;
+    // 页签级显隐：同一页签内的 pane 因为分屏要全部可见，不再靠 .active 控制 display
+    for (const x of groups) x.el.classList.toggle('active', x.id === p.gid);
+    for (const q of panes) q.el.classList.toggle('focus', q.id === id);
+  }
+  renderTabs();
+  if (p) {
+    if (p.cwd) {
+      currentDir = p.cwd;
+      $('#toolCwd').textContent = currentDir;
+      if (p.pathEl) { p.pathEl.textContent = currentDir; p.pathEl.title = currentDir; }
+    }
+    const g = groupById(p.gid);
+    if (g) {
+      for (const q of panes.filter((x) => x.gid === g.id)) {
+        if (q.term) fitTerm(q.term, q.el);
+      }
+    }
+    if (p.term) {
+      setTimeout(() => fitTerm(p.term, p.el), 20);
+      // 字体/布局稳定后再校一次，避免首次打开时按默认 80 列渲染
+      setTimeout(() => fitTerm(p.term, p.el), 180);
+    }
+    // 浮窗 div 本身不可聚焦，焦点要落在终端/编辑器上；同时把浮窗提到最前
+    if (p.floatWin) {
+      p.floatWin.style.zIndex = String(++floatSeq + 40);
+      p.floatWin.focus();
+    }
+    if (p.term) p.term.focus();
+    else if (p.textarea) p.textarea.focus();
+    if (p.type === 'term') syncConnStatus();
+  }
+}
+
+function paneHeader(p, meta = '') {
+  return `<div class="pane-head">
+    ${meta}
+    <span class="pane-tools"><button data-act="splitH" title="左右分屏 Ctrl+Shift+D">▤</button><button data-act="splitV" title="上下分屏 Ctrl+Shift+E">▥</button><button data-act="detach" title="拆出独立窗口">⧉</button><button data-act="close" title="关闭">×</button></span>
+  </div>`;
+}
+
+function bindPaneTools(p) {
+  p.el.querySelectorAll('[data-act]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const act = btn.dataset.act;
+      if (act === 'close') { confirmDirtyClose(p).then((ok) => { if (ok) closePane(p.id); }); }
+      else if (act === 'splitH') splitPane(p, 'h');
+      else if (act === 'splitV') splitPane(p, 'v');
+      else p.detached ? p.floatWin.focus() : detachPane(p);
+    });
+  });
+  p.el.addEventListener('mousedown', () => activate(p.id));
+}
+
+async function createTerminal(title = 'shell', cwd = currentDir, startup = '', opts = {}) {
+  const id = 's' + (++seq);
+  const el = document.createElement('div');
+  el.className = 'pane term-wrap';
+  el.innerHTML = paneHeader({ id },
+    `<span class="pane-path" title="${esc(cwd)}">${esc(cwd)}</span><span class="pane-meta">UTF-8</span><span class="pane-meta">PTY</span>`) +
+    '<div class="term-host"></div><div class="drop-overlay"><span>放到当前目录</span></div>';
+  const overlay = $('.drop-overlay', el);
+  const p = { id, el, type: 'term', title, cwd, startup, detached: false, floatWin: null, gid: null,
+    pathEl: $('.pane-path', el) };
+  panes.push(p);
+  bindPaneTools(p);
+  mountPane(p, opts);
+
+  p.term = new Terminal({
+    fontFamily: "'Cascadia Mono', Consolas, monospace",
+    fontSize: 13,
+    cursorBlink: true,
+    convertEol: false,
+    theme: {
+      background: '#14110d', foreground: '#e6ddcd', cursor: '#d44a2a',
+      selectionBackground: '#d44a2a55', black: '#14110d', green: '#a8c98b',
+    },
+    allowProposedApi: true,
+  });
+  p.term.open($('.term-host', el));
+
+  // CTRL+SHIFT+C / 有选区时的 CTRL+C 复制；CTRL+SHIFT+V 粘贴。
+  // 不注册的话 Ctrl+C 会被 xterm 当成 ^C 发给 PTY，内容根本出不来。
+  p.term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== 'keydown') return true;
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey && e.shiftKey && key === 'c') {
+      const sel = p.term.getSelection();
+      if (sel) navigator.clipboard?.writeText(sel);
+      return false;
+    }
+    if (e.ctrlKey && !e.shiftKey && key === 'c' && p.term.hasSelection()) {
+      navigator.clipboard?.writeText(p.term.getSelection());
+      return false;
+    }
+    if (e.ctrlKey && e.shiftKey && key === 'v') {
+      navigator.clipboard?.readText().then((t) => { if (t) api.TerminalInput(id, t); });
+      return false;
+    }
+    return true;
+  });
+  // 再挂一层捕获阶段的键盘处理：xterm 的 helper textarea 事件路径在不同版本里不一致，
+  // 这层保证 Ctrl+Shift+C/V 一定生效。
+  p.term.element?.addEventListener('keydown', (e) => {
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey && e.shiftKey && key === 'c') {
+      const sel = p.term.getSelection();
+      if (sel) navigator.clipboard?.writeText(sel);
+      e.preventDefault(); e.stopPropagation();
+    } else if (e.ctrlKey && !e.shiftKey && key === 'c' && p.term.hasSelection()) {
+      navigator.clipboard?.writeText(p.term.getSelection());
+      e.preventDefault(); e.stopPropagation();
+    } else if (e.ctrlKey && e.shiftKey && key === 'v') {
+      navigator.clipboard?.readText().then((t) => { if (t) api.TerminalInput(id, t); });
+      e.preventDefault(); e.stopPropagation();
+    }
+  }, true);
+
+  p.term.element?.addEventListener('contextmenu', (e) => {
+    if (!p.term.hasSelection()) return;
+    e.preventDefault();
+    navigator.clipboard?.writeText(p.term.getSelection());
+    toast('已复制选中内容', 'ok');
+  });
+
+  // bash 的 PROMPT_COMMAND 会发 OSC 7，让文件树跟随终端 cd。
+  if (p.term.parser?.registerOscHandler) {
+    p.term.parser.registerOscHandler(7, (data) => {
+      try {
+        const u = new URL(data);
+        const path = decodeURIComponent(u.pathname);
+        if (path.startsWith('/') && path !== currentDir) {
+          currentDir = path;
+          updateCwd();
+          clearTimeout(fsRefreshTimer);
+          fsRefreshTimer = setTimeout(loadTree, 120);
+        }
+      } catch (_) { /* 忽略非标准 OSC 7 */ }
+      return true;
+    });
+  }
+
+  p.term.onData((data) => {
+    api.TerminalInput(id, data).catch((err) => p.term.write(`\r\n\x1b[31m${err}\x1b[0m\r\n`));
+  });
+  installDrop(el, overlay, () => p.cwd || currentDir);
+  renderTabs();
+  activate(id);
+
+  try {
+    await api.AttachTerminal(id, cwd);
+    p.conn = 'up';
+    if (p.id === activeId) syncConnStatus();
+    if (startup) setTimeout(() => {
+      api.TerminalInput(id, startup);
+      p.term.focus();
+    }, 350);
+  } catch (err) {
+    p.conn = 'down';
+    if (p.id === activeId) syncConnStatus();
+    p.term.write(`\r\n\x1b[31m连接失败: ${err}\x1b[0m\r\n`);
+  }
+  return p;
+}
+
+// 把新建的 pane 挂进窗口：opts.anchor 存在则分屏到该 pane，否则新开一个页签
+function mountPane(p, opts = {}) {
+  const anchor = opts.anchor;
+  if (anchor && anchor.gid) {
+    const g = groupById(anchor.gid);
+    const f = g && findLeaf(g, anchor.id);
+    if (f) {
+      p.gid = g.id;
+      insertSplit(g, f.node, f.parent, f.slot, { k: 'leaf', id: p.id, el: p.el }, opts.dir || 'h');
+      return g;
+    }
+  }
+  const g = {
+    id: 'g' + (++gseq),
+    title: opts.title || p.title,
+    el: document.createElement('div'),
+    root: null,
+    activeId: p.id,
+  };
+  g.el.className = 'group';
+  stack.appendChild(g.el);
+  groups.push(g);
+  p.gid = g.id;
+  g.root = { k: 'leaf', id: p.id, el: p.el };
+  g.el.appendChild(p.el);
+  return g;
+}
+
+// 分屏：在 anchor 所在的 split 层插入一个新终端
+async function splitPane(anchor, dir = 'h') {
+  const p = anchor && paneById(anchor.id) ? anchor : activePane();
+  if (!p) return null;
+  return createTerminal('shell', p.cwd || currentDir, '', { anchor: p, dir });
+}
+
+function createEditor(path, content, cwd = currentDir) {
+  const id = 'e' + (++seq);
+  const el = document.createElement('div');
+  el.className = 'pane editor-wrap';
+  el.innerHTML = `
+    <div class="editor-bar"><span class="path" title="${esc(path)}">${esc(path)}</span><span class="tag">${esc(langOf(path))}</span><span class="grow"></span>
+      <button data-ed="save">保存 Ctrl+S</button><button class="run" data-ed="run">运行</button>
+      <span class="pane-tools"><button data-act="detach" title="拆出独立窗口">⧉</button><button data-act="close" title="关闭">×</button></span></div>
+    <div class="editor-main"><div class="editor-gutter"></div><div class="editor-code"><pre></pre><textarea spellcheck="false" autocomplete="off"></textarea><div class="completion"></div></div></div>
+    <div class="editor-foot"><span class="state">就绪</span><span class="grow"></span><span>${esc(langOf(path))}</span><span>LF</span></div>`;
+  const p = {
+    id, el, type: 'editor', title: baseName(path), path, cwd, dirty: false,
+    detached: false, floatWin: null, gid: null, textarea: $('textarea', el), pre: $('pre', el),
+    gutter: $('.editor-gutter', el), completion: $('.completion', el), compIndex: 0,
+  };
+  p.textarea.value = content;
+  panes.push(p);
+  bindPaneTools(p);
+  mountPane(p, { title: baseName(path) });
+  bindEditor(p);
+  renderTabs();
+  activate(id);
+  return p;
+}
+
+function bindEditor(p) {
+  const refresh = () => {
+    highlight(p);
+    gutter(p);
+    p.dirty = true;
+    $('.state', p.el).textContent = '未保存';
+    $('.state', p.el).style.color = 'var(--primary)';
+    completion(p);
+  };
+  p.textarea.addEventListener('input', refresh);
+  p.textarea.addEventListener('scroll', () => {
+    p.pre.scrollTop = p.textarea.scrollTop;
+    p.pre.scrollLeft = p.textarea.scrollLeft;
+    p.gutter.scrollTop = p.textarea.scrollTop;
+  });
+  p.textarea.addEventListener('keydown', (e) => {
+    if (p.completion.classList.contains('on') && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+      const items = [...p.completion.querySelectorAll('.ci')];
+      if (e.key === 'Escape') { p.completion.classList.remove('on'); e.preventDefault(); return; }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        p.compIndex = (p.compIndex + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % Math.max(1, items.length);
+        items.forEach((it, i) => it.classList.toggle('sel', i === p.compIndex));
+        e.preventDefault(); return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && items[p.compIndex]) {
+        acceptCompletion(p, items[p.compIndex].dataset.value);
+        e.preventDefault(); return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      saveEditor(p); e.preventDefault(); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      // 文档承诺的 Ctrl+Enter：静默落盘后在本页签终端里跑
+      runEditor(p); e.preventDefault(); return;
+    }
+    if (e.key === 'Tab') {
+      const s = p.textarea.selectionStart;
+      p.textarea.setRangeText('    ', s, p.textarea.selectionEnd, 'end');
+      refresh(); e.preventDefault();
+    }
+  });
+  p.el.querySelectorAll('[data-ed]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.ed === 'save') saveEditor(p);
+      if (btn.dataset.ed === 'run') runEditor(p);
+    });
+  });
+  highlight(p);
+  gutter(p);
+}
+
+async function saveEditor(p, silent = false) {
+  try {
+    await api.WriteTextFile(p.path, p.textarea.value);
+    p.dirty = false;
+    $('.state', p.el).textContent = '已保存';
+    $('.state', p.el).style.color = 'var(--success)';
+    if (!silent) toast('已保存', 'ok');
+  } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+// 单引号包裹，内部单引号按 POSIX 规则转义
+function shq(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+async function runEditor(p) {
+  await saveEditor(p, true);
+  // 只在普通 shell 面板里跑，避免把命令打进正在运行的 gdb
+  const terms = panes.filter((x) => x.type === 'term' && !/gdb/i.test(x.title || ''));
+  let target = terms.find((x) => x.id === activeId) || terms[terms.length - 1];
+  if (!target) target = await createTerminal('run', p.cwd || currentDir);
+  activate(target.id);
+
+  const dir = p.cwd || currentDir;
+  const ext = (p.path.split('.').pop() || '').toLowerCase();
+  let inner;
+  if (ext === 'py') inner = 'python3 ' + shq(p.path);
+  else if (ext === 'sh') inner = '/bin/sh ' + shq(p.path);
+  else if (ext === 'c') inner = 'gcc ' + shq(p.path) + ' -o /tmp/pwnbox-run && /tmp/pwnbox-run';
+  else inner = shq(p.path);
+
+  // 子 shell 里切目录：脚本的相对路径（如 ./pwn2.elf）能正确解析，又不改终端自身 cwd
+  const cmd = dir ? `(cd ${shq(dir)} && ${inner})` : inner;
+  try {
+    // 走 PTY 流式执行：立即返回，输出实时可见，Ctrl+C 可中断。
+    // 不能用 RunScript——那是同步等待进程退出，长驻脚本会卡满 120s 超时。
+    await api.TerminalInput(target.id, cmd + '\r');
+  } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+function highlight(p) {
+  const src = p.textarea.value;
+  if (langOf(p.path) !== 'Python') {
+    p.pre.innerHTML = esc(src) + '\n';
+    return;
+  }
+  // 先对原始源码做匹配收集区间，最后一次性拼 HTML。
+  // 不能用链式 replace：那会在已插入的 <span class="..."> 上再次匹配，
+  // 把 class="py-com" 里的关键字和引号再包一层，导致标签文字直接显示在编辑器里。
+  const rules = [
+    { cls: 'py-com', re: /#[^\n]*/g },
+    { cls: 'py-str', re: /'''[\s\S]*?'''|"""[\s\S]*?"""|'[^'\n]*'|"[^"\n]*"/g },
+    { cls: 'py-kw', re: /\b(?:def|class|if|else|elif|for|while|in|return|import|from|as|with|try|except|lambda|pass|break|continue|not|and|or|None|True|False)\b/g },
+    { cls: 'py-num', re: /\b\d+\b/g },
+    { cls: 'py-fn', re: /\b(?:p64|p32|flat|cyclic|asm|shellcraft|ELF|context|process|remote|gdb)\b/g },
+  ];
+  const marks = [];
+  for (const { cls, re } of rules) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (!m[0]) { re.lastIndex++; continue; }
+      marks.push({ start: m.index, end: m.index + m[0].length, cls });
+    }
+  }
+  marks.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  let out = '';
+  let pos = 0;
+  for (const mk of marks) {
+    if (mk.start < pos) continue;
+    out += esc(src.slice(pos, mk.start));
+    out += `<span class="${mk.cls}">${esc(src.slice(mk.start, mk.end))}</span>`;
+    pos = mk.end;
+  }
+  out += esc(src.slice(pos));
+  p.pre.innerHTML = out + '\n';
+}
+
+function gutter(p) {
+  const lines = p.textarea.value.split('\n').length;
+  p.gutter.textContent = Array.from({ length: lines }, (_, i) => i + 1).join('\n');
+}
+
+const PWN_API = [
+  ['p64(x)', 'int → bytes'], ['p32(x)', 'int → bytes'], ['flat(...)', 'pack fields'],
+  ['cyclic(n)', 'cyclic pattern'], ['cyclic_find(x)', 'offset'], ['asm(code)', 'assemble'],
+  ['shellcraft.amd64.linux.sh()', 'shellcode'], ['context.arch', 'target arch'],
+  ['context.log_level', 'log level'], ['process(argv)', 'local process'], ['remote(h, p)', 'remote socket'],
+  ['ELF(path)', 'parse ELF'], ['elf.symbols', 'symbols'], ['elf.plt', 'plt'], ['elf.got', 'got'],
+  ['gdb.attach(io)', 'attach gdb'], ['io.sendline(b)', 'send line'], ['io.recvuntil(b)', 'recv until'],
+];
+
+function completion(p) {
+  const pos = p.textarea.selectionStart;
+  const before = p.textarea.value.slice(0, pos);
+  const m = before.match(/(?:p|elf|io|context|shellcraft)\.([A-Za-z0-9_.]*)$/);
+  const word = before.match(/[A-Za-z_][A-Za-z0-9_]*$/)?.[0] || '';
+  const candidates = m
+    ? PWN_API.filter(([k]) => k.toLowerCase().includes(m[1].toLowerCase()))
+    : PWN_API.filter(([k]) => word.length >= 2 && k.toLowerCase().startsWith(word.toLowerCase()));
+  if (!candidates.length || langOf(p.path) !== 'Python') {
+    p.completion.classList.remove('on'); return;
+  }
+  p.compIndex = 0;
+  p.completion.innerHTML = candidates.slice(0, 8).map(([k, sig], i) =>
+    `<div class="ci ${i === 0 ? 'sel' : ''}" data-value="${esc(k)}"><span>${esc(k)}</span><span class="sig">${esc(sig)}</span></div>`).join('');
+  p.completion.classList.add('on');
+  const lineHeight = 19;
+  const lines = before.split('\n').length - 1;
+  p.completion.style.top = `${9 + lines * lineHeight - p.textarea.scrollTop + 20}px`;
+  p.completion.style.left = `${14 + (before.split('\n').pop().length * 6.6) - p.textarea.scrollLeft}px`;
+}
+
+function acceptCompletion(p, value) {
+  const pos = p.textarea.selectionStart;
+  const before = p.textarea.value.slice(0, pos);
+  const m = before.match(/[A-Za-z_][A-Za-z0-9_.]*$/);
+  const start = m ? pos - m[0].length : pos;
+  p.textarea.setRangeText(value, start, pos, 'end');
+  p.completion.classList.remove('on');
+  p.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+// 关闭脏编辑器前确认一次（带文件名，防止误关丢脚本）
+async function confirmDirtyClose(p) {
+  if (!p || p.type !== 'editor' || !p.dirty) return true;
+  return askConfirm({
+    title: '有未保存的修改',
+    message: `文件 ${baseName(p.path)} 有未保存的修改，确定关闭吗？`,
+    okText: '放弃并关闭',
+    danger: true,
+  });
+}
+
+function closePane(id) {
+  const p = paneById(id);
+  if (!p) return;
+  p.closing = true;      // 主动关闭：后续 terminal-error/closed 事件不要污染状态栏
+  if (p.type === 'term') api.TerminalClose(id).catch(() => {});
+  if (p.floatWin) p.floatWin.remove();
+  p.el.remove();
+  panes = panes.filter((x) => x.id !== id);
+
+  const g = p.gid ? groupById(p.gid) : null;
+  if (g) {
+    const f = findLeaf(g, id);
+    if (!f || f.node === g.root) {
+      // 该 pane 是整页签的根叶子 → 关掉整个页签
+      groups = groups.filter((x) => x.id !== g.id);
+      g.el.remove();
+    } else {
+      // 树剪枝：兄弟节点顶替父 split 的位置
+      const parent = f.parent;
+      const sibling = f.slot === 'a' ? parent.b : parent.a;
+      const holder = leafHolder(g, parent.parent, parent.slot);
+      sibling.parent = parent.parent;
+      sibling.slot = parent.slot;
+      holder.appendChild(sibling.el);
+      if (parent.parent) {
+        if (parent.slot === 'a') parent.parent.a = sibling;
+        else parent.parent.b = sibling;
+      } else {
+        g.root = sibling;
+      }
+      parent.el.remove();
+      fitSubtree(sibling, true);
+    }
+  }
+
+  if (activeId === id) {
+    // 优先聚焦同组还活着的兄弟，其次退到最后一个页签
+    const sameGroup = g && collectLeafIds(g.root)[0];
+    if (sameGroup) activate(sameGroup);
+    else {
+      const last = groups[groups.length - 1];
+      const leaf = last ? firstLeaf(last.root) : null;
+      if (leaf) activate(leaf.id);
+      else { activeId = null; activeGid = null; renderTabs(); }
+    }
+  } else {
+    renderTabs();
+  }
+}
+
+let floatSeq = 0;
+
+// 把 pane 从 split 树里摘掉（不销毁），供「拆出独立窗口」使用
+function unmountPane(p) {
+  const g = p.gid ? groupById(p.gid) : null;
+  if (!g) return null;
+  const f = findLeaf(g, p.id);
+  if (!f) return g;
+  if (f.node === g.root) { g.root = null; return g; }
+  const parent = f.parent;
+  const sibling = f.slot === 'a' ? parent.b : parent.a;
+  const holder = leafHolder(g, parent.parent, parent.slot);
+  sibling.parent = parent.parent;
+  sibling.slot = parent.slot;
+  holder.appendChild(sibling.el);
+  if (parent.parent) {
+    if (parent.slot === 'a') parent.parent.a = sibling;
+    else parent.parent.b = sibling;
+  } else {
+    g.root = sibling;
+  }
+  parent.el.remove();
+  return g;
+}
+
+function detachPane(p) {
+  if (p.detached && p.floatWin) {
+    p.floatWin.style.zIndex = String(++floatSeq + 40);
+    p.floatWin.focus();
+    return;
+  }
+  floatSeq++;
+  const win = document.createElement('div');
+  win.className = 'float-win';
+  win.style.left = (90 + (floatSeq % 4) * 46) + 'px';
+  win.style.top = (90 + (floatSeq % 4) * 38) + 'px';
+  win.innerHTML = `<div class="fw-bar"><span class="tag">独立窗口</span><span class="grow"></span><button title="归位">×</button></div><div class="fw-body"></div><div class="fw-resize" title="拖动调整大小"></div>`;
+  document.body.appendChild(win);
+  const body = $('.fw-body', win);
+  unmountPane(p);          // 从 split 树摘掉，兄弟节点自动补位
+  body.appendChild(p.el);
+  p.detached = true;
+  p.floatWin = win;
+  $('button', $('.fw-bar', win)).addEventListener('click', () => restorePane(p));
+  makeDraggable($('.fw-bar', win), win);
+  makeResizable(win, p);
+  renderTabs();
+  activate(p.id);
+  // DOM 从 stack 搬进浮窗后 xterm 画布会失效，必须重算尺寸并强制重绘
+  if (p.term) setTimeout(() => { fitTerm(p.term, p.el); p.term.refresh(0, p.term.rows - 1); }, 40);
+  win.addEventListener('focusin', () => activate(p.id));
+}
+
+function restorePane(p) {
+  if (!p.detached) return;
+  p.floatWin.remove();
+  p.floatWin = null;
+  p.detached = false;
+  const g = p.gid ? groupById(p.gid) : null;
+  if (g && g.root) {
+    const anchor = firstLeaf(g.root);
+    const f = anchor && findLeaf(g, anchor.id);
+    if (f) insertSplit(g, f.node, f.parent, f.slot, { k: 'leaf', id: p.id, el: p.el }, 'h');
+    else { g.root = { k: 'leaf', id: p.id, el: p.el }; g.el.appendChild(p.el); }
+  } else if (g) {
+    g.root = { k: 'leaf', id: p.id, el: p.el };
+    g.el.appendChild(p.el);
+  } else {
+    mountPane(p, {});
+  }
+  renderTabs();
+  activate(p.id);
+  // 浮窗尺寸与主区不同，归位后重算 PTY 列行，避免终端宽度错乱
+  if (p.term) setTimeout(() => { fitTerm(p.term, p.el); p.term.refresh(0, p.term.rows - 1); }, 40);
+}
+
+function makeDraggable(handle, win) {
+  let sx = 0, sy = 0, ox = 0, oy = 0;
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.target.tagName === 'BUTTON') return;
+    sx = e.clientX; sy = e.clientY;
+    const r = win.getBoundingClientRect(); ox = r.left; oy = r.top;
+    handle.setPointerCapture(e.pointerId);
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!handle.hasPointerCapture(e.pointerId)) return;
+    win.style.left = `${Math.max(0, ox + e.clientX - sx)}px`;
+    win.style.top = `${Math.max(0, oy + e.clientY - sy)}px`;
+  });
+}
+
+function makeResizable(win, p) {
+  const handle = $('.fw-resize', win);
+  if (!handle) return;
+  const MIN_W = 320, MIN_H = 220, EDGE = 8;
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const r = win.getBoundingClientRect();
+    const sx = e.clientX, sy = e.clientY, sw = r.width, sh = r.height;
+    handle.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const maxW = innerWidth - r.left - EDGE;
+      const maxH = innerHeight - r.top - EDGE;
+      const w = Math.max(MIN_W, Math.min(maxW, sw + ev.clientX - sx));
+      const h = Math.max(MIN_H, Math.min(maxH, sh + ev.clientY - sy));
+      win.style.width = `${w}px`;
+      win.style.height = `${h}px`;
+      // 边拖边让终端跟着变列行；画布 refresh 放到松手时做，避免拖动卡顿
+      if (p.term) fitTerm(p.term, p.el);
+    };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      if (p.term) { fitTerm(p.term, p.el); p.term.refresh(0, p.term.rows - 1); }
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+}
+
+let cachedScrollbar = -1;
+function scrollbarWidth() {
+  if (cachedScrollbar >= 0) return cachedScrollbar;
+  const d = document.createElement('div');
+  d.style.cssText = 'position:absolute;top:-9999px;width:120px;height:120px;overflow-y:scroll';
+  document.body.appendChild(d);
+  cachedScrollbar = d.offsetWidth - d.clientWidth;
+  d.remove();
+  return cachedScrollbar;
+}
+
+function fitTerm(term, hostEl) {
+  const el = $('.term-host', hostEl);
+  if (!el || !term) return;
+  const w = el.clientWidth;
+  const h = el.clientHeight;
+  // pane 未激活时 display:none，量不到尺寸，直接跳过等下次 activate
+  if (w < 60 || h < 40) return;
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;visibility:hidden;font:13px "Cascadia Mono",Consolas,monospace';
+  probe.textContent = 'M'.repeat(80);
+  document.body.appendChild(probe);
+  const cw = probe.getBoundingClientRect().width / 80 || 8;
+  probe.remove();
+  // 用 xterm 实际渲染的行高，避免硬编码算错行数
+  const rowEl = el.querySelector('.xterm-rows > div');
+  const measured = rowEl ? rowEl.getBoundingClientRect().height : 0;
+  const ch = measured >= 8 ? measured : 16;
+  const cols = Math.max(20, Math.floor((w - 18 - scrollbarWidth()) / cw));
+  const rows = Math.max(8, Math.floor((h - 14) / ch));
+  if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+}
+window.addEventListener('resize', () => panes.forEach((p) => p.term && fitTerm(p.term, p.el)));
+
+/* ---------- file tree ---------- */
+
+async function loadTree() {
+  try {
+    treeRows = await api.ListFiles(currentDir);
+    renderTree();
+  } catch (err) {
+    treeEl.innerHTML = `<div class="tree-row">${esc(err.message || String(err))}</div>`;
+  }
+}
+
+function renderTree() {
+  treeEl.innerHTML = '';
+  if (currentDir !== HOME) {
+    const row = document.createElement('div');
+    row.className = 'tree-row';
+    row.innerHTML = '<span class="ic">◂</span><span class="nm">..</span>';
+    row.addEventListener('dblclick', () => { currentDir = dirName(currentDir); updateCwd(); loadTree(); });
+    treeEl.appendChild(row);
+  }
+  for (const item of treeRows) {
+    const row = document.createElement('div');
+    row.className = 'tree-row' + (selectedPath === item.path ? ' active' : '');
+    row.draggable = true;
+    row.dataset.path = item.path;
+    row.innerHTML = `<span class="ic ${iconCls(item.name, item.kind)}">${iconOf(item.name, item.kind)}</span><span class="nm">${esc(item.name)}</span>
+      <span class="act"><button data-a="open" title="打开">↗</button><button data-a="rename" title="重命名 F2">✎</button><button class="danger" data-a="delete" title="删除">×</button></span>`;
+    row.addEventListener('click', (e) => {
+      if (e.target.dataset.a) return;
+      selectedPath = item.path;
+      treeEl.focus();          // #fileTree 有 tabindex，聚焦后 F2 才收得到
+      treeEl.querySelectorAll('.tree-row').forEach((r) => r.classList.toggle('active', r === row));
+    });
+    row.addEventListener('dblclick', () => {
+      if (item.kind === 'dir') { currentDir = item.path; updateCwd(); loadTree(); }
+      else openFile(item.path);
+    });
+    row.addEventListener('contextmenu', (e) => { e.preventDefault(); showCtx(e.clientX, e.clientY, item); });
+    row.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/pwnbox-path', item.path));
+    row.querySelectorAll('[data-a]').forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (b.dataset.a === 'open') item.kind === 'dir' ? (currentDir = item.path, updateCwd(), loadTree()) : openFile(item.path);
+      if (b.dataset.a === 'rename') renameRow(row, item);
+      if (b.dataset.a === 'delete') deletePath(item.path);
+    }));
+    treeEl.appendChild(row);
+  }
+  $('#sbCount').textContent = `${treeRows.length} 项`;
+}
+
+function updateCwd() {
+  $('#toolCwd').textContent = currentDir;
+  const p = activePane();
+  if (p) {
+    p.cwd = currentDir;
+    if (p.pathEl) { p.pathEl.textContent = currentDir; p.pathEl.title = currentDir; }
+  }
+}
+
+async function openFile(path) {
+  const existing = panes.find((p) => p.type === 'editor' && p.path === path);
+  if (existing) { activate(existing.id); return; }
+  try {
+    const content = await api.ReadTextFile(path);
+    createEditor(path, content, currentDir);
+    selectedPath = path;
+    renderTree();
+  } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+async function newFile() {
+  let name = 'untitled';
+  let path = joinPath(currentDir, name);
+  let i = 1;
+  while (treeRows.some((r) => r.path === path)) path = joinPath(currentDir, `untitled-${i++}`);
+  try {
+    await api.CreateFile(path);
+    await loadTree();
+    await openFile(path);
+    const row = [...treeEl.querySelectorAll('.tree-row')].find((r) => r.dataset.path === path);
+    if (row) renameRow(row, { path, name: baseName(path), kind: 'file' });
+  } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+async function newDir() {
+  let name = 'untitled_dir';
+  let path = joinPath(currentDir, name);
+  let i = 1;
+  while (treeRows.some((r) => r.path === path)) path = joinPath(currentDir, `untitled_dir-${i++}`);
+  try {
+    await api.CreateDirectory(path);
+    await loadTree();
+    const row = [...treeEl.querySelectorAll('.tree-row')].find((r) => r.dataset.path === path);
+    if (row) renameRow(row, { path, name: baseName(path), kind: 'dir' });
+  } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+function renameRow(row, item) {
+  const nm = $('.nm', row);
+  if (!nm) return;
+  const input = document.createElement('input');
+  input.value = item.name;
+  nm.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (ok) => {
+    if (done) return;
+    done = true;
+    const name = input.value.trim();
+    if (!ok || !name || name === item.name) { renderTree(); return; }
+    const next = joinPath(dirName(item.path), name);
+    try {
+      await api.RenamePath(item.path, next);
+      panes.filter((p) => p.path === item.path).forEach((p) => { p.path = next; p.title = name; });
+      selectedPath = next;
+      await loadTree();
+      renderTabs();
+    } catch (err) { toast(err.message || String(err), 'error'); renderTree(); }
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') finish(true);
+    if (e.key === 'Escape') finish(false);
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+async function deletePath(path) {
+  if (!path || path === HOME) return;
+  const ok = await askConfirm({
+    title: '删除文件',
+    message: '此操作不可撤销，确认删除？',
+    detail: path,
+    okText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api.DeletePath(path);
+    [...panes].filter((p) => p.path === path || (p.type === 'editor' && p.path.startsWith(path + '/'))).forEach((p) => closePane(p.id));
+    await loadTree();
+  } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+function showCtx(x, y, item) {
+  ctxMenu.innerHTML = item
+    ? `<button data-c="open">打开</button><button data-c="rename">重命名</button><button data-c="copy">复制路径</button><button class="danger" data-c="delete">删除</button>`
+    : `<button data-c="newfile">新建文件</button><button data-c="newdir">新建文件夹</button>`;
+  ctxMenu.style.left = `${Math.min(x, innerWidth - 180)}px`;
+  ctxMenu.style.top = `${Math.min(y, innerHeight - 120)}px`;
+  ctxMenu.classList.add('on');
+  ctxMenu.dataset.path = item?.path || currentDir;
+  ctxMenu.dataset.kind = item?.kind || 'dir';
+  ctxMenu.querySelectorAll('[data-c]').forEach((b) => b.addEventListener('click', () => {
+    const p = ctxMenu.dataset.path;
+    ctxMenu.classList.remove('on');
+    if (b.dataset.c === 'open') item.kind === 'dir' ? (currentDir = p, updateCwd(), loadTree()) : openFile(p);
+    if (b.dataset.c === 'rename') renameRow([...treeEl.querySelectorAll('.tree-row')].find((r) => r.dataset.path === p), item);
+    if (b.dataset.c === 'copy') { navigator.clipboard?.writeText(p).catch(() => {}); toast('已复制路径', 'ok'); }
+    if (b.dataset.c === 'delete') deletePath(p);
+    if (b.dataset.c === 'newfile') newFile();
+    if (b.dataset.c === 'newdir') newDir();
+  }));
+}
+
+function collectLeafIds(node, out = []) {
+  if (!node) return out;
+  if (node.k === 'leaf') out.push(node.id);
+  else { collectLeafIds(node.a, out); collectLeafIds(node.b, out); }
+  return out;
+}
+
+async function closeGroup(g) {
+  if (!g) return;
+  const dirty = collectLeafIds(g.root).map(paneById).filter((p) => p && p.type === 'editor' && p.dirty);
+  if (dirty.length) {
+    const ok = await askConfirm({
+      title: '有未保存的修改',
+      message: `这个页签里有 ${dirty.length} 个文件未保存（${dirty.map((p) => baseName(p.path)).join('、')}），确定关闭吗？`,
+      okText: '放弃并关闭',
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  for (const pid of collectLeafIds(g.root)) closePane(pid);
+}
+
+function showTabCtx(x, y, g) {
+  const names = collectLeafIds(g.root).map((id) => paneById(id)).filter(Boolean);
+  tabMenu.innerHTML = `<button data-c="rename">重命名页签</button>
+    ${names.length > 1 ? '<button data-c="splitH">左右分屏</button><button data-c="splitV">上下分屏</button>' : ''}
+    <button data-c="close">关闭本页签</button>
+    <button data-c="others">关闭其他页签</button>
+    <button class="danger" data-c="all">关闭所有</button>`;
+  tabMenu.style.left = `${Math.min(x, innerWidth - 180)}px`;
+  tabMenu.style.top = `${Math.min(y, innerHeight - 140)}px`;
+  tabMenu.classList.add('on');
+  tabMenu.querySelectorAll('[data-c]').forEach((b) => b.addEventListener('click', () => {
+    tabMenu.classList.remove('on');
+    const c = b.dataset.c;
+    if (c === 'rename') {
+      const label = tabs.querySelector(`.tab[data-id="${g.id}"] .tab-title`);
+      if (label) renameTab(g, label);
+      else activate(firstLeaf(g.root)?.id || '');
+    } else if (c === 'splitH' || c === 'splitV') {
+      const anchorPane = g.activeId && paneById(g.activeId) ? paneById(g.activeId) : null;
+      if (anchorPane) splitPane(anchorPane, c === 'splitH' ? 'h' : 'v');
+    } else if (c === 'close') {
+      closeGroup(g);
+    } else if (c === 'others') {
+      for (const other of [...groups]) if (other.id !== g.id) closeGroup(other);
+    } else if (c === 'all') {
+      for (const other of [...groups]) closeGroup(other);
+    }
+  }));
+}
+
+document.addEventListener('click', (e) => {
+  if (!ctxMenu.contains(e.target)) ctxMenu.classList.remove('on');
+  if (!tabMenu.contains(e.target)) tabMenu.classList.remove('on');
+});
+
+$('#sbAdd').addEventListener('click', newFile);
+$('#sbUpload')?.addEventListener('click', () => $('#filePicker').click());
+$('#sbToggle').addEventListener('click', () => {
+  const sb = $('#fileSidebar');
+  if (sb.classList.contains('collapsed')) {
+    sb.classList.remove('collapsed');
+    sb.style.width = `${sbWidth}px`;
+    loadTree();
+  } else {
+    sbWidth = parseInt(sb.style.width || sbWidth, 10);
+    localStorage.setItem('pwnbox.sbWidth', String(sbWidth));
+    sb.classList.add('collapsed');
+  }
+});
+$('#fileSidebar').style.width = `${sbWidth}px`;
+$('#sbResize').addEventListener('pointerdown', (e) => {
+  const sb = $('#fileSidebar');
+  const startX = e.clientX;
+  const startW = sb.getBoundingClientRect().width;
+  $('#sbResize').setPointerCapture(e.pointerId);
+  sb.style.transition = 'none';
+  const move = (ev) => {
+    sbWidth = Math.max(140, Math.min(380, startW + ev.clientX - startX));
+    sb.style.width = `${sbWidth}px`;
+  };
+  const up = () => {
+    $('#sbResize').removeEventListener('pointermove', move);
+    $('#sbResize').removeEventListener('pointerup', up);
+    localStorage.setItem('pwnbox.sbWidth', String(sbWidth));
+    sb.style.transition = '';
+    panes.forEach((p) => p.term && fitTerm(p.term, p.el));
+  };
+  $('#sbResize').addEventListener('pointermove', move);
+  $('#sbResize').addEventListener('pointerup', up);
+});
+treeEl.addEventListener('contextmenu', (e) => {
+  if (!e.target.closest('.tree-row')) { e.preventDefault(); showCtx(e.clientX, e.clientY, null); }
+});
+treeEl.addEventListener('keydown', (e) => {
+  if (e.key === 'F2' && selectedPath) {
+    const row = [...treeEl.querySelectorAll('.tree-row')].find((r) => r.dataset.path === selectedPath);
+    if (row) renameRow(row, { path: selectedPath, name: baseName(selectedPath), kind: 'file' });
+  }
+});
+
+/* ---------- file drop ---------- */
+
+function installDrop(el, overlay, getCwd) {
+  el.addEventListener('dragover', (e) => { e.preventDefault(); overlay.classList.add('on'); });
+  el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) overlay.classList.remove('on'); });
+  el.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    overlay.classList.remove('on');
+    const fromTree = e.dataTransfer.getData('text/pwnbox-path');
+    if (fromTree) {
+      const dest = joinPath(getCwd(), baseName(fromTree));
+      try { await api.RenamePath(fromTree, dest); await loadTree(); toast(`已移动到 ${dest}`, 'ok'); }
+      catch (err) { toast(err.message || String(err), 'error'); }
+      return;
+    }
+    for (const file of e.dataTransfer.files) {
+      try {
+        const data = await fileToBase64(file);
+        await api.UploadFile(joinPath(getCwd(), file.name), data);
+        toast(`已上传 ${file.name}`, 'ok');
+      } catch (err) { toast(err.message || String(err), 'error'); }
+    }
+    loadTree();
+  });
+}
+installDrop(stack, $('#stackDrop'), () => currentDir);
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const bytes = new Uint8Array(reader.result);
+      let out = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      resolve(btoa(out));
+    };
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+$('#filePicker').addEventListener('change', async (e) => {
+  const picked = [...e.target.files];
+  let okCount = 0;
+  for (const file of picked) {
+    try {
+      await api.UploadFile(joinPath(currentDir, file.name), await fileToBase64(file));
+      okCount += 1;
+    } catch (err) { toast(err.message || String(err), 'error'); }
+  }
+  e.target.value = '';
+  if (okCount) toast(`已上传 ${okCount} 个文件`, 'ok');
+  loadTree();
+});
+
+/* ---------- events from Go ---------- */
+
+window.runtime.EventsOn('pwnbox:terminal', (msg) => {
+  const p = paneById(msg.session);
+  if (!p || !p.term) return;
+  if (msg.type === 'stdout' || msg.type === 'stderr') p.term.write(msg.data);
+  if (msg.type === 'error') p.term.write(`\r\n\x1b[31m${msg.data}\x1b[0m\r\n`);
+  // shell 正常 exit 属于预期行为，用会自愈的 toast，别把状态栏钉死
+  if (msg.type === 'exit') {
+    p.conn = 'exit';
+    if (p.id === activeId) toast(`会话 ${p.title} 已退出`, 'warn');
+  }
+});
+window.runtime.EventsOn('pwnbox:terminal-error', (msg) => {
+  const p = paneById(msg.session);
+  if (p?.term) p.term.write(`\r\n\x1b[31m${msg.data}\x1b[0m\r\n`);
+  // pane 已被关闭/摘走时不再污染全局状态栏（旧实现无条件 setStatus，导致永久红字）
+  if (!p || p.closing) return;
+  p.conn = 'down';
+  if (p.id === activeId) syncConnStatus();
+});
+window.runtime.EventsOn('pwnbox:terminal-closed', async (msg) => {
+  const p = paneById(msg.session);
+  if (!p?.term || p.closing) return;
+  p.term.write('\r\n\x1b[90m[连接已关闭]\x1b[0m\r\n');
+  // 容器被重建或 VM 重启后旧 PTY 必然失效，自动重连一次（AttachTerminal 内部会按需重建容器）
+  p.reconnects = (p.reconnects || 0) + 1;
+  if (p.reconnects > 3) {
+    p.conn = 'dead';
+    if (p.id === activeId) syncConnStatus();
+    p.term.write('\x1b[90m[多次重连失败，请点「+ 终端」新开一个]\x1b[0m\r\n');
+    return;
+  }
+  p.conn = 'down';
+  if (p.id === activeId) syncConnStatus();
+  p.term.write('\x1b[90m[正在重连…]\x1b[0m\r\n');
+  try {
+    await api.AttachTerminal(p.id, p.cwd || currentDir);
+    p.conn = 'up';
+    if (p.id === activeId) syncConnStatus();
+    p.term.write('\x1b[32m[已重连]\x1b[0m\r\n');
+    setTimeout(() => { p.reconnects = 0; }, 4000);
+  } catch (err) {
+    p.conn = 'down';
+    if (p.id === activeId) syncConnStatus();
+    p.term.write(`\x1b[31m[重连失败: ${err.message || err}]\x1b[0m\r\n`);
+  }
+});
+
+/* ---------- toolbar & navigation ---------- */
+
+$('#newTerm').addEventListener('click', () => createTerminal('shell', currentDir));
+$('#newGdb').addEventListener('click', async () => {
+  const p = await createTerminal('gdb · pwndbg', currentDir, 'gdb -q\n');
+  toast('pwndbg 已就绪，可 target remote 连接调试', 'ok');
+});
+$('#addTab').addEventListener('click', () => createTerminal('shell', currentDir));
+$('#splitH').addEventListener('click', () => splitPane(activePane(), 'h'));
+$('#splitV').addEventListener('click', () => splitPane(activePane(), 'v'));
+
+// 分屏快捷键：document 捕获阶段拦截，避免被 xterm 当成普通按键发给 PTY
+document.addEventListener('keydown', (e) => {
+  if (!e.ctrlKey || !e.shiftKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'd' || k === 'e') {
+    e.preventDefault();
+    e.stopPropagation();
+    splitPane(activePane(), k === 'd' ? 'h' : 'v');
+  }
+}, true);
+
+/* ---------- 联动调试：容器写请求 → 应用分屏开 pwndbg ---------- */
+
+const DBG_DIR = WORKSPACE + '/.pwnbox';
+let dbgBusy = false;
+let dbgSeen = new Set();
+
+async function openDebugPane(req) {
+  const anchor = activePane();
+  const title = req.title || 'pwndbg';
+  const p = await createTerminal('gdb · ' + title, req.cwd || currentDir, req.cmd + '\n',
+    anchor ? { anchor, dir: 'h' } : {});
+  setStatus('联动调试已开：' + title, 'ok');
+  return p;
+}
+
+async function pollDebugRequests() {
+  if (dbgBusy || document.hidden) return;
+  if (!panes.some((p) => p.type === 'term')) return;   // 没有终端时没必要轮询
+  dbgBusy = true;
+  try {
+    const items = await api.ListFiles(DBG_DIR).catch(() => null);
+    if (!items || !items.length) return;
+    const reqs = items.filter((it) => it.kind !== 'dir' && /^req-.*\.json$/.test(it.name)).sort((a, b) => (a.name < b.name ? -1 : 1));
+    for (const it of reqs) {
+      if (dbgSeen.has(it.name)) continue;
+      dbgSeen.add(it.name);
+      let body = '';
+      try { body = await api.ReadTextFile(it.path); } catch (_) { continue; }
+      await api.DeletePath(it.path).catch(() => {});
+      let j = null;
+      try { j = JSON.parse(body); } catch (_) { continue; }
+      if (j && j.cmd) await openDebugPane(j);
+    }
+    if (dbgSeen.size > 40) dbgSeen = new Set([...dbgSeen].slice(-20));
+  } catch (_) {
+    /* 忽略：容器未就绪时静默重试 */
+  } finally {
+    dbgBusy = false;
+  }
+}
+
+setInterval(pollDebugRequests, 2000);
+$('#resetBtn').addEventListener('click', async () => {
+  const ok = await askConfirm({
+    title: '重置沙箱',
+    message: '容器内所有文件改动会丢失。确认重置？',
+    okText: '重置',
+    danger: true,
+  });
+  if (!ok) return;
+  setStatus('重置中…', 'busy');
+  try {
+    panes.filter((p) => p.type === 'term').forEach((p) => closePane(p.id));
+    await api.ResetSandbox();
+    await api.CreateDirectory(WORKSPACE);
+    await createTerminal('shell', WORKSPACE);
+    await loadTree();
+    toast('沙箱已重置', 'ok');
+  } catch (err) { toast(err.message || String(err), 'error'); }
+});
+$('#destroyBtn').addEventListener('click', async () => {
+  const ok = await askConfirm({
+    title: '销毁容器',
+    message: '做题容器将被销毁，容器内未落盘的内容会丢失。',
+    okText: '销毁',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    panes.slice().forEach((p) => closePane(p.id));
+    await api.DestroySandbox();
+    toast('容器已销毁', 'warn');
+  } catch (err) { toast(err.message || String(err), 'error'); }
+});
+
+function switchView(view) {
+  const btn = document.querySelector(`#nav button[data-view="${view}"]`);
+  if (!btn) return;
+  document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
+  if (view === 'images') { refreshImages(); refreshDisk(); }
+  if (view === 'settings') refreshSettings();
+}
+$('#nav').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-view]');
+  if (btn) switchView(btn.dataset.view);
+});
+$('#envSwitch').addEventListener('click', () => switchView('images'));
+
+/* ---------- window controls (frameless) ---------- */
+
+const winRT = window.runtime || {};
+$('#winMin').addEventListener('click', () => winRT.WindowMinimise && winRT.WindowMinimise());
+$('#winMax').addEventListener('click', () => winRT.WindowToggleMaximise && winRT.WindowToggleMaximise());
+$('#winClose').addEventListener('click', () => winRT.Quit && winRT.Quit());
+
+/* ---------- storage ---------- */
+
+function fmtBytes(n) {
+  if (!n || n < 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+async function refreshDisk() {
+  try {
+    const d = await api.DiskUsage();
+    $('#diskDir').textContent = d.dataDir || '—';
+    $('#diskDir').title = d.dataDir || '';
+    $('#diskVM').textContent = fmtBytes(d.vmBytes);
+    $('#diskImages').textContent = fmtBytes(d.imagesBytes);
+    $('#diskKernels').textContent = fmtBytes(d.kernelsBytes);
+    $('#diskTotal').textContent = fmtBytes(d.totalBytes);
+    const used = d.diskTotal ? ((d.diskTotal - d.diskFree) / d.diskTotal) * 100 : 0;
+    $('#diskFree').textContent = d.diskTotal
+      ? `磁盘已用 ${used.toFixed(0)}% · 可用 ${fmtBytes(d.diskFree)} / ${fmtBytes(d.diskTotal)}`
+      : `可用 ${fmtBytes(d.diskFree)}`;
+    $('#diskBar').style.width = `${Math.max(1.5, Math.min(100, used)).toFixed(1)}%`;
+  } catch (err) {
+    $('#diskDir').textContent = err.message || String(err);
+  }
+}
+$('#diskRefresh') && $('#diskRefresh').addEventListener('click', refreshDisk);
+$('#diskOpen') && $('#diskOpen').addEventListener('click', () => api.OpenDataDir().catch((e) => toast(e.message || String(e), 'error')));
+
+async function refreshDataDir() {
+  try {
+    $('#setDataDir').textContent = await api.DataDir();
+    $('#setDataDir').title = $('#setDataDir').textContent;
+    $('#setDataDirDefault').textContent = await api.DefaultDataDir();
+  } catch (err) { $('#setDataDir').textContent = err.message || String(err); }
+}
+$('#pickDataDir').addEventListener('click', async () => {
+  try {
+    const dir = await api.PickDataDir();
+    if (!dir) return;
+    toast('正在迁移数据…', 'busy');
+    await api.SetDataDir(dir);
+    await refreshDataDir();
+    toast('数据目录已切换，重启应用后生效', 'ok');
+  } catch (err) { toast(err.message || String(err), 'error'); }
+});
+$('#usePortableDir').addEventListener('click', async () => {
+  try {
+    const dir = await api.DefaultDataDir();
+    const ok = await askConfirm({
+      title: '切换数据目录',
+      message: '将数据目录设为程序目录下的 data？镜像与内核会复制过去，虚拟机磁盘将重建。',
+      detail: dir,
+      okText: '继续',
+    });
+    if (!ok) return;
+    toast('正在迁移数据…', 'busy');
+    await api.SetDataDir(dir);
+    await refreshDataDir();
+    toast('数据目录已切换，重启应用后生效', 'ok');
+  } catch (err) { toast(err.message || String(err), 'error'); }
+});
+$('#openDataDir').addEventListener('click', () => api.OpenDataDir().catch((e) => toast(e.message || String(e), 'error')));
+
+$('#themeBtn').addEventListener('click', () => {
+  const dark = document.documentElement.classList.toggle('dark');
+  localStorage.setItem('pwnbox.theme', dark ? 'dark' : 'light');
+});
+if (localStorage.getItem('pwnbox.theme') === 'dark') document.documentElement.classList.add('dark');
+
+const RAW_SNIPPET = `await fetch('http://127.0.0.1:9222/raw', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ action: 'click', selector: '#newTerm' })
+});`;
+function syncRawUI(on) {
+  $('#rawBtn').textContent = on ? 'AI 接管中' : 'AI 接管';
+  $('#rawBtn').classList.toggle('on', on);
+  $('#rawBtn').setAttribute('aria-pressed', String(on));
+  $('#setRaw').textContent = on ? '已开放 · 127.0.0.1:9222' : '未开放';
+  const st = $('#stRaw');
+  if (st) st.textContent = on ? '127.0.0.1:9222 · 已开放' : '127.0.0.1:9222 · 未开放';
+}
+$('#rawBtn').addEventListener('click', async () => {
+  const btn = $('#rawBtn');
+  btn.disabled = true;
+  try {
+    const on = await api.ToggleRawControl();
+    syncRawUI(on);
+    toast(on ? 'AI 接管已开放 · 127.0.0.1:9222' : 'AI 接管已关闭', 'ok');
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  } finally { btn.disabled = false; }
+});
+$('#copyRaw').addEventListener('click', () => {
+  navigator.clipboard?.writeText(RAW_SNIPPET)
+    .then(() => toast('已复制接入示例', 'ok'))
+    .catch(() => toast('复制失败，请手动选中复制', 'error'));
+});
+
+async function refreshRawLog() {
+  try {
+    const [p, text] = await Promise.all([api.RawLogPath(), api.ReadRawLog()]);
+    $('#setRawLogPath').textContent = p;
+    $('#setRawLogPath').title = p;
+    const lines = text.split('\n').filter(Boolean);
+    const box = $('#rawLogBox');
+    if (!lines.length) { box.textContent = '尚无外部操作记录'; box.classList.remove('has'); return; }
+    box.classList.add('has');
+    box.textContent = lines.slice(-30).join('\n'); // 只显示最近 30 条，完整内容用「打开日志」
+    box.scrollTop = box.scrollHeight;
+  } catch (err) {
+    $('#rawLogBox').textContent = '读取失败：' + (err.message || String(err));
+  }
+}
+$('#openRawLog').addEventListener('click', () => api.OpenRawLog().catch((e) => toast(e.message || String(e), 'error')));
+$('#clearRawLog').addEventListener('click', async () => {
+  const ok = await askConfirm({
+    title: '清空外部操作日志',
+    message: '清空后无法恢复，确认清空外部操作日志？',
+    okText: '清空',
+  });
+  if (!ok) return;
+  try { await api.ClearRawLog(); refreshRawLog(); toast('外部操作日志已清空', 'ok'); }
+  catch (e) { toast(e.message || String(e), 'error'); }
+});
+
+async function refreshImages() {
+  const list = $('#imageList');
+  list.innerHTML = '<div class="panel">读取中…</div>';
+  try {
+    const images = await api.ListImages();
+    const current = await api.CurrentImage();
+    if (!images.length) { list.innerHTML = '<div class="panel">暂无可用镜像，请先导入离线镜像包</div>'; return; }
+    list.innerHTML = images.map((im) => {
+      const tag = `${im.name}:${im.tag}`;
+      const active = tag === current;
+      return `<div class="panel"><div class="section-head"><span class="section-title">${esc(tag)}</span>${active ? '<span class="tag ok">当前</span>' : ''}</div>
+        <div class="kv"><label>架构</label><span>amd64</span></div>
+        <div class="kv"><label>大小</label><span>${(im.size / 1048576).toFixed(0)} MiB</span></div>
+        <div class="kv"><label>Digest</label><span class="mono">${esc(im.digest.slice(0, 24))}…</span></div>
+        <button class="btn sm ${active ? '' : 'primary'}" data-img="${esc(tag)}" ${active ? 'disabled' : ''}>${active ? '使用中' : '使用此环境'}</button></div>`;
+    }).join('');
+    list.querySelectorAll('[data-img]').forEach((b) => b.addEventListener('click', async () => {
+      try {
+        await api.UseImage(b.dataset.img);
+        $('#envName').textContent = b.dataset.img;
+        $('#stEnv').textContent = b.dataset.img;
+        toast('已切换镜像，点击「重置」生效', 'ok');
+        refreshImages();
+      } catch (err) { toast(err.message || String(err), 'error'); }
+    }));
+  } catch (err) { list.innerHTML = `<div class="panel">${esc(err.message || String(err))}</div>`; }
+}
+$('#refreshImages').addEventListener('click', refreshImages);
+
+/* ---------- 离线镜像导入 ---------- */
+
+const fmtMB = (n) => (n / 1048576).toFixed(0);
+
+window.runtime.EventsOn('pwnbox:import', (p) => {
+  const bar = $('#importBar');
+  if (!bar) return;
+  bar.hidden = false;
+  const pct = Math.max(0, Math.min(100, p.percent || 0));
+  $('#importFill').style.width = pct + '%';
+  $('#importFill').style.background = 'var(--primary-soft)';
+  $('#importText').textContent = p.done
+    ? '传输完成，正在校验镜像…'
+    : `导入中 ${pct}%（${fmtMB(p.read)} / ${fmtMB(p.total)} MB）`;
+});
+
+$('#importImage').addEventListener('click', async () => {
+  const btn = $('#importImage');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '导入中…';
+
+  const bar = $('#importBar');
+  bar.hidden = false;
+  $('#importFill').style.width = '0%';
+  $('#importFill').style.background = 'var(--primary-soft)';
+  $('#importText').textContent = '正在选择镜像包…';
+
+  try {
+    const im = await (via || api.ImportImage)();
+    if (!im || !im.name) {           // 用户取消选择
+      toast('已取消导入', 'warn');
+      bar.hidden = true;
+      return;
+    }
+    $('#importFill').style.width = '100%';
+    $('#importText').textContent = `已导入 ${im.name}:${im.tag}`;
+    toast(`已导入 ${im.name}:${im.tag}`, 'ok');
+    await refreshImages();
+    await refreshDisk();
+    setTimeout(() => { if (!btn.disabled) bar.hidden = true; }, 5000);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    $('#importFill').style.width = '100%';
+    $('#importFill').style.background = 'var(--danger-soft)';
+    $('#importText').textContent = '导入失败：' + msg;
+    toast(msg, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '导入离线包';
+  }
+});
+
+async function refreshSettings() {
+  try {
+    const raw = await api.DaemonHealth();
+    const h = JSON.parse(raw);
+    const dep = (h.dependencies || []).find((d) => d.name === 'Accelerator');
+    const accel = dep?.status === 'ok' ? 'WHPX' : 'TCG';
+    $('#setHealth').textContent = dep?.status === 'ok' ? '正常' : (dep?.detail || '检查中');
+    $('#setAccel').textContent = dep?.status === 'ok' ? 'WHPX 硬件加速' : 'TCG 软件模拟';
+    $('#stAccel').textContent = accel;
+  } catch (err) { $('#setHealth').textContent = err.message || String(err); }
+  const rawOn = await api.RawControlEnabled();
+  syncRawUI(rawOn);
+  refreshRawLog();
+  try {
+    const release = await api.ReleaseOnClose();
+    $('#releaseToggle').checked = release;
+    updateReleaseHint(release);
+  } catch (err) { $('#releaseHint').textContent = err.message || String(err); }
+  refreshAiMode();
+  refreshDataDir();
+  try { if ($('#setVersion')) $('#setVersion').textContent = await api.AppVersion(); } catch (_) {}
+}
+$('#setRaw').textContent = '未开放';
+
+function updateReleaseHint(release) {
+  $('#releaseHint').textContent = release
+    ? '关闭窗口即停止虚拟机，释放内存；下次启动需冷启约 1 分钟'
+    : '关闭窗口仅断开终端，虚拟机常驻，下次启动秒连';
+}
+
+$('#releaseToggle').addEventListener('change', async (e) => {
+  const on = e.target.checked;
+  try {
+    await api.SetReleaseOnClose(on);
+    updateReleaseHint(on);
+    toast(on ? '关闭窗口时将释放沙箱内存' : '关闭窗口时保留沙箱', 'ok');
+  } catch (err) {
+    e.target.checked = !on;
+    toast(err.message || String(err), 'error');
+  }
+});
+
+/* ---------- RAW control ---------- */
+
+function feed(action, detail, ok = true) {
+  const body = $('#rawFeedBody');
+  const line = document.createElement('div');
+  line.innerHTML = `<span class="ev">${esc(action)}</span> ${esc(detail)} <span style="color:${ok ? 'var(--success)' : 'var(--danger)'}">${ok ? 'OK' : 'ERR'}</span>`;
+  body.appendChild(line);
+  body.scrollTop = body.scrollHeight;
+  $('#rawFeed').classList.add('on');
+  clearTimeout(feed.timer);
+  feed.timer = setTimeout(() => $('#rawFeed').classList.remove('on'), 4500);
+}
+$('#rawFeedClose').addEventListener('click', () => $('#rawFeed').classList.remove('on'));
+
+function focusMark(el) {
+  document.querySelectorAll('.raw-focus').forEach((x) => x.classList.remove('raw-focus'));
+  if (el) {
+    el.classList.add('raw-focus');
+    setTimeout(() => el.classList.remove('raw-focus'), 1800);
+    el.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function termPane(session) {
+  return paneById(session)
+    || panes.find((p) => p.type === 'term' && p.id === activeId)
+    || panes.find((p) => p.type === 'term');
+}
+
+function screenText(p, maxLines = 80) {
+  if (!p?.term) return '';
+  const b = p.term.buffer.active;
+  const out = [];
+  for (let i = 0; i < b.length; i++) {
+    const line = b.getLine(i);
+    if (line) out.push(line.translateToString(true));
+  }
+  return out.slice(-maxLines).join('\n');
+}
+
+async function waitTermDone(p, timeout = 8000) {
+  const start = Date.now();
+  let lastLen = -1;
+  let quietSince = Date.now();
+  while (Date.now() - start < timeout) {
+    await new Promise((r) => setTimeout(r, 120));
+    if (!p?.term) return;
+    const b = p.term.buffer.active;
+    let last = '';
+    for (let i = b.length - 1; i >= 0; i--) {
+      const line = b.getLine(i);
+      const text = line ? line.translateToString(true).trimEnd() : '';
+      if (text) { last = text; break; }
+    }
+    if (b.length !== lastLen) {
+      lastLen = b.length;
+      quietSince = Date.now();
+    }
+    // 提示符回来（# 或 $）且已经跑了一小会儿，视为命令结束
+    if (Date.now() - start > 700 && /[#$] $/.test(last)) return;
+    // 没有提示符的交互输出，稳定 6s 才返回，避免 gdb/pwndbg 启动期被误判为结束
+    if (Date.now() - quietSince > 6000) return;
+  }
+}
+
+async function postRawResult(requestId, ok, detail, output) {
+  if (!requestId) return;
+  try {
+    await fetch('http://127.0.0.1:9222/raw/result', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ request_id: requestId, ok, detail, output }),
+    });
+  } catch (_) { /* 回执失败不影响界面动作 */ }
+}
+
+window.runtime.EventsOn('pwnbox:raw', async (cmd) => {
+  let ok = true;
+  let detail = '';
+  let output = '';
+  try {
+    switch (cmd.action) {
+      case 'click': {
+        const el = document.querySelector(cmd.selector);
+        if (!el) throw new Error(`selector not found: ${cmd.selector}`);
+        focusMark(el); el.focus(); el.click(); detail = cmd.selector; break;
+      }
+      case 'type': {
+        const el = cmd.selector ? document.querySelector(cmd.selector) : document.activeElement;
+        focusMark(el);
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+          el.value += cmd.text;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        } else {
+          const p = termPane(cmd.session);
+          if (!p?.term) throw new Error('no terminal pane');
+          await api.TerminalInput(p.id, cmd.text);
+        }
+        detail = `${cmd.selector || 'terminal'} ← ${cmd.text.slice(0, 24)}`; break;
+      }
+      case 'key': {
+        const el = document.activeElement || document.body;
+        focusMark(el);
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: cmd.key, bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { key: cmd.key, bubbles: true }));
+        detail = cmd.key; break;
+      }
+      case 'eval': {
+        let r;
+        try {
+          // 表达式形式优先，便于 AI 直接拿返回值
+          r = await new Function(`return (${cmd.code}\n)`)();
+        } catch (_) {
+          // 语句形式兜底
+          r = await new Function(cmd.code)();
+        }
+        output = typeof r === 'string' ? r : JSON.stringify(r ?? '');
+        detail = `${cmd.code.slice(0, 36)}…`; break;
+      }
+      case 'terminal-write': {
+        const p = termPane(cmd.session);
+        if (!p?.term) throw new Error('no terminal pane');
+        p.term.write(cmd.text); detail = `${p.title} ← ${cmd.text.slice(0, 24)}`; break;
+      }
+      case 'screen': {
+        const p = termPane(cmd.session);
+        if (!p?.term) throw new Error('no terminal pane');
+        output = screenText(p);
+        detail = `screen ${p.title}`; break;
+      }
+      case 'exec-visible': {
+        const p = termPane(cmd.session);
+        if (!p?.term) throw new Error('no terminal pane');
+        if (activeId !== p.id) activate(p.id);   // 强制把终端页签切到前台，保证用户看得见
+        const text = cmd.text.endsWith('\n') || cmd.text.endsWith('\r') ? cmd.text : cmd.text + '\r';
+        await api.TerminalInput(p.id, text);
+        await waitTermDone(p, cmd.wait_ms ? Math.min(cmd.wait_ms, 120000) : 8000);
+        output = screenText(p);
+        detail = `visible: ${cmd.text.slice(0, 48)}`;
+        clearTimeout(fsRefreshTimer);
+        fsRefreshTimer = setTimeout(loadTree, 200);
+        break;
+      }
+      case 'new-terminal': {
+        await createTerminal(cmd.text || 'shell', cmd.cwd || currentDir); detail = 'new terminal'; break;
+      }
+      case 'open-file': {
+        await openFile(cmd.path); detail = cmd.path; break;
+      }
+      case 'run-file': {
+        await api.RunScript(cmd.path, cmd.cwd || currentDir); detail = cmd.path; break;
+      }
+      case 'upload': {
+        await api.UploadFile(cmd.path, cmd.text); await loadTree(); detail = cmd.path; break;
+      }
+      default: throw new Error(`unknown action: ${cmd.action}`);
+    }
+  } catch (err) { ok = false; detail = err.message || String(err); }
+  feed(cmd.action, detail, ok);
+  await postRawResult(cmd.request_id, ok, detail, output);
+});
+
+window.runtime.EventsOn('pwnbox:raw-error', (msg) => {
+  toast(`外部接口异常：${msg}`, 'error');
+  $('#setRaw').textContent = '异常 · ' + msg;
+  $('#rawBtn').disabled = false;
+  $('#rawBtn').textContent = 'AI 接管';
+});
+
+// 任何写文件/上传/删除/重命名后，后端都会发 pwnbox:fs；这里 debounce 重载文件树。
+window.runtime.EventsOn('pwnbox:fs', () => {
+  clearTimeout(fsRefreshTimer);
+  fsRefreshTimer = setTimeout(loadTree, 150);
+});
+// 兜底：终端里直接跑脚本创建的文件，也能在 5 秒内出现在侧栏。
+setInterval(() => {
+  if (document.hidden || !panes.some((p) => p.type === 'term')) return;
+  loadTree();
+}, 5000);
+
+/* ---------- AI takeover ---------- */
+
+function aiPrompt(mode) {
+  const visible = mode !== 'silent';
+  return `你是 pwnbox 的 AI 接管者。当前接管模式：${mode}。
+
+硬约束：
+${visible
+    ? '- 必须让用户看见每一步：命令只能通过 RAW 的 exec-visible / type / terminal-write 发到界面终端，并等待回显。\n- 禁止用 eval 调用 RunCommand/RunScript/UploadFile 等写操作，禁止 run-file。\n- 每次操作后可在 RAW 事件的 detail 里看到命令摘要，用户也能在终端里看到。'
+    : '- 允许 eval/RunCommand 静默执行；但每步仍要写 RAW 日志，并在回复里汇报进度。'}
+
+接管前先请求 GET http://127.0.0.1:9222/raw/health，读取 ai_mode / ai_policy 并以它为准。
+RAW 端点：POST http://127.0.0.1:9222/raw
+带 request_id + wait_ms 时，结果在响应的 result 字段返回。
+可见执行示例：
+{"action":"exec-visible","text":"cd /root/workspace && ls -l\\n","request_id":"r1","wait_ms":8000}
+读屏示例：
+{"action":"screen","request_id":"r2","wait_ms":1000}`;
+}
+
+async function refreshAiMode() {
+  try {
+    const mode = await api.AITakeoverMode();
+    if ($('#aiMode')) $('#aiMode').value = mode === 'silent' ? 'silent' : 'visible';
+    if ($('#aiModeHint')) {
+      $('#aiModeHint').textContent = mode === 'silent'
+        ? '静默执行：允许 AI 用 eval/RunCommand，界面只显示日志'
+        : '界面可见：AI 的命令必须发到终端，你能看到全过程';
+    }
+  } catch (err) {
+    if ($('#aiModeHint')) $('#aiModeHint').textContent = err.message || String(err);
+  }
+}
+
+$('#aiMode')?.addEventListener('change', async (e) => {
+  const mode = e.target.value === 'silent' ? 'silent' : 'visible';
+  try {
+    await api.SetAITakeoverMode(mode);
+    await refreshAiMode();
+    toast(mode === 'silent' ? 'AI 已切到静默执行' : 'AI 已切到界面可见', 'ok');
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  }
+});
+$('#copyAiPrompt')?.addEventListener('click', async () => {
+  try {
+    const mode = await api.AITakeoverMode();
+    await navigator.clipboard?.writeText(aiPrompt(mode));
+    toast('AI 接管提示词已复制', 'ok');
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  }
+});
+
+/* ---------- boot ---------- */
+
+function showBootError(err) {
+  const el = $('#bootError');
+  if (!el) return;
+  $('#bootErrorMsg').textContent = (err && err.message) || String(err);
+  el.hidden = false;
+  $('#reconnectBtn')?.classList.add('attention');
+}
+
+function hideBootError() {
+  const el = $('#bootError');
+  if (el) el.hidden = true;
+  $('#reconnectBtn')?.classList.remove('attention');
+}
+
+// reconnect 重新连接沙箱：不重启应用、不重建容器，只把 VM/容器拉回可用状态并重建 PTY 会话。
+// 用途：容器重启后残留的 "container is not running"、休眠唤醒后断连、daemon 被外部重启。
+let reconnectBusy = false;
+async function reconnect() {
+  if (reconnectBusy) return;
+  reconnectBusy = true;
+  hideBootError();
+  setStatus('重新连接中…', 'busy');
+  try {
+    // 幂等：已是就绪状态时直接返回，否则等容器真正可执行命令
+    await api.StartSandbox();
+    await api.CreateDirectory(WORKSPACE);
+    await loadTree();
+    if (!panes.length) {
+      await createTerminal('shell', WORKSPACE);
+    } else {
+      for (const p of panes) {
+        if (p.type !== 'term') continue;
+        try {
+          await api.AttachTerminal(p.id, p.cwd || WORKSPACE);
+          p.conn = 'up';
+        } catch (err) {
+          p.conn = 'down';
+          p.term?.write(`\r\n\x1b[31m重新连接失败: ${err.message || err}\x1b[0m\r\n`);
+        }
+      }
+      if (typeof syncConnStatus === 'function') syncConnStatus();
+    }
+    setStatus('已连接', 'ok', true);
+    toast('已重新连接沙箱', 'ok');
+  } catch (err) {
+    setStatus('连接失败', 'error', true);
+    showBootError(err);
+  } finally {
+    reconnectBusy = false;
+  }
+}
+
+/* ---------- 首次启动的阶段显示 ---------- */
+
+const BOOT_STAGES = {
+  daemon: '准备本地服务',
+  vm: '启动虚拟机',
+  image: '解包工具链镜像（首次约 1 分钟）',
+  start: '启动做题容器',
+  ready: '就绪',
+};
+let bootStage = 'daemon';
+
+// 阶段文案同时写进状态栏和还没收起的向导卡片：卡片挡着时也能看见"在动"
+function paintBoot(secs) {
+  const label = BOOT_STAGES[bootStage] || bootStage;
+  setStatus(`连接中… ${secs}s`, 'busy', true);
+  const card = $('#setupWizard');
+  if (!card || card.hidden) return;
+  const msg = $('#setupMsg');
+  if (msg) msg.textContent = `正在启动沙箱：${label} · 已用 ${secs}s`;
+}
+
+window.runtime.EventsOn('pwnbox:boot', (p) => {
+  bootStage = p.stage || bootStage;
+  paintBoot(p.elapsed == null ? 0 : p.elapsed);
+});
+
+async function boot() {
+  hideBootError();
+  setStatus('连接中…', 'busy');
+  try {
+    // 先做环境自检：缺运行时/缺资产/缺镜像时进安装向导，而不是直接抛错
+    const env = await api.EnvStatus();
+    if (!env.ready) {
+      setStatus('待安装', 'warn', true);
+      if (!wizardSuppressed) {
+        await openWizard(env);
+      } else {
+        showBootError(new Error(env.assets_ok
+          ? '镜像未就绪。到「镜像」页点「导入离线包」，或点下方「配置环境」重新走一遍向导'
+          : '运行环境不完整。点下方「配置环境」重新走一遍向导'));
+      }
+      return;
+    }
+    const current = await api.CurrentImage();
+    $('#envName').textContent = current;
+    $('#stEnv').textContent = current;
+    // 首次启动要把 545MB 镜像解包进空 VM 磁盘，可能几分钟；
+    // 状态栏显示已耗时，避免用户以为卡死。
+    let secs = 0;
+    const tick = setInterval(() => {
+      secs += 1;
+      setStatus(`连接中… ${secs}s`, 'busy', true);
+      paintBoot(secs);
+    }, 1000);
+    paintBoot(0);
+    try {
+      await api.StartSandbox();
+    } finally {
+      clearInterval(tick);
+    }
+    setStatus('已连接', 'ok', true);
+    // 启动成功：向导收起来，后续失败走启动失败面板而不是再弹向导
+    wizardSuppressed = true;
+    $('#setupWizard').hidden = true;
+    // 默认工作目录：干净的 workspace，不把 /root 的点文件摊在文件树里
+    await api.CreateDirectory(WORKSPACE);
+    await loadTree();
+    if (!panes.length) await createTerminal('shell', WORKSPACE);
+    refreshSettings();
+  } catch (err) {
+    setStatus('启动失败', 'error', true);
+    $('#setupWizard').hidden = true;
+    showBootError(err);
+  }
+}
+
+$('#bootRetry').addEventListener('click', () => { reconnect(); });
+$('#reconnectBtn')?.addEventListener('click', () => { reconnect(); });
+$('#bootSettings').addEventListener('click', () => { hideBootError(); switchView('settings'); });
+$('#bootWizard')?.addEventListener('click', async () => {
+  hideBootError();
+  wizardSuppressed = false;
+  await openWizard(await api.EnvStatus());
+});
+
+/* ---------- 首次运行向导：安装位置 / 数据目录 / 释放 / 导入镜像 ---------- */
+
+const wizard = { step: 1, installDir: '', dataDir: '', status: null, busy: false, failed: false };
+// 用户主动关掉向导（点「稍后再说」或导入完成）后，boot() 不允许再自动弹回来，
+// 否则会出现"点稍后再说没反应"——其实是关掉后又被一个迟到的 boot() 重新打开。
+let wizardSuppressed = false;
+
+function wizRenderChecks(st) {
+  const items = [
+    { ok: st.runtime_ok, label: '运行时', note: st.runtime_ok ? '已找到' : '缺失（不完整的分发包）' },
+    { ok: st.qemu_ok, label: 'QEMU', note: st.qemu_ok ? '已找到' : '缺失（不完整的分发包）' },
+    { ok: st.assets_ok, label: '启动资产', note: st.assets_note || '缺失' },
+    { ok: st.image_ok, label: '工具链镜像', note: st.image_ok ? st.image_tag : '未导入，稍后可补' },
+  ];
+  const el = $('#setupChecks');
+  if (!el) return;
+  el.innerHTML = items.map((i) => `<li data-ok="${i.ok ? 1 : 0}"><span class="mark">${i.ok ? '●' : '○'}</span><b>${esc(i.label)}</b><span>${esc(i.note)}</span></li>`).join('');
+  // 只在运行文件真缺的时候提示"安装包不完整"；已装好的环境本来就没有 assets/ 目录
+  if (!st.payload_ok && (!st.runtime_ok || !st.qemu_ok || !st.assets_ok)) {
+    el.insertAdjacentHTML('beforeend', '<li data-ok="0"><span class="mark">○</span><b>安装包</b><span>当前目录没有 qemu/ 与 assets/，请用完整安装包运行</span></li>');
+  }
+}
+
+function wizShow(step) {
+  wizard.step = step;
+  $('#setupStep').textContent = step + ' / 3';
+  $('#setupStep1').hidden = step !== 1;
+  $('#setupStep2').hidden = step !== 2;
+  $('#setupStep3').hidden = step !== 3;
+  // 复位上一轮留下的残留文案：否则"已导入，正在校验环境…"会和新的阶段叠在一起
+  $('#setupMsg').textContent = '';
+  const imp = $('#setupImportText');
+  if (imp) { imp.style.color = ''; imp.textContent = '未选择镜像文件'; }
+  const impBar = $('#setupImportBar');
+  if (impBar) impBar.hidden = true;
+  const impFill = $('#setupImportFill');
+  if (impFill) impFill.style.width = '0%';
+  const next = $('#setupNext');
+  const skip = $('#setupSkip');
+  next.dataset.retry = '';
+  if (step === 1) {
+    $('#setupTitle').textContent = '安装 pwnbox';
+    $('#setupSub').textContent = '只释放运行所需的文件，工具链镜像单独导入，安装包保持最小。';
+    next.textContent = '开始安装';
+    next.disabled = !(wizard.status && wizard.status.payload_ok);
+    skip.hidden = false;
+    $('#setupBundle').hidden = true;
+  } else if (step === 2) {
+    $('#setupTitle').textContent = '正在释放文件';
+    $('#setupSub').textContent = '把运行时、QEMU 与启动资产铺到选定目录。';
+    next.textContent = '安装中…';
+    next.disabled = true;
+    skip.hidden = true;
+    $('#setupBundle').hidden = true;
+  } else {
+    $('#setupTitle').textContent = '导入工具链镜像';
+    const bundled = Boolean(wizard.status && wizard.status.bundle_image);
+    $('#setupSub').textContent = bundled
+      ? '安装包里已带有工具链镜像，直接导入即可（约 545 MB，只需一次）。'
+      : '镜像到位后即可启动做题容器。';
+    $('#setupBundle').hidden = !bundled;
+    next.textContent = bundled ? '选择其他文件…' : '选择镜像文件…';
+    next.disabled = false;
+    skip.hidden = false;
+  }
+}
+
+async function openWizard(st) {
+  wizard.status = st || (await api.EnvStatus());
+  wizard.failed = false;
+  wizard.installDir = wizard.status.install_dir || '';
+  // 默认数据目录：安装位置旁边的 data，方便整体拷走
+  wizard.dataDir = wizard.installDir ? wizard.installDir + '\\data' : (wizard.status.data_dir || '');
+  $('#setupInstallPath').textContent = wizard.installDir || '（未确定）';
+  $('#setupDataPath').textContent = wizard.dataDir || '（未确定）';
+  wizRenderChecks(wizard.status);
+  $('#setupWizard').hidden = false;
+  const envReady = wizard.status.runtime_ok && wizard.status.qemu_ok && wizard.status.assets_ok;
+  // 环境已铺好、只缺镜像时直接进第 3 步
+  wizShow(envReady && !wizard.status.image_ok ? 3 : 1);
+}
+
+// 目录选择框：后端返回错误时给出提示，避免"点了没反应"
+async function pickFolder(title, def) {
+  try {
+    return await api.PickFolder(title, def);
+  } catch (err) {
+    console.error('PickFolder failed:', err);
+    toast('目录选择框打不开，请重试', 'error');
+    return '';
+  }
+}
+
+$('#setupPickInstall')?.addEventListener('click', async () => {
+  const prevDefault = wizard.installDir ? wizard.installDir + '\\data' : '';
+  const d = await pickFolder('选择安装位置', wizard.installDir);
+  if (d) {
+    wizard.installDir = d.replace(/[\\/]+$/, '');
+    $('#setupInstallPath').textContent = wizard.installDir;
+    // 数据目录还停在旧的默认值（旧安装位置\data）时跟着改；用户手动选过就不动
+    if (!wizard.dataDir || wizard.dataDir === prevDefault) {
+      wizard.dataDir = wizard.installDir + '\\data';
+      $('#setupDataPath').textContent = wizard.dataDir;
+    }
+  }
+});
+
+$('#setupPickData')?.addEventListener('click', async () => {
+  const d = await pickFolder('选择运行数据目录（虚拟机磁盘与镜像存放于此）', wizard.dataDir);
+  if (d) {
+    wizard.dataDir = d.replace(/[\\/]+$/, '');
+    $('#setupDataPath').textContent = wizard.dataDir;
+  }
+});
+
+window.runtime.EventsOn('pwnbox:install', (p) => {
+  const pct = p.total > 0 ? Math.min(100, Math.round((p.done * 100) / p.total)) : 0;
+  const fill = $('#setupFill');
+  if (fill) fill.style.width = pct + '%';
+  const names = {
+    start: '准备释放…', runtime: '释放运行时…', qemu: '释放 QEMU…',
+    assets: '铺启动资产…', exe: '写入程序…', daemon: '启动服务…', done: '已释放完成',
+  };
+  const el = $('#setupPhase');
+  if (el) {
+    el.style.color = '';
+    el.textContent = (names[p.phase] || p.phase) + (p.total ? `  ${pct}% （${fmtMB(p.done)} / ${fmtMB(p.total)} MB）` : '');
+  }
+});
+
+async function startInstall() {
+  wizard.busy = true;
+  wizard.failed = false;
+  wizShow(2);
+  try {
+    await api.InstallTo(wizard.installDir, wizard.dataDir);
+    // 安装到别的目录时 Go 侧会自己重启，这条返回基本只发生在原地安装
+    const st = await api.EnvStatus();
+    wizard.status = st;
+    wizRenderChecks(st);
+    wizard.busy = false;
+    wizShow(3);
+  } catch (err) {
+    wizard.busy = false;
+    wizard.failed = true;
+    const el = $('#setupPhase');
+    if (el) {
+      el.style.color = 'var(--danger)';
+      el.textContent = '安装失败：' + (err.message || String(err));
+    }
+    const next = $('#setupNext');
+    next.textContent = '重试安装';
+    next.disabled = false;
+    next.dataset.retry = '1';
+  }
+}
+
+// 向导里的导入进度条：和镜像页共用同一个事件，但两边各自的 DOM 都要更新
+window.runtime.EventsOn('pwnbox:import', (p) => {
+  const bar = $('#setupImportBar');
+  if (!bar || bar.hidden) return;
+  const pct = Math.max(0, Math.min(100, p.percent || 0));
+  const fill = $('#setupImportFill');
+  if (fill) fill.style.width = pct + '%';
+  const txt = $('#setupImportText');
+  if (txt) {
+    txt.style.color = '';
+    txt.textContent = p.done
+      ? '传输完成，正在校验镜像…'
+      : `导入中 ${pct}%（${fmtMB(p.read)} / ${fmtMB(p.total)} MB）`;
+  }
+});
+
+// 导入完成后环境自检可能还在过渡（daemon 落盘 -> 列表可见），轮询几次再判定
+async function waitEnvReady(tries = 25, gap = 400) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const st = await api.EnvStatus();
+      if (st.ready) return st;
+    } catch (_) { /* daemon 切换中 */ }
+    await new Promise((r) => setTimeout(r, gap));
+  }
+  return null;
+}
+
+async function importFromWizard(via) {
+  $('#setupImportBar').hidden = false;
+  $('#setupImportText').style.color = '';
+  $('#setupImportText').textContent = '等待选择文件…';
+  try {
+    const im = await api.ImportImage();
+    if (!im || !im.name) {
+      $('#setupImportText').textContent = '已取消导入';
+      return;
+    }
+    $('#setupImportFill').style.width = '100%';
+    $('#setupImportText').textContent = `${im.name}:${im.tag} 已导入，正在校验环境…`;
+    const st = await waitEnvReady();
+    if (!st) {
+      $('#setupImportText').style.color = 'var(--danger)';
+      $('#setupImportText').textContent = '镜像已导入，但环境自检未通过，请点状态栏的「重新连接」';
+      return;
+    }
+    wizard.status = st;
+    wizardSuppressed = true;
+    $('#setupMsg').textContent = '环境就绪，正在启动沙箱…';
+    $('#setupImportText').textContent = '首次启动要把 545MB 镜像解包进虚拟机磁盘，约 1 分钟';
+    // 卡片先不收起：让它当"启动进度牌"，boot() 会把阶段和秒数写进来，
+    // 启动成功后才由 boot() 关掉。
+    boot();
+  } catch (err) {
+    $('#setupImportText').style.color = 'var(--danger)';
+    $('#setupImportText').textContent = '导入失败：' + (err.message || String(err));
+  }
+}
+
+$('#setupNext')?.addEventListener('click', async () => {
+  if (wizard.busy) return;
+  if (wizard.step === 1) { startInstall(); return; }
+  if (wizard.step === 2 && wizard.failed) { startInstall(); return; }
+  if (wizard.step === 3) { importFromWizard(); return; }
+});
+
+// 分发包自带镜像时的一键导入（不用学员去文件对话框里翻 assets\）
+$('#setupBundle')?.addEventListener('click', () => {
+  if (wizard.busy) return;
+  importFromWizard(() => api.ImportBundledImage());
+});
+
+$('#setupSkip')?.addEventListener('click', async () => {
+  wizardSuppressed = true;
+  $('#setupWizard').hidden = true;
+  // 跳过安装就照常尝试启动，缺什么由启动失败面板与镜像页处理
+  try {
+    const st = await api.EnvStatus();
+    if (st.ready) { boot(); return; }
+    setStatus('待安装', 'warn', true);
+    showBootError(new Error(st.assets_ok ? '还没有工具链镜像，请到「镜像」页导入离线包' : '运行环境不完整，请点「配置环境」重新运行安装向导'));
+  } catch (err) {
+    showBootError(err);
+  }
+});
+
+// 设置页：唤起卸载脚本（脚本内还会再确认一次）
+$('#uninstallBtn')?.addEventListener('click', async () => {
+  const ok = await askConfirm({
+    title: '运行卸载程序？',
+    message: '将删除安装目录与数据目录，包含虚拟机磁盘、已导入的镜像、做题文件。',
+    detail: await api.DataDir().catch(() => ''),
+    okText: '运行卸载',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api.OpenUninstaller();
+    toast('卸载程序已启动', 'ok');
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  }
+});
+
+boot();

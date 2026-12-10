@@ -1,0 +1,2255 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+const (
+	daemonAddr   = "127.0.0.1:19735"
+	vmName       = "helloctf-vm"
+	containerID  = "pwnbox-shell"
+	containerImg = "pwnbox/pwn:ubuntu24"
+	workspaceDir = "/root"
+
+	// guestPathEnv 与镜像里 pwn 环境的 PATH 对齐：pwntools 在 /opt/pwn-venv。
+	guestPathEnv = "/opt/pwn-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+	// osc7Prompt 让 bash 每个提示符都把 cwd 用 OSC 7 告诉前端，文件树才能跟着终端走。
+	osc7Prompt = `printf "\033]7;file://%s%s\033\\" "$HOSTNAME" "$PWD"`
+
+	frameStdin      byte = 0
+	frameStdinClose byte = 1
+	frameStdout     byte = 2
+	frameStderr     byte = 3
+	frameExit       byte = 4
+	frameError      byte = 5
+)
+
+// guestEnv 是容器 exec 的固定环境。guest-agent 只有在传入 env 非空时
+// 才会合并容器 spec 的 env，所以这里必须显式给全，否则 HOME/PATH 会丢。
+func guestEnv() map[string]string {
+	return map[string]string{
+		"HOME":           "/root",
+		"SHELL":          "/bin/bash",
+		"PATH":           guestPathEnv,
+		"TERM":           "xterm-256color",
+		"LANG":           "C.UTF-8",
+		"PROMPT_COMMAND": osc7Prompt,
+	}
+}
+
+type App struct {
+	ctx context.Context
+
+	mu       sync.Mutex
+	sessions map[string]*termSession
+	image    string
+
+	readyMu sync.Mutex
+	readyAt time.Time
+
+	daemonMu sync.Mutex
+	daemonAt time.Time
+
+	rawMu     sync.Mutex
+	rawServer *http.Server
+	rawLogMu  sync.Mutex
+
+	rawWaitMu sync.Mutex
+	rawWait   map[string]chan rawResult
+}
+
+type termSession struct {
+	id   string
+	cwd  string
+	conn net.Conn
+	done chan struct{}
+}
+
+type FileEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Kind string `json:"kind"` // dir | file | link
+	Size int64  `json:"size"`
+}
+
+type ImageInfo struct {
+	Name   string `json:"name"`
+	Tag    string `json:"tag"`
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+}
+
+type ExecResult struct {
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	ExitCode int32  `json:"exitCode"`
+}
+
+type rawCommand struct {
+	Action    string `json:"action"`
+	Selector  string `json:"selector,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Session   string `json:"session,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	WaitMS    int    `json:"wait_ms,omitempty"`
+}
+
+// rawResult 是前端动作执行完回传的结果，供 /raw 同步等待。
+type rawResult struct {
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+	Output string `json:"output,omitempty"`
+}
+
+func NewApp() *App {
+	return &App{
+		sessions: map[string]*termSession{},
+		image:    containerImg,
+		rawWait:  map[string]chan rawResult{},
+	}
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	if saved := strings.TrimSpace(readImagePreference()); saved != "" {
+		a.image = saved
+	}
+	if os.Getenv("PWNBOX_RAW") == "1" {
+		if err := a.startRawServer(); err != nil {
+			runtime.EventsEmit(a.ctx, "pwnbox:raw-error", err.Error())
+		}
+	}
+}
+func (a App) domReady(ctx context.Context) {}
+func (a *App) beforeClose(ctx context.Context) bool {
+	a.closeAllSessions()
+	if a.ReleaseOnClose() {
+		a.releaseSandbox()
+	}
+	return false
+}
+
+// ReleaseOnClose 报告关闭窗口时是否停止容器与虚拟机（释放 QEMU 占用的内存）。
+func (a *App) ReleaseOnClose() bool {
+	value, err := readPref("pwnbox-release-on-close")
+	if err != nil {
+		return false
+	}
+	return value == "1"
+}
+
+// SetReleaseOnClose 切换关闭行为；关闭时保留沙箱可让下次启动秒连。
+func (a *App) SetReleaseOnClose(on bool) error {
+	value := "0"
+	if on {
+		value = "1"
+	}
+	return writePref("pwnbox-release-on-close", value)
+}
+
+// AITakeoverMode 返回 AI 接管方式：visible（默认，必须走界面终端）或 silent。
+func (a *App) AITakeoverMode() string {
+	value, err := readPref("pwnbox-ai-mode")
+	if err != nil {
+		return "visible"
+	}
+	if value == "silent" {
+		return "silent"
+	}
+	return "visible"
+}
+
+// SetAITakeoverMode 持久化 AI 接管方式；visible 让 AI 的每一步都落在界面终端里。
+func (a *App) SetAITakeoverMode(mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "visible" && mode != "silent" {
+		return fmt.Errorf("invalid ai mode: %s", mode)
+	}
+	return writePref("pwnbox-ai-mode", mode)
+}
+
+// aiPolicy 是给 AI 的硬约束说明，和模式一起从 /raw/health 返回。
+func aiPolicy(mode string) string {
+	if mode == "silent" {
+		return "允许 eval/RunCommand 静默执行；每步仍需写 RAW 日志并汇报进度。"
+	}
+	return "只能通过 type/terminal-write/exec-visible/screen 操作界面终端；禁止 eval 执行写操作和 run-file。"
+}
+
+// releaseSandbox 先停容器再停 VM，尽量让 QEMU 优雅退出（直接杀进程有写坏磁盘的风险）。
+func (a *App) releaseSandbox() {
+	_, _ = a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/stop", nil, 20*time.Second)
+	path, err := runtimePath()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "vm", "stop", vmName)
+	cmd.Env = append(os.Environ(),
+		"PWNBOX_ADDR="+daemonAddr,
+		"PWNBOX_HOME="+currentDataDir(),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	_, _ = cmd.CombinedOutput()
+}
+func (a *App) shutdown(ctx context.Context) {
+	a.closeAllSessions()
+	a.stopRawServer()
+}
+
+// DaemonHealth 返回控制面健康摘要，供前端状态条显示。
+func (a *App) DaemonHealth() (string, error) {
+	if err := a.ensureDaemon(); err != nil {
+		return "", err
+	}
+	body, err := a.doJSON(http.MethodGet, "/v1/health", nil, 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+// CurrentImage 返回当前沙箱使用的镜像。
+func (a *App) CurrentImage() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.image
+}
+
+// ListImages 返回 daemon 本地镜像列表。
+func (a *App) ListImages() ([]ImageInfo, error) {
+	if err := a.ensureDaemon(); err != nil {
+		return nil, err
+	}
+	body, err := a.doJSON(http.MethodGet, "/v1/images", nil, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var raw []struct {
+		Name   string `json:"name"`
+		Tag    string `json:"tag"`
+		Digest string `json:"digest"`
+		Size   int64  `json:"size"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]ImageInfo, 0, len(raw))
+	for _, im := range raw {
+		out = append(out, ImageInfo{Name: im.Name, Tag: im.Tag, Digest: im.Digest, Size: im.Size})
+	}
+	sort.Slice(out, func(i, j int) bool { return fullTag(out[i]) < fullTag(out[j]) })
+	return out, nil
+}
+
+// UseImage 切换下一次启动使用的镜像；需要重置沙箱才生效。
+func (a *App) UseImage(tag string) error {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return fmt.Errorf("image tag required")
+	}
+	for _, r := range tag {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._:-", r)) {
+			return fmt.Errorf("invalid image tag")
+		}
+	}
+	a.mu.Lock()
+	a.image = tag
+	a.mu.Unlock()
+	_ = writePref("pwnbox-image", tag)
+	return nil
+}
+
+// ImportImage 让用户选择一个离线 OCI 镜像包并导入。
+// 返回零值 ImageInfo 表示用户取消了选择。
+// bundledImagePath 找随包携带的工具链镜像（分发包里的 assets\*.oci.tar）。
+// 单文件安装器形态没有 assets/ 目录，返回空字符串。
+func bundledImagePath(dir string) string {
+	cands, _ := filepath.Glob(filepath.Join(dir, "assets", "*.oci.tar"))
+	if len(cands) == 0 {
+		return ""
+	}
+	sort.Strings(cands)
+	return cands[0]
+}
+
+// ImportBundledImage 直接用包内镜像导入，省掉学员在文件对话框里翻目录。
+func (a *App) ImportBundledImage() (ImageInfo, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return ImageInfo{}, err
+	}
+	p := bundledImagePath(filepath.Dir(exe))
+	if p == "" {
+		return ImageInfo{}, fmt.Errorf("安装包里没有找到镜像文件（assets\\*.oci.tar）")
+	}
+	return a.importImageFrom(p)
+}
+
+func (a *App) ImportImage() (ImageInfo, error) {
+	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择工具链镜像包",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "OCI 镜像包 (*.tar, *.oci)", Pattern: "*.tar;*.oci"},
+		},
+	})
+	if err != nil {
+		return ImageInfo{}, err
+	}
+	if strings.TrimSpace(path) == "" {
+		return ImageInfo{}, nil
+	}
+	return a.importImageFrom(path)
+}
+
+// importImageFrom 流式上传镜像包。不能先 ReadFile：单个包 500MB+，会顶满内存。
+func (a *App) importImageFrom(path string) (ImageInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return ImageInfo{}, fmt.Errorf("打开镜像包失败: %w", err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return ImageInfo{}, err
+	}
+	if st.IsDir() {
+		return ImageInfo{}, fmt.Errorf("请选择一个镜像包文件")
+	}
+	total := st.Size()
+
+	if err := a.ensureDaemon(); err != nil {
+		return ImageInfo{}, err
+	}
+	token, err := readAdminToken()
+	if err != nil {
+		return ImageInfo{}, err
+	}
+
+	ref := a.CurrentImage()
+	if ref == "" {
+		ref = containerImg
+	}
+
+	req, err := http.NewRequest(http.MethodPost,
+		"http://"+daemonAddr+"/v1/images/load?tag="+url.QueryEscape(ref),
+		&importProgressReader{r: f, total: total, ctx: a.ctx})
+	if err != nil {
+		return ImageInfo{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = total
+
+	client := &http.Client{Timeout: 60 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ImageInfo{}, fmt.Errorf("导入中断: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return ImageInfo{}, fmt.Errorf("导入失败: %s", msg)
+	}
+
+	var raw struct {
+		Digest string `json:"digest"`
+		Tag    string `json:"tag"`
+	}
+	_ = json.Unmarshal(body, &raw)
+
+	name, tag := ref, ""
+	if i := strings.LastIndex(ref, ":"); i > 0 {
+		name, tag = ref[:i], ref[i+1:]
+	}
+	return ImageInfo{Name: name, Tag: tag, Digest: raw.Digest, Size: total}, nil
+}
+
+// importProgressReader 按 300ms 节流上报进度，避免逐块事件把前端淹了。
+type importProgressReader struct {
+	r     io.Reader
+	total int64
+	read  int64
+	ctx   context.Context
+	last  time.Time
+}
+
+func (p *importProgressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.read += int64(n)
+	now := time.Now()
+	if p.ctx != nil && (now.Sub(p.last) >= 300*time.Millisecond || err == io.EOF) {
+		p.last = now
+		pct := 0
+		if p.total > 0 {
+			pct = int(p.read * 100 / p.total)
+		}
+		runtime.EventsEmit(p.ctx, "pwnbox:import", map[string]any{
+			"read": p.read, "total": p.total, "percent": pct, "done": err == io.EOF,
+		})
+	}
+	return n, err
+}
+
+// StartSandbox 确保 VM 与做题容器处于运行状态。
+func (a *App) StartSandbox() error {
+	// 首次启动要「起 VM → 拉取并解包 545MB 镜像 → 起容器」，一分多钟；
+	// 把阶段透出去，前端才能显示到底卡在哪一步，而不是干转圈。
+	bootStart := time.Now()
+	emitBoot := func(stage string) {
+		runtime.EventsEmit(a.ctx, "pwnbox:boot", map[string]any{
+			"stage":   stage,
+			"elapsed": int(time.Since(bootStart).Seconds()),
+		})
+	}
+	emitBoot("daemon")
+	if err := a.ensureDaemon(); err != nil {
+		return err
+	}
+	// boot 里 StartSandbox 与 AttachTerminal 会连续调用，容器已在跑时直接返回，避免重复 ensure。
+	if a.sandboxRunning() {
+		emitBoot("ready")
+		return nil
+	}
+	emitBoot("vm")
+	if _, err := a.doJSON(http.MethodPost, "/v1/vm/ensure", map[string]any{
+		"name": vmName, "arch": "amd64",
+	}, 180*time.Second); err != nil {
+		return fmt.Errorf("ensure VM: %w", err)
+	}
+	a.mu.Lock()
+	image := a.image
+	a.mu.Unlock()
+	// 若旧容器存在但镜像不同（例如从 python:3.12-slim 切到 PWN 镜像），先重建。
+	if state, err := a.doJSON(http.MethodGet, "/v1/containers/"+containerID, nil, 10*time.Second); err == nil {
+		var existing struct {
+			Image string `json:"image"`
+		}
+		if json.Unmarshal(state, &existing) == nil && existing.Image != "" && existing.Image != image {
+			a.closeAllSessions()
+			_, _ = a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/stop", nil, 30*time.Second)
+			_, _ = a.doJSON(http.MethodDelete, "/v1/containers/"+containerID, nil, 30*time.Second)
+		}
+	}
+	create := func() error {
+		_, createErr := a.doJSON(http.MethodPost, "/v1/containers/create", map[string]any{
+			"id":      containerID,
+			"name":    "pwnbox-shell",
+			"image":   image,
+			"command": []string{"/bin/sh", "-c", "sleep infinity"},
+			"vm":      vmName,
+			"arch":    "amd64",
+		}, 300*time.Second)
+		if createErr != nil && !strings.Contains(strings.ToLower(createErr.Error()), "already") {
+			return fmt.Errorf("create container: %w", createErr)
+		}
+		return nil
+	}
+	start := func() error {
+		if _, err := a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/start", nil, 120*time.Second); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "already") {
+				return fmt.Errorf("start container: %w", err)
+			}
+		}
+		return nil
+	}
+	emitBoot("image")
+	if err := create(); err != nil {
+		return err
+	}
+	emitBoot("start")
+	if err := start(); err == nil {
+		emitBoot("ready")
+		return nil
+	}
+	// start 失败通常意味着容器处于 stopped/dead（VM 重启后 containerd 任务已失效，daemon 会报 NotFound），
+	// 此时 start 永远不可能成功，只能删除重建一次。
+	a.closeAllSessions()
+	_, _ = a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/stop", nil, 20*time.Second)
+	if _, err := a.doJSON(http.MethodDelete, "/v1/containers/"+containerID, nil, 60*time.Second); err != nil {
+		return fmt.Errorf("recreate container: %w", err)
+	}
+	emitBoot("image")
+	if err := create(); err != nil {
+		return err
+	}
+	emitBoot("start")
+	if err := start(); err != nil {
+		return err
+	}
+	emitBoot("ready")
+	a.readyMu.Lock()
+	a.readyAt = time.Now()
+	a.readyMu.Unlock()
+	return nil
+}
+
+// daemonReadyRecently 判断最近是否已确认过 daemon 健康（5 秒内直接复用结论）。
+func (a *App) daemonReadyRecently() bool {
+	a.daemonMu.Lock()
+	defer a.daemonMu.Unlock()
+	return !a.daemonAt.IsZero() && time.Since(a.daemonAt) < 5*time.Second
+}
+
+func (a *App) markDaemonReady() {
+	a.daemonMu.Lock()
+	a.daemonAt = time.Now()
+	a.daemonMu.Unlock()
+}
+
+// sandboxRunning 判断做题容器是否真的可用，用于跳过重复的启动流程。
+// 只看 daemon 的 host 记录不够：VM 重启后记录仍是 running，但来宾里的容器已不在运行态，
+// 会直接导致列目录/执行报 “container is not running”。所以额外向来宾发一次极轻量 exec 探活。
+func (a *App) sandboxRunning() bool {
+	a.readyMu.Lock()
+	if !a.readyAt.IsZero() && time.Since(a.readyAt) < 2*time.Second {
+		a.readyMu.Unlock()
+		return true
+	}
+	a.readyMu.Unlock()
+
+	state, err := a.doJSON(http.MethodGet, "/v1/containers/"+containerID, nil, 8*time.Second)
+	if err != nil {
+		return false
+	}
+	var cur struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(state, &cur) != nil || cur.Status != "running" {
+		return false
+	}
+	if _, err := a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/exec",
+		map[string]any{"command": []string{"/bin/true"}}, 12*time.Second); err != nil {
+		return false
+	}
+	a.readyMu.Lock()
+	a.readyAt = time.Now()
+	a.readyMu.Unlock()
+	return true
+}
+
+// ResetSandbox 销毁并重建做题容器（文件改动会丢失）。
+func (a *App) ResetSandbox() error {
+	a.closeAllSessions()
+	a.readyMu.Lock()
+	a.readyAt = time.Time{}
+	a.readyMu.Unlock()
+	_, _ = a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/stop", nil, 30*time.Second)
+	_, _ = a.doJSON(http.MethodDelete, "/v1/containers/"+containerID, nil, 30*time.Second)
+	if err := a.StartSandbox(); err != nil {
+		return err
+	}
+	return a.waitContainerReady(40)
+}
+
+// waitContainerReady 轮询到容器内能真正执行命令为止。
+// 容器 start 返回不等于 guest 侧 shell 就绪，紧接着的 CreateDirectory / AttachTerminal
+// 会撞上 "container is not running"，表现为重置后立即报错。
+func (a *App) waitContainerReady(attempts int) error {
+	var last error
+	for i := 0; i < attempts; i++ {
+		_, err := a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/exec",
+			map[string]any{"command": []string{"/bin/sh", "-c", "true"}}, 6*time.Second)
+		if err == nil {
+			return nil
+		}
+		last = err
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("容器启动后未就绪: %w", last)
+}
+
+// DestroySandbox 停止并删除做题容器。
+func (a *App) DestroySandbox() error {
+	a.closeAllSessions()
+	_, err := a.doJSON(http.MethodDelete, "/v1/containers/"+containerID, nil, 60*time.Second)
+	return err
+}
+
+// AttachTerminal 建立一条真实 PTY 长连接，输出通过 Wails 事件推给前端。
+func (a *App) AttachTerminal(id, cwd string) error {
+	if id == "" {
+		return fmt.Errorf("session id required")
+	}
+	if err := a.StartSandbox(); err != nil {
+		return err
+	}
+	_ = a.TerminalClose(id)
+
+	cwd = cleanGuestPath(cwd)
+	inner := "exec /bin/bash -i"
+	if cwd != "" && cwd != "/" {
+		inner = fmt.Sprintf("cd %s 2>/dev/null || cd /root; exec /bin/bash -i", shQuote(cwd))
+	}
+	// 交互 exec 的 guest-agent 目前不接收 env/working_dir，用 /usr/bin/env 包一层，
+	// 把 HOME/PATH/SHELL/TERM 显式带进去；否则 gdb 读不到 ~/.gdbinit、python3 也会落到系统解释器。
+	shell := fmt.Sprintf(
+		"exec /usr/bin/env HOME=/root SHELL=/bin/bash PATH=%s TERM=xterm-256color LANG=C.UTF-8 PROMPT_COMMAND=%s /bin/bash -c %s",
+		shQuote(guestPathEnv), shQuote(osc7Prompt), shQuote(inner),
+	)
+	token, err := readAdminToken()
+	if err != nil {
+		return err
+	}
+	body, _ := jsonMarshal(map[string]any{
+		"command": []string{"/bin/sh", "-c", shell}, "tty": true,
+	})
+	req := fmt.Sprintf(
+		"POST /v1/containers/%s/exec/stream HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: Upgrade\r\n\r\n",
+		containerID, daemonAddr, token, len(body),
+	)
+	conn, err := net.DialTimeout("tcp", daemonAddr, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("connect daemon: %w", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		conn.Close()
+		return err
+	}
+	if _, err := conn.Write(append([]byte(req), body...)); err != nil {
+		conn.Close()
+		return err
+	}
+	reader := bufio.NewReader(conn)
+	statusLine, err := reader.ReadString('\n')
+	if err != nil {
+		conn.Close()
+		return fmt.Errorf("read upgrade response: %w", err)
+	}
+	if !strings.Contains(statusLine, "101") {
+		conn.Close()
+		return fmt.Errorf("upgrade failed: %s", strings.TrimSpace(statusLine))
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			conn.Close()
+			return err
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return err
+	}
+
+	sess := &termSession{id: id, cwd: cwd, conn: conn, done: make(chan struct{})}
+	a.mu.Lock()
+	a.sessions[id] = sess
+	a.mu.Unlock()
+	go a.pumpTerminal(sess, reader)
+	return nil
+}
+
+// TerminalInput 把前端输入按 daemon framed PTY 协议写入来宾 shell。
+func (a *App) TerminalInput(id, data string) error {
+	a.mu.Lock()
+	sess := a.sessions[id]
+	a.mu.Unlock()
+	if sess == nil {
+		return fmt.Errorf("session %s not attached", id)
+	}
+	return writeFrame(sess.conn, frameStdin, []byte(data))
+}
+
+// TerminalClose 断开指定 PTY 流。
+func (a *App) TerminalClose(id string) error {
+	a.mu.Lock()
+	sess := a.sessions[id]
+	delete(a.sessions, id)
+	a.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.conn.Close()
+}
+
+func (a *App) closeAllSessions() {
+	a.mu.Lock()
+	sessions := a.sessions
+	a.sessions = map[string]*termSession{}
+	a.mu.Unlock()
+	for _, s := range sessions {
+		_ = s.conn.Close()
+	}
+}
+
+// RunCommand 在容器里非交互执行一条 shell 命令。
+func (a *App) RunCommand(script, cwd string) (ExecResult, error) {
+	if err := a.StartSandbox(); err != nil {
+		return ExecResult{}, err
+	}
+	payload := map[string]any{
+		"command": []string{"/bin/sh", "-c", script},
+		"env":     guestEnv(),
+	}
+	if c := cleanGuestPath(cwd); c != "" {
+		payload["working_dir"] = c
+	}
+	body, err := a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/exec", payload, 120*time.Second)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	var out ExecResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return ExecResult{}, err
+	}
+	if out.ExitCode != 0 && out.Stderr == "" {
+		out.Stderr = fmt.Sprintf("exit code %d", out.ExitCode)
+	}
+	return out, nil
+}
+
+// ListFiles 列出容器中目录的直接子项。
+func (a *App) ListFiles(dir string) ([]FileEntry, error) {
+	dir = cleanGuestPath(dir)
+	if dir == "" {
+		dir = workspaceDir
+	}
+	res, err := a.RunCommand("find "+shQuote(dir)+" -maxdepth 1 -mindepth 1 -printf '%y\\t%f\\t%s\\n' 2>/dev/null", dir)
+	if err != nil {
+		return nil, err
+	}
+	kinds := map[string]string{"d": "dir", "f": "file", "l": "link"}
+	entries := []FileEntry{}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 || parts[1] == "" {
+			continue
+		}
+		var size int64
+		_, _ = fmt.Sscan(parts[2], &size)
+		kind := kinds[parts[0]]
+		if kind == "" {
+			continue
+		}
+		entries = append(entries, FileEntry{
+			Name: parts[1], Kind: kind, Size: size,
+			Path: guestJoin(dir, parts[1]),
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if (entries[i].Kind == "dir") != (entries[j].Kind == "dir") {
+			return entries[i].Kind == "dir"
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	return entries, nil
+}
+
+// ReadTextFile 读取容器中的 UTF-8 文件（上限 3 MiB）。
+func (a *App) ReadTextFile(path string) (string, error) {
+	path = cleanGuestPath(path)
+	if path == "" {
+		return "", fmt.Errorf("path required")
+	}
+	res, err := a.RunCommand("base64 -w0 -- "+shQuote(path), guestDir(path))
+	if err != nil {
+		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("%s", strings.TrimSpace(res.Stderr))
+	}
+	raw := strings.TrimSpace(res.Stdout)
+	if len(raw) > 4*1024*1024 {
+		return "", fmt.Errorf("文件过大（超过 4 MiB），请改用终端查看")
+	}
+	data, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// WriteTextFile 在容器中写入 UTF-8 文件。
+func (a *App) WriteTextFile(path, content string) error {
+	return a.upload(path, []byte(content))
+}
+
+// UploadFile 接收 base64 数据并写入容器，用于脚本和题目文件传输。
+func (a *App) UploadFile(path, dataBase64 string) error {
+	data, err := base64.StdEncoding.DecodeString(dataBase64)
+	if err != nil {
+		return err
+	}
+	return a.upload(path, data)
+}
+
+func (a *App) upload(path string, data []byte) error {
+	path = cleanGuestPath(path)
+	if path == "" {
+		return fmt.Errorf("path required")
+	}
+	const chunk = 180 * 1024
+	first := true
+	for len(data) > 0 {
+		n := chunk
+		if len(data) < n {
+			n = len(data)
+		}
+		part := base64.StdEncoding.EncodeToString(data[:n])
+		op := ">"
+		if !first {
+			op = ">>"
+		}
+		res, err := a.RunCommand("printf %s "+shQuote(part)+" | base64 -d "+op+" "+shQuote(path), guestDir(path))
+		if err != nil {
+			return err
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("%s", strings.TrimSpace(res.Stderr))
+		}
+		data = data[n:]
+		first = false
+	}
+	if first {
+		res, err := a.RunCommand(": > "+shQuote(path), guestDir(path))
+		if err != nil {
+			return err
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("%s", strings.TrimSpace(res.Stderr))
+		}
+	}
+	a.emitFS(path)
+	return nil
+}
+
+// CreateFile 创建空文件。
+func (a *App) CreateFile(path string) error {
+	path = cleanGuestPath(path)
+	if path == "" {
+		return fmt.Errorf("path required")
+	}
+	return a.runOK("mkdir -p -- "+shQuote(guestDir(path))+" && : > "+shQuote(path), guestDir(path))
+}
+
+// CreateDirectory 创建目录。
+func (a *App) CreateDirectory(path string) error {
+	path = cleanGuestPath(path)
+	if path == "" {
+		return fmt.Errorf("path required")
+	}
+	return a.runOK("mkdir -p -- "+shQuote(path), guestDir(path))
+}
+
+// DeletePath 删除文件或目录。
+func (a *App) DeletePath(path string) error {
+	path = cleanGuestPath(path)
+	if path == "" || path == workspaceDir {
+		return fmt.Errorf("refusing to delete workspace root")
+	}
+	return a.runOK("rm -rf -- "+shQuote(path), guestDir(path))
+}
+
+// RenamePath 重命名文件或目录。
+func (a *App) RenamePath(oldPath, newPath string) error {
+	oldPath, newPath = cleanGuestPath(oldPath), cleanGuestPath(newPath)
+	if oldPath == "" || newPath == "" {
+		return fmt.Errorf("paths required")
+	}
+	return a.runOK("mv -- "+shQuote(oldPath)+" "+shQuote(newPath), guestDir(oldPath))
+}
+
+// RunScript 在容器里运行脚本；输出一次性返回给前端。
+func (a *App) RunScript(path, cwd string) (ExecResult, error) {
+	path = cleanGuestPath(path)
+	if path == "" {
+		return ExecResult{}, fmt.Errorf("path required")
+	}
+	var script string
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".py":
+		script = "/opt/pwn-venv/bin/python " + shQuote(path)
+	case ".sh":
+		script = "/bin/sh " + shQuote(path)
+	case ".c":
+		script = "gcc " + shQuote(path) + " -o /tmp/pwnbox-run && /tmp/pwnbox-run"
+	default:
+		script = shQuote(path)
+	}
+	script += " 2>&1"
+	if c := cleanGuestPath(cwd); c != "" {
+		script = "cd " + shQuote(c) + " && " + script
+	}
+	res, err := a.RunCommand(script, cwd)
+	if err == nil {
+		a.emitFS("")
+	}
+	return res, err
+}
+
+func (a *App) runOK(script, cwd string) error {
+	res, err := a.RunCommand(script, cwd)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("%s", strings.TrimSpace(res.Stderr))
+	}
+	a.emitFS("")
+	return nil
+}
+
+// emitFS 通知前端文件树重载；RAW 静默写入也能立刻出现在侧栏。
+func (a *App) emitFS(path string) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "pwnbox:fs", path)
+	}
+}
+
+// RawControlEnabled 报告当前进程是否已在本机开放 RAW 控制端点。
+// 注意只看本进程持有的 server，不探测端口——端口可能被上一次的僵尸实例占用。
+func (a *App) RawControlEnabled() bool {
+	a.rawMu.Lock()
+	defer a.rawMu.Unlock()
+	return a.rawServer != nil
+}
+
+// OpenRawControl 在当前进程内开放 RAW 控制端点（幂等），不再重启应用。
+// 之前的实现会拉起一个带 CREATE_NO_WINDOW 的新实例并 Quit 当前窗口，
+// 用户看到的就是「点 RAW 闪退」，而且多次点击会留下多个无窗口僵尸进程抢 9222。
+func (a *App) OpenRawControl() error {
+	return a.startRawServer()
+}
+
+// ToggleRawControl 切换 RAW 控制端点：已开放则关闭，未开放则开启。
+// 返回切换后的状态，供前端同步按钮文案。
+func (a *App) ToggleRawControl() (bool, error) {
+	a.rawMu.Lock()
+	on := a.rawServer != nil
+	a.rawMu.Unlock()
+	if on {
+		a.stopRawServer()
+		return false, nil
+	}
+	if err := a.startRawServer(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (a *App) startRawServer() error {
+	a.rawMu.Lock()
+	if a.rawServer != nil {
+		a.rawMu.Unlock()
+		return nil
+	}
+	a.rawMu.Unlock()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/raw/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		mode := a.AITakeoverMode()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true, "endpoint": "http://127.0.0.1:9222/raw", "mode": "raw",
+			"ai_mode": mode, "ai_policy": aiPolicy(mode),
+			"actions": []string{"click", "type", "key", "terminal-write", "new-terminal",
+				"open-file", "run-file", "upload", "screen", "exec-visible"},
+		})
+	})
+	mux.HandleFunc("/raw/result", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var res struct {
+			RequestID string `json:"request_id"`
+			OK        bool   `json:"ok"`
+			Detail    string `json:"detail"`
+			Output    string `json:"output"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		a.rawWaitMu.Lock()
+		ch := a.rawWait[res.RequestID]
+		a.rawWaitMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- rawResult{OK: res.OK, Detail: res.Detail, Output: res.Output}:
+			default:
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("/raw", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		var cmd rawCommand
+		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if cmd.Action == "" {
+			http.Error(w, "action required", http.StatusBadRequest)
+			return
+		}
+		// visible 模式是硬约束：不允许绕过界面终端静默执行。
+		if mode := a.AITakeoverMode(); mode == "visible" {
+			if cmd.Action == "run-file" {
+				http.Error(w, "visible 模式禁止 run-file：请用 exec-visible 在界面终端运行", http.StatusForbidden)
+				return
+			}
+			if cmd.Action == "eval" && rawEvalWrites(cmd.Code) {
+				http.Error(w, "visible 模式禁止 eval 写操作：请用 type/exec-visible", http.StatusForbidden)
+				return
+			}
+		}
+		a.appendRawLog(cmd)
+		runtime.EventsEmit(a.ctx, "pwnbox:raw", map[string]string{
+			"action": cmd.Action, "selector": cmd.Selector, "text": cmd.Text,
+			"code": cmd.Code, "key": cmd.Key, "session": cmd.Session,
+			"path": cmd.Path, "cwd": cmd.Cwd, "request_id": cmd.RequestID,
+		})
+		if cmd.RequestID == "" || cmd.WaitMS <= 0 {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
+		ch := make(chan rawResult, 1)
+		a.rawWaitMu.Lock()
+		a.rawWait[cmd.RequestID] = ch
+		a.rawWaitMu.Unlock()
+		defer func() {
+			a.rawWaitMu.Lock()
+			delete(a.rawWait, cmd.RequestID)
+			a.rawWaitMu.Unlock()
+		}()
+		wait := time.Duration(cmd.WaitMS) * time.Millisecond
+		if wait > 120*time.Second {
+			wait = 120 * time.Second
+		}
+		select {
+		case res := <-ch:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": res})
+		case <-time.After(wait):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "timeout": true})
+		}
+	})
+
+	// 同步绑定端口：失败立刻返回给前端（旧实现在 goroutine 里 ListenAndServe，
+	// 端口被占用时前端毫无感知，只看到「闪退」）。
+	ln, err := net.Listen("tcp", "127.0.0.1:9222")
+	if err != nil {
+		return fmt.Errorf("RAW 端口 9222 绑定失败（可能残留旧实例）：%w", err)
+	}
+	srv := &http.Server{Handler: mux}
+	a.rawMu.Lock()
+	a.rawServer = srv
+	a.rawMu.Unlock()
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			runtime.EventsEmit(a.ctx, "pwnbox:raw-error", err.Error())
+		}
+	}()
+	return nil
+}
+
+// rawEvalWrites 判断 eval 代码是否在调用会改变沙箱状态的绑定。
+// visible 模式下这些调用必须改走界面终端（type / exec-visible）。
+func rawEvalWrites(code string) bool {
+	for _, k := range []string{
+		"RunCommand", "RunScript", "UploadFile", "WriteTextFile",
+		"CreateFile", "CreateDirectory", "DeletePath", "RenamePath",
+		"SetAITakeoverMode", "DestroySandbox", "ResetSandbox",
+	} {
+		if strings.Contains(code, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// rawLogPath 是 RAW 操作日志位置，跟随数据目录；daemon.log 也在同一 run/ 下。
+func rawLogPath() string {
+	return filepath.Join(currentDataDir(), "run", "pwnbox-raw.log")
+}
+
+const rawLogMaxBytes = 2 << 20 // 单文件上限 2 MiB，超出后保留后半段滚动
+
+// appendRawLog 把每条 RAW 指令落盘。格式：时间 | action | 参数摘要。
+// eval 的 JS / type 的文本截断到 120 字符，避免单条撑爆日志。
+func (a *App) appendRawLog(cmd rawCommand) error {
+	var b strings.Builder
+	b.WriteString(time.Now().Format("2006-01-02 15:04:05"))
+	b.WriteString(" | ")
+	b.WriteString(cmd.Action)
+	detail := cmd.Selector
+	if detail == "" {
+		detail = cmd.Path
+	}
+	if detail == "" {
+		detail = cmd.Key
+	}
+	if detail == "" {
+		detail = cmd.Session
+	}
+	if detail == "" && cmd.Text != "" {
+		t := cmd.Text
+		if len(t) > 120 {
+			t = t[:120] + "…"
+		}
+		detail = "text=" + t
+	}
+	if detail == "" && cmd.Code != "" {
+		c := cmd.Code
+		if len(c) > 120 {
+			c = c[:120] + "…"
+		}
+		detail = "code=" + c
+	}
+	if detail != "" {
+		b.WriteString(" | " + detail)
+	}
+	b.WriteByte('\n')
+	line := b.String()
+
+	a.rawLogMu.Lock()
+	defer a.rawLogMu.Unlock()
+	path := rawLogPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if st, err := os.Stat(path); err == nil && st.Size()+int64(len(line)) > rawLogMaxBytes {
+		data, _ := os.ReadFile(path)
+		cut := len(data) / 2
+		if cut < len(data) && data[cut] != '\n' {
+			if i := bytes.IndexByte(data[cut:], '\n'); i >= 0 {
+				cut += i + 1
+			}
+		}
+		_ = os.WriteFile(path, data[cut:], 0o600)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(line)
+	return err
+}
+
+// RawLogPath 返回 RAW 操作日志文件路径。
+func (a *App) RawLogPath() string { return rawLogPath() }
+
+// ReadRawLog 返回 RAW 操作日志全文（设置页预览用）。
+func (a *App) ReadRawLog() (string, error) {
+	a.rawLogMu.Lock()
+	defer a.rawLogMu.Unlock()
+	data, err := os.ReadFile(rawLogPath())
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+// ClearRawLog 清空 RAW 操作日志。
+func (a *App) ClearRawLog() error {
+	a.rawLogMu.Lock()
+	defer a.rawLogMu.Unlock()
+	_ = os.WriteFile(rawLogPath(), nil, 0o600)
+	return nil
+}
+
+// OpenRawLog 用系统默认程序打开 RAW 日志（找不到文件时先建一个空的）。
+func (a *App) OpenRawLog() error {
+	path := rawLogPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path).Start()
+}
+
+func (a *App) stopRawServer() {
+	a.rawMu.Lock()
+	srv := a.rawServer
+	a.rawServer = nil
+	a.rawMu.Unlock()
+	if srv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+}
+
+func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
+	defer func() {
+		_ = sess.conn.Close()
+		a.mu.Lock()
+		if a.sessions[sess.id] == sess {
+			delete(a.sessions, sess.id)
+		}
+		a.mu.Unlock()
+		close(sess.done)
+		runtime.EventsEmit(a.ctx, "pwnbox:terminal-closed", map[string]string{"session": sess.id})
+	}()
+	for {
+		frameType, payload, err := readFrame(r)
+		if err != nil {
+			runtime.EventsEmit(a.ctx, "pwnbox:terminal-error", map[string]string{
+				"session": sess.id, "data": err.Error(),
+			})
+			return
+		}
+		kind := map[byte]string{
+			frameStdout: "stdout", frameStderr: "stderr", frameExit: "exit", frameError: "error",
+		}[frameType]
+		if kind == "" {
+			continue
+		}
+		runtime.EventsEmit(a.ctx, "pwnbox:terminal", map[string]string{
+			"session": sess.id, "type": kind, "data": string(payload),
+		})
+		if frameType == frameExit || frameType == frameError {
+			return
+		}
+	}
+}
+
+func (a *App) ensureDaemon() error {
+	// 刚确认过 daemon 健康就不再重复探测：health 含 WHPX 探针，频繁调用本身就是卡顿源。
+	if a.daemonReadyRecently() {
+		return nil
+	}
+	token, err := readAdminToken()
+	if err == nil && daemonHealthy(token) {
+		a.markDaemonReady()
+		return nil
+	}
+	if err := startDaemonProcess(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if token, err := readAdminToken(); err == nil && daemonHealthy(token) {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("daemon did not become ready at %s", daemonAddr)
+}
+
+func shutdownDaemon(token string) {
+	req, err := http.NewRequest(http.MethodPost, "http://"+daemonAddr+"/v1/shutdown", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := &http.Client{Timeout: 5 * time.Second}
+	if resp, err := client.Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+}
+
+func daemonHealthy(token string) bool {
+	req, _ := http.NewRequest(http.MethodGet, "http://"+daemonAddr+"/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	// 健康检查里含 WHPX 探针等重活，2s 容易误判超时 → 误以为 daemon 挂了 → 反复拉起并轮询，
+	// 表现为列目录/切镜像要等十几秒。放宽到 8s，并由 ensureDaemon 侧做成功缓存。
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode == http.StatusOK
+}
+
+func startDaemonProcess() error {
+	path, err := runtimePath()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(path, "daemon", "start")
+	cmd.Env = append(os.Environ(),
+		"PWNBOX_ADDR="+daemonAddr,
+		"PWNBOX_HOME="+currentDataDir(),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	// daemon start 自身会 daemonize 并立即返回 0，因此这里可以安全等待其结束以拿到失败原因。
+	out, err := cmd.CombinedOutput()
+	if err != nil && !strings.Contains(string(out), "already running") {
+		return fmt.Errorf("start daemon: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func runtimePath() (string, error) {
+	if p := strings.TrimSpace(os.Getenv("PWNBOX_RUNTIME")); p != "" {
+		return p, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(exe)
+	// 同级（分发包形态）优先，其次向上逐层找 runtime/ 目录（开发时 app/build/bin 深三层）。
+	candidates := []string{filepath.Join(dir, "runtime_windows_amd64.exe")}
+	for up := 1; up <= 4; up++ {
+		prefix := dir
+		for i := 0; i < up; i++ {
+			prefix = filepath.Join(prefix, "..")
+		}
+		candidates = append(candidates,
+			filepath.Join(prefix, "runtime", "runtime_windows_amd64.exe"),
+			filepath.Join(prefix, "runtime_windows_amd64.exe"),
+		)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return filepath.Clean(p), nil
+		}
+	}
+	return "", fmt.Errorf("未找到运行时组件，请确认它与主程序在同一目录，或设置 PWNBOX_RUNTIME")
+}
+
+func readAdminToken() (string, error) {
+	path := filepath.Join(currentDataDir(), "run", "admin.token")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", fmt.Errorf("empty daemon token")
+	}
+	return token, nil
+}
+
+type appSettings struct {
+	DataDir string `json:"dataDir,omitempty"`
+}
+
+func settingsFilePath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "pwnbox-settings.json")
+	}
+	if dir, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(dir, "pwnbox", "settings.json")
+	}
+	return filepath.Join(os.TempDir(), "pwnbox-settings.json")
+}
+
+func loadSettings() appSettings {
+	var s appSettings
+	data, err := os.ReadFile(settingsFilePath())
+	if err != nil {
+		return s
+	}
+	_ = json.Unmarshal(data, &s)
+	return s
+}
+
+func saveSettings(s appSettings) error {
+	path := settingsFilePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	buf, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		// exe 目录不可写（例如装在 Program Files）时退到用户配置目录
+		if dir, cfgErr := os.UserConfigDir(); cfgErr == nil {
+			alt := filepath.Join(dir, "pwnbox", "settings.json")
+			if mkErr := os.MkdirAll(filepath.Dir(alt), 0o755); mkErr == nil {
+				return os.WriteFile(alt, buf, 0o644)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// PortableDataDir 返回 exe 同目录下的默认数据目录（全新安装时使用）。
+func PortableDataDir() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "data")
+	}
+	return filepath.Join(os.TempDir(), "pwnbox-data")
+}
+
+// currentDataDir 决定 runtime 的 PWNBOX_HOME：
+// 显式配置 > 程序目录下已铺好的 data/（setup 脚本产物）> ~/.helloctf。
+// 便携判断必须放在 ~ 之前，否则包内 data/ 的环境会和 ~/.helloctf
+// 各起一套 daemon，抢同一个端口，用户看到的就是"启动失败"。
+func currentDataDir() string {
+	if s := loadSettings(); strings.TrimSpace(s.DataDir) != "" {
+		return filepath.Clean(s.DataDir)
+	}
+	if dir := PortableDataDir(); dataDirLooksPrepared(dir) {
+		return dir
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".helloctf")
+	}
+	return PortableDataDir()
+}
+
+// dataDirLooksPrepared 判断候选目录是否已经是 setup 脚本铺好的运行时环境。
+// 有 initramfs 或 daemon token 任一即视为"已铺好"，避免把用户目录里的半成品误判。
+func dataDirLooksPrepared(dir string) bool {
+	if st, err := os.Stat(filepath.Join(dir, "initramfs")); err == nil && st.IsDir() {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(dir, "run", "admin.token")); err == nil {
+		return true
+	}
+	return false
+}
+
+// ---------- 安装：环境自检 + 首次运行向导 ----------
+
+// EnvStatus 是首次运行向导要显示的四项关键依赖状态。
+type EnvStatus struct {
+	RuntimeOK   bool   `json:"runtime_ok"`
+	RuntimePath string `json:"runtime_path"`
+	QemuOK      bool   `json:"qemu_ok"`
+	QemuPath    string `json:"qemu_path"`
+	AssetsOK    bool   `json:"assets_ok"`
+	AssetsNote  string `json:"assets_note"`
+	ImageOK     bool   `json:"image_ok"`
+	ImageTag    string `json:"image_tag"`
+	DataDir     string `json:"data_dir"`
+	InstallDir  string `json:"install_dir"`
+	// PayloadOK 表示当前 exe 旁边带着可释放的 qemu/ 与 assets/（分发包或 SFX 解压目录）。
+	PayloadOK  bool `json:"payload_ok"`
+	PayloadDir string `json:"payload_dir"`
+	// BundleImage 是随包携带的镜像 tar 路径（分发包里的 assets\*.oci.tar）。
+	// 非空时向导第一步就能"用内置镜像"，不用让学员去文件对话框里翻目录。
+	BundleImage string `json:"bundle_image"`
+	// Ready 四项全绿时才算"装好了"。
+	Ready bool `json:"ready"`
+}
+
+// EnvStatus 探测当前环境，供向导与设置页使用。全部是只读操作。
+func (a *App) EnvStatus() EnvStatus {
+	st := EnvStatus{DataDir: currentDataDir()}
+	exe, _ := os.Executable()
+	if exe != "" {
+		st.InstallDir = filepath.Dir(exe)
+		st.PayloadDir = filepath.Dir(exe)
+	}
+
+	if p, err := runtimePath(); err == nil {
+		st.RuntimeOK = true
+		st.RuntimePath = p
+	}
+
+	// QEMU：包内 <exe>/qemu/bin 优先，其次用户数据目录、系统安装位置。
+	qemuCandidates := []string{}
+	if exe != "" {
+		qemuCandidates = append(qemuCandidates, filepath.Join(filepath.Dir(exe), "qemu", "bin", "qemu-system-x86_64.exe"))
+		qemuCandidates = append(qemuCandidates, filepath.Join(filepath.Dir(exe), "qemu", "qemu-system-x86_64.exe"))
+	}
+	qemuCandidates = append(qemuCandidates,
+		filepath.Join(st.DataDir, "qemu", "bin", "qemu-system-x86_64.exe"),
+		`C:\Program Files\qemu\qemu-system-x86_64.exe`,
+	)
+	for _, c := range qemuCandidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
+			st.QemuOK = true
+			st.QemuPath = c
+			break
+		}
+	}
+
+	// 启动资产：initramfs 与内核，缺一 VM 起不来。
+	initrd := filepath.Join(st.DataDir, "initramfs", "initramfs-6.12-lts-amd64.img")
+	kernelCur := filepath.Join(st.DataDir, "kernels", "current")
+	if _, err := os.Stat(initrd); err != nil {
+		st.AssetsNote = "缺少 initramfs"
+	} else if _, err := os.Stat(kernelCur); err != nil {
+		st.AssetsNote = "缺少内核"
+	} else {
+		st.AssetsOK = true
+		st.AssetsNote = "initramfs 与内核就绪"
+	}
+
+	// 可释放的 payload
+	if exe != "" {
+		dir := filepath.Dir(exe)
+		_, qerr := os.Stat(filepath.Join(dir, "qemu"))
+		_, aerr := os.Stat(filepath.Join(dir, "assets"))
+		st.PayloadOK = (qerr == nil && aerr == nil) || hasEmbeddedPayload()
+		st.BundleImage = bundledImagePath(dir)
+	}
+
+	// 镜像：先看磁盘上的 manifest，不依赖 daemon 是否在跑。
+	// 否则首次启动（daemon 尚未起来）会把"镜像已导入"误判成"没有镜像"，
+	// 每次开应用都弹一次导入向导。
+	imgManifest := filepath.Join(st.DataDir, "images", "manifests", "pwnbox", "pwn", "ubuntu24.json")
+	if _, err := os.Stat(imgManifest); err == nil {
+		st.ImageOK = true
+		st.ImageTag = containerImg
+	}
+	// 磁盘上没有 manifest 时，再问一次在跑的 daemon（覆盖非标准 tag 的情况）
+	if !st.ImageOK {
+		if token, err := readAdminToken(); err == nil && daemonHealthy(token) {
+			if body, err := a.doJSON(http.MethodGet, "/v1/images", nil, 6*time.Second); err == nil {
+				var raw []struct {
+					Name string `json:"name"`
+					Tag  string `json:"tag"`
+				}
+				if json.Unmarshal(body, &raw) == nil {
+					for _, im := range raw {
+						if strings.Contains(im.Name, "pwnbox/pwn") || strings.Contains(im.Tag, "ubuntu24") {
+							st.ImageOK = true
+							st.ImageTag = strings.TrimPrefix(im.Name+":"+im.Tag, ":")
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !st.ImageOK {
+		st.ImageTag = containerImg
+	}
+
+	// 单文件安装包：运行时与 QEMU 还在 payload 里，安装后才会落到目标目录，
+	// 自检时按"随安装包提供"处理，否则向导第一步永远是红的。
+	if (!st.RuntimeOK || !st.QemuOK) && st.PayloadOK && hasEmbeddedPayload() {
+		if !st.RuntimeOK {
+			st.RuntimeOK = true
+			st.RuntimePath = "（随安装包提供）"
+		}
+		if !st.QemuOK {
+			st.QemuOK = true
+			st.QemuPath = "（随安装包提供）"
+		}
+	}
+
+	st.Ready = st.RuntimeOK && st.QemuOK && st.AssetsOK && st.ImageOK
+	return st
+}
+
+// PickFolder 通用目录选择（安装位置 / 数据目录共用）。
+// existingDir 把可能尚不存在的路径上溯到最近存在的父目录。
+// Wails/Windows 的目录对话框会先 os.Stat 初始目录，不存在就直接返回错误、
+// 对话框根本不弹出（表现为"点选择没反应"）。首次安装时的 <安装位置>\data 正属此列。
+func existingDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	for dir != "" {
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir { // 已到盘符根
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+// PickFolder 弹出目录选择框，def 只作为初始位置（允许尚不存在）。
+func (a *App) PickFolder(title, def string) (string, error) {
+	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title:                title,
+		DefaultDirectory:     existingDir(def),
+		CanCreateDirectories: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(dir), nil
+}
+
+// InstallTo 把当前 exe 旁边的最小运行文件释放到 installDir，启动资产铺到 dataDir。
+// 不处理镜像：镜像由界面「导入离线包」或用户后续操作完成，避免安装包膨胀到 800MB。
+func (a *App) InstallTo(installDir, dataDir string) error {
+	installDir = strings.TrimSpace(installDir)
+	dataDir = strings.TrimSpace(dataDir)
+	if installDir == "" || dataDir == "" {
+		return fmt.Errorf("安装位置与数据目录都必须填写")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	srcDir := filepath.Dir(exe)
+	_ = srcDir
+
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		return fmt.Errorf("创建安装目录失败: %w", err)
+	}
+	for _, sub := range []string{"initramfs", "kernels", "images", "run"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o755); err != nil {
+			return fmt.Errorf("创建数据目录失败: %w", err)
+		}
+	}
+
+	// payload 源：分发包直接用 exe 同级目录；单文件安装包先展开到临时目录
+	srcDir, tempPayload, err := payloadRoot(func(done, total int64) {
+		runtime.EventsEmit(a.ctx, "pwnbox:install", map[string]any{
+			"phase": "unpack", "done": done, "total": total,
+		})
+	})
+	if err != nil {
+		return err
+	}
+	if tempPayload {
+		defer func() { _ = os.RemoveAll(srcDir) }()
+	}
+
+	// 统计"实际会复制"的字节数：原地安装时 runtime/qemu 不复制就不计入，
+	// assets 里那个 545MB 的镜像 tar 也不计入（它不随安装释放）。
+	// 注意分母与分子必须用同一份清单：之前 runtime 计进了 total 却没累加进 done，
+	// 进度条永远到不了 100%，最后会停在 90% 让人以为卡死。
+	assetsSrc := filepath.Join(srcDir, "assets")
+	initramfsFiles := []string{"initramfs-6.12-lts-amd64.img", "initramfs-6.12-lts-amd64.img.build-version"}
+	kernelFiles := []string{"vmlinuz-6.12-lts-amd64", "vmlinuz-6.12-lts.info"}
+	runtimeSrc := filepath.Join(srcDir, "runtime_windows_amd64.exe")
+	runtimeDst := filepath.Join(installDir, "runtime_windows_amd64.exe")
+	copyRuntime := !samePath(runtimeSrc, runtimeDst)
+	qemuSrc := filepath.Join(srcDir, "qemu")
+	qemuDst := filepath.Join(installDir, "qemu")
+	copyQemu := !samePath(qemuSrc, qemuDst)
+	destExe := filepath.Join(installDir, "pwnbox.exe")
+	needRestart := !samePath(exe, destExe)
+	total := int64(0)
+	if copyRuntime {
+		total += fileSize(runtimeSrc)
+	}
+	if copyQemu {
+		total += dirSize(qemuSrc)
+	}
+	for _, f := range initramfsFiles {
+		total += fileSize(filepath.Join(assetsSrc, f))
+	}
+	for _, f := range kernelFiles {
+		total += fileSize(filepath.Join(assetsSrc, f))
+	}
+	if needRestart {
+		// 安装到别处时要把 150MB+ 的自身 exe 也复制过去，这段不短的 IO 同样计入进度
+		total += fileSize(exe)
+	}
+	if total <= 0 {
+		total = 1
+	}
+	emit := func(phase string, done int64) {
+		runtime.EventsEmit(a.ctx, "pwnbox:install", map[string]any{
+			"phase": phase, "done": done, "total": total,
+		})
+	}
+	var done int64
+	emit("start", 0)
+
+	// 1) 运行时与前端可执行文件
+	if copyRuntime {
+		if err := copyFileProgress(runtimeSrc, runtimeDst, "runtime", &done, emit); err != nil {
+			return fmt.Errorf("释放 runtime 失败: %w", err)
+		}
+	}
+	emit("runtime", done)
+
+	// 2) QEMU（包内便携版）
+	if _, serr := os.Stat(qemuSrc); serr == nil {
+		if copyQemu {
+			if err := copyTreeProgress(qemuSrc, qemuDst, &done, emit); err != nil {
+				return fmt.Errorf("释放 QEMU 失败: %w", err)
+			}
+		}
+	} else {
+		return fmt.Errorf("找不到 qemu 目录，请在分发包内运行安装")
+	}
+	emit("qemu", done)
+
+	// 3) 启动资产 → 数据目录（走分块进度，45MB 的 initramfs 不再是一刀切的空转）
+	for _, f := range initramfsFiles {
+		if err := copyFileProgress(filepath.Join(assetsSrc, f), filepath.Join(dataDir, "initramfs", f), "assets", &done, emit); err != nil {
+			return fmt.Errorf("释放 %s 失败: %w", f, err)
+		}
+	}
+	emit("assets", done)
+	for _, f := range kernelFiles {
+		if err := copyFileProgress(filepath.Join(assetsSrc, f), filepath.Join(dataDir, "kernels", f), "assets", &done, emit); err != nil {
+			return fmt.Errorf("释放 %s 失败: %w", f, err)
+		}
+	}
+	emit("assets", done)
+	if err := os.WriteFile(filepath.Join(dataDir, "kernels", "current"), []byte("6.12-lts"), 0o644); err != nil {
+		return err
+	}
+
+	// 4) daemon 配置（不存在才写，不覆盖已有的）
+	cfgPath := filepath.Join(dataDir, "config.json")
+	if _, err := os.Stat(cfgPath); err != nil {
+		cfg := defaultRuntimeConfig
+		if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+			return err
+		}
+	}
+
+	// 5) 记住数据目录；安装位置变了还要把 settings 一起带过去
+	if err := saveSettings(appSettings{DataDir: dataDir}); err != nil {
+		return fmt.Errorf("写入设置失败: %w", err)
+	}
+	// 6) 若安装到别处，把自身复制过去，下次从新位置启动
+	if needRestart {
+		if err := copyFileProgress(exe, destExe, "exe", &done, emit); err != nil {
+			return fmt.Errorf("释放 pwnbox.exe 失败: %w", err)
+		}
+		buf, _ := json.MarshalIndent(appSettings{DataDir: dataDir}, "", "  ")
+		_ = os.WriteFile(filepath.Join(installDir, "pwnbox-settings.json"), buf, 0o644)
+	}
+	emit("exe", done)
+
+	// 7) 卸载脚本与 Windows 卸载项（失败不阻断安装，只是少了入口）
+	_ = registerInstall(installDir, dataDir)
+	// 启动服务这段可能等几十秒，先把阶段文字切过去，进度条保持满格
+	emit("daemon", total)
+
+	// 8) 启动 daemon 并等它就绪
+	rt := filepath.Join(installDir, "runtime_windows_amd64.exe")
+	if _, err := os.Stat(rt); err != nil {
+		rt, _ = runtimePath()
+	}
+	tokenPath := filepath.Join(dataDir, "run", "admin.token")
+	// 本数据目录已经有可用的 daemon 就直接复用（重复点安装不会把自己卡住）
+	var token string
+	if data, err := os.ReadFile(tokenPath); err == nil {
+		token = strings.TrimSpace(string(data))
+		if !daemonHealthy(token) {
+			token = ""
+		}
+	}
+	if token == "" {
+		// 端口上若是别的 pwnbox 实例（另一份安装/便携版）在应答，`daemon start`
+		// 会 ping 到别人后静默返回 0，本数据目录根本拿不到 token，只能白等 60 秒。
+		// 这种情况直接给出可操作的提示，别让用户对着 90% 发呆。
+		if daemonAddrInUse() {
+			return fmt.Errorf("端口 %s 已被另一个 pwnbox 实例占用（多半是先前的另一份 pwnbox 还在运行）。请先关掉那个窗口，再点「重试安装」", daemonAddr)
+		}
+		cmd := exec.Command(rt, "daemon", "start")
+		cmd.Env = append(os.Environ(), "PWNBOX_ADDR="+daemonAddr, "PWNBOX_HOME="+dataDir)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil && !strings.Contains(string(out), "already running") {
+			return fmt.Errorf("本地服务启动失败（端口 %s 可能被占用）：%v %s", daemonAddr, runErr, strings.TrimSpace(string(out)))
+		}
+		for i := 0; i < 240; i++ {
+			if data, err := os.ReadFile(tokenPath); err == nil {
+				token = strings.TrimSpace(string(data))
+				if token != "" && daemonHealthy(token) {
+					break
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	if token == "" {
+		return fmt.Errorf("daemon 未生成 admin.token：请检查 %s 是否可写，或先退出其他 pwnbox 实例后重试", filepath.Join(dataDir, "run"))
+	}
+	emit("done", total)
+
+	if needRestart {
+		next := exec.Command(filepath.Join(installDir, "pwnbox.exe"))
+		next.Dir = installDir
+		next.SysProcAttr = &syscall.SysProcAttr{HideWindow: false, CreationFlags: 0x00000008}
+		if err := next.Start(); err != nil {
+			return fmt.Errorf("安装完成，但从新位置启动失败: %w", err)
+		}
+		runtime.Quit(a.ctx)
+	}
+	return nil
+}
+
+// defaultRuntimeConfig 是首次安装写入的默认运行时配置。
+const defaultRuntimeConfig = `{
+  "default_kernel": "6.12-lts",
+  "default_memory": 4096,
+  "default_cpus": 4,
+  "agent_base_port": 19090,
+  "vms": {
+    "default-amd64": {
+      "kernel": "6.12-lts",
+      "memory": 4096,
+      "cpus": 4,
+      "port": 19093,
+      "disk_size": "8G"
+    }
+  }
+}
+`
+
+// DataDir 返回当前生效的数据目录。
+func (a *App) DataDir() string {
+	return currentDataDir()
+}
+
+// DefaultDataDir 返回「程序目录下 data」这个便携候选路径。
+func (a *App) DefaultDataDir() string {
+	return PortableDataDir()
+}
+
+// PickDataDir 让用户选择数据目录。
+func (a *App) PickDataDir() (string, error) {
+	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title:                "选择数据目录（虚拟机磁盘与镜像将存放在这里）",
+		DefaultDirectory:     existingDir(currentDataDir()),
+		CanCreateDirectories: true,
+	})
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return "", err
+	}
+	return dir, nil
+}
+
+// OpenDataDir 在资源管理器中打开数据目录。
+func (a *App) OpenDataDir() error {
+	dir := currentDataDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return exec.Command("explorer.exe", dir).Start()
+}
+
+// SetDataDir 持久化新的数据目录；目录为空时把现有镜像与内核复制过去，避免重建后无镜像可用。
+func (a *App) SetDataDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("目录不能为空")
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建目录失败: %w", err)
+	}
+	old := currentDataDir()
+	if filepath.Clean(old) != filepath.Clean(dir) {
+		for _, sub := range []string{"images", "kernels"} {
+			src := filepath.Join(old, sub)
+			dst := filepath.Join(dir, sub)
+			if st, err := os.Stat(src); err != nil || !st.IsDir() {
+				continue
+			}
+			if st, err := os.Stat(dst); err == nil && st.IsDir() {
+				if entries, _ := os.ReadDir(dst); len(entries) > 0 {
+					continue // 目标已有数据，不覆盖
+				}
+			}
+			if err := copyTree(src, dst); err != nil {
+				return fmt.Errorf("复制 %s 失败: %w", sub, err)
+			}
+		}
+	}
+	s := loadSettings()
+	s.DataDir = dir
+	return saveSettings(s)
+}
+
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		out, err := os.Create(target)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		return out.Close()
+	})
+}
+
+// dirSize 统计目录占用的字节数（不含符号链接）。
+func dirSize(path string) int64 {
+	var total int64
+	_ = filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+type diskUsage struct {
+	DataDir      string `json:"dataDir"`
+	VMBytes      int64  `json:"vmBytes"`
+	ImagesBytes  int64  `json:"imagesBytes"`
+	KernelsBytes int64  `json:"kernelsBytes"`
+	TotalBytes   int64  `json:"totalBytes"`
+	DiskFree     int64  `json:"diskFree"`
+	DiskTotal    int64  `json:"diskTotal"`
+	HostFree     int64  `json:"hostFree"`
+	HostTotal    int64  `json:"hostTotal"`
+}
+
+// DiskUsage 汇总数据目录占用与所在磁盘/宿主机的可用空间。
+func (a *App) DiskUsage() diskUsage {
+	dir := currentDataDir()
+	usage := diskUsage{DataDir: dir}
+	usage.VMBytes = dirSize(filepath.Join(dir, "vms"))
+	usage.ImagesBytes = dirSize(filepath.Join(dir, "images"))
+	usage.KernelsBytes = dirSize(filepath.Join(dir, "kernels"))
+	usage.TotalBytes = dirSize(dir)
+	usage.DiskFree, usage.DiskTotal = diskSpace(dir)
+	if home, err := os.UserHomeDir(); err == nil {
+		usage.HostFree, usage.HostTotal = diskSpace(home)
+	}
+	return usage
+}
+
+// 界面偏好（选中的镜像、关闭行为、AI 接管方式）写在数据目录里，跟着数据目录一起走。
+// 早期版本硬编码在 ~/.helloctf，读不到时回退旧位置，升级用户不必重新设一遍。
+func prefPath(name string) string {
+	return filepath.Join(currentDataDir(), name)
+}
+
+func legacyPrefPath(name string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".helloctf", name)
+}
+
+func readPref(name string) (string, error) {
+	data, err := os.ReadFile(prefPath(name))
+	if err == nil {
+		return strings.TrimSpace(string(data)), nil
+	}
+	if legacy := legacyPrefPath(name); legacy != "" && !strings.EqualFold(legacy, prefPath(name)) {
+		if b, e2 := os.ReadFile(legacy); e2 == nil {
+			return strings.TrimSpace(string(b)), nil
+		}
+	}
+	return "", err
+}
+
+func writePref(name, value string) error {
+	p := prefPath(name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(value), 0o644)
+}
+
+func readImagePreference() string {
+	value, err := readPref("pwnbox-image")
+	if err != nil {
+		return ""
+	}
+	return value
+}
+
+func (a *App) doJSON(method, path string, payload any, timeout time.Duration) ([]byte, error) {
+	token, err := readAdminToken()
+	if err != nil {
+		return nil, err
+	}
+	var body io.Reader
+	if payload != nil {
+		buf, err := jsonMarshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(buf)
+	}
+	req, err := http.NewRequest(method, "http://"+daemonAddr+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("%s", strings.TrimSpace(string(data)))
+	}
+	return data, nil
+}
+
+func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
+
+func fullTag(im ImageInfo) string {
+	if im.Tag == "" {
+		return im.Name
+	}
+	return im.Name + ":" + im.Tag
+}
+
+func cleanGuestPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return workspaceDir
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = filepath.ToSlash(filepath.Join(workspaceDir, p))
+	}
+	cleaned := pathClean(p)
+	if cleaned != workspaceDir && !strings.HasPrefix(cleaned, workspaceDir+"/") {
+		return workspaceDir
+	}
+	return cleaned
+}
+
+func pathClean(p string) string {
+	parts := []string{}
+	for _, seg := range strings.Split(p, "/") {
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+		default:
+			parts = append(parts, seg)
+		}
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func guestDir(p string) string {
+	d := pathClean(p)
+	if d == "/" {
+		return workspaceDir
+	}
+	parent := d[:strings.LastIndex(d, "/")]
+	if parent == "" {
+		return workspaceDir
+	}
+	return parent
+}
+
+func guestJoin(dir, name string) string {
+	if dir == "/" {
+		return pathClean("/" + name)
+	}
+	return pathClean(dir + "/" + name)
+}
+
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func readFrame(r io.Reader) (byte, []byte, error) {
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return 0, nil, err
+	}
+	size := binary.BigEndian.Uint32(header[1:])
+	if size > 1<<20 {
+		return 0, nil, fmt.Errorf("exec frame too large")
+	}
+	payload := make([]byte, size)
+	if size > 0 {
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return header[0], payload, nil
+}
+
+func writeFrame(w io.Writer, frameType byte, payload []byte) error {
+	if len(payload) > 1<<20 {
+		return fmt.Errorf("exec frame too large")
+	}
+	header := make([]byte, 5)
+	header[0] = frameType
+	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+// ---------- 安装用文件操作小工具 ----------
+
+func samePath(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+}
+
+// daemonAddrInUse 判断 daemonAddr 上是否已有服务在监听（不区分是不是自己人）。
+func daemonAddrInUse() bool {
+	conn, err := net.DialTimeout("tcp", daemonAddr, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func fileSize(p string) int64 {
+	if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		return fi.Size()
+	}
+	return 0
+}
+
+
+func copyFileSimple(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// copyTreeProgress 递归复制目录，按 4MB 分块累计并节流上报进度。
+func copyTreeProgress(src, dst string, done *int64, emit func(string, int64)) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(src, path)
+		if rerr != nil {
+			return rerr
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		return copyFileProgress(path, target, "qemu", done, emit)
+	})
+}
+
+func copyFileProgress(src, dst, phase string, done *int64, emit func(string, int64)) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 4<<20)
+	var last time.Time
+	for {
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				out.Close()
+				return werr
+			}
+			*done += int64(n)
+			if time.Since(last) > 200*time.Millisecond {
+				last = time.Now()
+				emit(phase, *done)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			out.Close()
+			return rerr
+		}
+	}
+	return out.Close()
+}

@@ -1,0 +1,12 @@
+# Generated guest-agent binaries (the zstd-compressed embed artifacts are tracked)
+/embed/guest_agent_linux_amd64
+/embed/guest_agent_linux_arm64
+
+# Local runtime builds
+/runtime
+/runtime_*
+/runtime*.exe
+
+# AI/dev 临时构建日志与编辑器备份
+.tmp*
+*~

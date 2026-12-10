@@ -1,0 +1,76 @@
+NOTICE
+======
+
+pwnbox —— 便携的 PWN 练习环境
+
+一、容器底座的来源
+------------------
+
+pwnbox 的虚拟机与容器运行时（`runtime/`）在设计与实现上参考了：
+
+    pvm  ——  https://github.com/huangzheng2016/pvm
+
+具体包括：Go + QEMU 的宿主 / daemon / guest agent 三层结构、统一内核的
+跨平台容器方案、硬件加速探测（KVM / HVF / WHPX / TCG）逐级回退、
+Windows 上无 virtio-9p 时的镜像传输回退路径、虚拟机首次启动时的
+initramfs 内存构建思路。
+
+早期同源代码来自作者内部的实验平台（未公开发布）。
+pwnbox 在其思路上重新实现并裁剪，聚焦于 PWN 教学这一单一场景：
+单容器、固定工具链、桌面壳与调试器联动。上游与本项目不存在
+代码托管或分发关系。
+
+本文档仅用于说明技术来源，不构成对 pvm 项目的任何权利主张。
+pvm 自身的许可与版权归其作者所有，使用其代码前请自行确认其许可证条款。
+
+二、第三方组件
+--------------
+
+| 组件 | 用途 | 许可 |
+|---|---|---|
+| QEMU | 虚拟机 | GPL-2.0 |
+| Wails v2 | 桌面壳 | MIT |
+| xterm.js | 终端渲染 | MIT |
+| Alpine Linux (initramfs) | 虚拟机内用户态 | MIT |
+| containerd / runc | 容器运行时 | Apache-2.0 |
+| Ubuntu 24.04 (镜像基础) | 容器镜像 | 各自许可 |
+| pwntools | 利用脚本框架 | MIT |
+| pwndbg | gdb 增强 | MIT |
+
+工具链镜像 `pwnbox/pwn:ubuntu24` 由本项目自行构建，仅包含公开渠道
+可获取的软件包。
+
+**GPL 组件的源码获取**
+
+分发包（`dist/`）内附带的是以下组件的**未修改上游二进制**，按 GPL 要求
+在此提供对应源码的获取方式：
+
+- **QEMU 10.1**（GPL-2.0）：<https://www.qemu.org/download/>
+  包内 `qemu/bin` 下的二进制即为上游发布版，版本号见 `qemu-system-x86_64 --version`
+- **initramfs 内的 Alpine 组件**（busybox、containerd、runc 等，GPL-2.0 / Apache-2.0）：
+  <https://gitlab.alpinelinux.org/alpine/aports>
+
+本项目未修改上述组件的源码。
+
+三、项目许可
+------------
+
+pwnbox 本体以 **GNU Affero General Public License v3.0** 发布，全文见 `LICENSE`。
+
+**免费与商用**：AGPL-3.0 允许任何目的的使用，包括商业使用，无需授权、无需付费。
+
+**唯一的义务**：分发本程序（培训包、镜像内二进制均属于分发）时，必须一并提供
+完整的对应源码；若你修改后再分发，需提供你的修改。把修改版部署成网络服务供
+他人使用，同样触发开源义务（§13）。
+
+**双许可**：版权持有人另提供商业许可，供无法承担 AGPL 开放义务的场景使用
+（如闭源产品集成、企业内部合规限制）。商业许可不改变开源版的条款。
+
+**源码地址**：<https://github.com/ProbiusOfficial/pwnbox>
+本文件所述源码与仓库内代码为同一版本。
+
+**无担保**：本程序按现状提供，不附带任何明示或暗示的担保。
+
+**商标保留**：`pwnbox` 名称与应用图标不随本许可授权。
+
+第三方组件（GPL-2.0 的 QEMU、Alpine 组件等）的源码获取方式见第二节。

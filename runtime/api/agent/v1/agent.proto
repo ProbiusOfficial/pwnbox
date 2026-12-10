@@ -1,0 +1,288 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "pwnbox/runtime/api/agent/v1;agentv1";
+
+// AgentService 定义 Guest Agent 提供的服务
+service AgentService {
+  // Ping 健康检查
+  rpc Ping(PingRequest) returns (PingResponse);
+
+  // GetStatus 获取 Agent 状态
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+
+  // CreateContainer 创建容器
+  rpc CreateContainer(CreateContainerRequest) returns (CreateContainerResponse);
+
+  // StartContainer 启动容器
+  rpc StartContainer(StartContainerRequest) returns (StartContainerResponse);
+
+  // WaitTask 阻塞直到容器主 task 退出（用于前台 run 同步等待）
+  rpc WaitTask(WaitTaskRequest) returns (WaitTaskResponse);
+
+  // StopContainer 停止容器
+  rpc StopContainer(StopContainerRequest) returns (StopContainerResponse);
+
+  // DeleteContainer 删除容器
+  rpc DeleteContainer(DeleteContainerRequest) returns (DeleteContainerResponse);
+
+  // ListContainers 列出所有容器
+  rpc ListContainers(ListContainersRequest) returns (ListContainersResponse);
+
+  // GetContainer 获取容器信息
+  rpc GetContainer(GetContainerRequest) returns (GetContainerResponse);
+
+  // ExecCommand 在容器中执行命令（非交互）
+  rpc ExecCommand(ExecCommandRequest) returns (ExecCommandResponse);
+
+  // ExecInteractive 交互式执行命令（双向流，支持 stdin/stdout）
+  rpc ExecInteractive(stream ExecInteractiveRequest) returns (stream ExecInteractiveResponse);
+
+  // ExecInVM 在 VM 内直接执行命令（非容器内）
+  rpc ExecInVM(ExecCommandRequest) returns (ExecCommandResponse);
+
+  // ExecInVMInteractive 在 VM 内交互式执行命令
+  rpc ExecInVMInteractive(stream ExecInteractiveRequest) returns (stream ExecInteractiveResponse);
+
+  // CopyFileToGuest 复制文件到 Guest
+  rpc CopyFileToGuest(CopyFileToGuestRequest) returns (CopyFileToGuestResponse);
+
+  // GetFileFromGuest 从 Guest 获取文件
+  rpc GetFileFromGuest(GetFileFromGuestRequest) returns (GetFileFromGuestResponse);
+
+  // OpenTCPProxy proxies one host-side TCP connection to a guest/container target.
+  rpc OpenTCPProxy(stream TCPProxyFrame) returns (stream TCPProxyFrame);
+}
+
+// PingRequest Ping 请求
+message PingRequest {}
+
+// PingResponse Ping 响应
+message PingResponse {
+  string message = 1;
+}
+
+// GetStatusRequest 获取状态请求
+message GetStatusRequest {}
+
+// GetStatusResponse 获取状态响应
+message GetStatusResponse {
+  string version = 1;
+  bool ready = 2;
+  int32 container_count = 3;
+}
+
+// ContainerConfig 容器配置
+message ContainerConfig {
+  string id = 1;
+  string name = 2;
+  string image = 3;
+  repeated string command = 4;
+  map<string, string> env = 5;
+  string working_dir = 6;
+  repeated VolumeMount volumes = 7;
+  string network_mode = 8;
+  ResourceLimits resources = 9;
+  string restart_policy = 10; // "no", "on-failure", "always"
+  bool privileged = 11;
+  // Bridge networking (guest): set when connecting to a user-defined bridge (not host/none).
+  string network_bridge_if = 12;   // e.g. br-mynet
+  string network_ip = 13;          // container IPv4
+  string network_gateway = 14;     // bridge gateway IP
+  string network_prefix = 15;      // mask bits, e.g. "24"
+  string network_veth_host = 16; // host-side veth name for teardown
+  // Port maps like Docker -p: "8080:80" or "8080:80/tcp" (host:container[/proto]).
+  repeated string port_publish = 17;
+  // 允许容器访问外网（默认 false，即禁止外网访问）
+  bool allow_internet = 18;
+}
+
+// VolumeMount 卷挂载
+message VolumeMount {
+  string source = 1;
+  string destination = 2;
+  bool read_only = 3;
+}
+
+// ResourceLimits 资源限制
+message ResourceLimits {
+  double cpus = 1;
+  int64 memory = 2;
+}
+
+// CreateContainerRequest 创建容器请求
+message CreateContainerRequest {
+  ContainerConfig config = 1;
+}
+
+// CreateContainerResponse 创建容器响应
+message CreateContainerResponse {
+  string container_id = 1;
+  string error = 2;
+}
+
+// StartContainerRequest 启动容器请求
+message StartContainerRequest {
+  string container_id = 1;
+}
+
+// StartContainerResponse 启动容器响应
+message StartContainerResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// WaitTaskRequest 等待主 task 退出
+message WaitTaskRequest {
+  string container_id = 1;
+}
+
+// WaitTaskResponse 主进程退出码
+message WaitTaskResponse {
+  int32 exit_code = 1;
+}
+
+// StopContainerRequest 停止容器请求
+message StopContainerRequest {
+  string container_id = 1;
+  int32 timeout = 2;
+}
+
+// StopContainerResponse 停止容器响应
+message StopContainerResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// DeleteContainerRequest 删除容器请求
+message DeleteContainerRequest {
+  string container_id = 1;
+}
+
+// DeleteContainerResponse 删除容器响应
+message DeleteContainerResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// ListContainersRequest 列出容器请求
+message ListContainersRequest {}
+
+// ListContainersResponse 列出容器响应
+message ListContainersResponse {
+  repeated Container containers = 1;
+  string error = 2;
+}
+
+// GetContainerRequest 获取容器请求
+message GetContainerRequest {
+  string container_id = 1;
+}
+
+// GetContainerResponse 获取容器响应
+message GetContainerResponse {
+  Container container = 1;
+  string error = 2;
+}
+
+// Container 容器信息
+message Container {
+  string id = 1;
+  string name = 2;
+  string image = 3;
+  string status = 4;
+  int64 created_at = 5;
+  int64 started_at = 6;
+  string ip = 7; // 容器 IPv4（bridge 网络），供 host 侧 proxy 重新发现
+}
+
+// ExecCommandRequest 执行命令请求
+message ExecCommandRequest {
+  string container_id = 1;
+  repeated string command = 2;
+  map<string, string> env = 3;
+  string working_dir = 4;
+}
+
+// ExecCommandResponse 执行命令响应
+message ExecCommandResponse {
+  int32 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+  string error = 4;
+}
+
+// CopyFileToGuestRequest 复制文件到 Guest 请求
+message CopyFileToGuestRequest {
+  string path = 1;
+  bytes data = 2;
+  int32 mode = 3;
+}
+
+// CopyFileToGuestResponse 复制文件到 Guest 响应
+message CopyFileToGuestResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// GetFileFromGuestRequest 从 Guest 获取文件请求
+message GetFileFromGuestRequest {
+  string path = 1;
+}
+
+// GetFileFromGuestResponse 从 Guest 获取文件响应
+message GetFileFromGuestResponse {
+  bytes data = 1;
+  int32 mode = 2;
+  string error = 3;
+}
+
+// TCPProxyFrame is the byte-stream protocol used by OpenTCPProxy.
+message TCPProxyFrame {
+  oneof payload {
+    TCPProxyStart start = 1;
+    bytes data = 2;
+    TCPProxyClose close = 3;
+    string error = 4;
+  }
+}
+
+message TCPProxyStart {
+  string connection_id = 1;
+  string target_ip = 2;
+  int32 target_port = 3;
+  string proto = 4; // only "tcp" is supported in v1
+}
+
+message TCPProxyClose {
+  bool write_closed = 1;
+  string reason = 2;
+}
+
+// ExecInteractiveRequest 交互式执行请求（流式）
+message ExecInteractiveRequest {
+  // 首条消息必须包含 start，后续消息包含 stdin_data
+  oneof payload {
+    ExecInteractiveStart start = 1;
+    bytes stdin_data = 2;
+  }
+}
+
+// ExecInteractiveStart 交互式执行启动参数
+message ExecInteractiveStart {
+  string container_id = 1;
+  repeated string command = 2;
+  map<string, string> env = 3;
+  bool tty = 4;
+}
+
+// ExecInteractiveResponse 交互式执行响应（流式）
+message ExecInteractiveResponse {
+  oneof payload {
+    bytes stdout_data = 1;
+    bytes stderr_data = 2;
+    int32 exit_code = 3;
+    string error = 4;
+  }
+}

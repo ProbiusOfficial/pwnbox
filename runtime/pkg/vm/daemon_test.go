@@ -1,0 +1,89 @@
+package vm
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestDaemonRejectsUnsafeVMNames(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+
+	tests := []string{
+		"",
+		".",
+		"..",
+		"../escape",
+		"nested/name",
+		`nested\name`,
+	}
+
+	for _, name := range tests {
+		t.Run(name, func(t *testing.T) {
+			if err := validateVMName(name); err == nil {
+				t.Fatalf("validateVMName(%q) succeeded", name)
+			}
+			if _, err := d.GetState(name); err == nil {
+				t.Fatalf("GetState(%q) succeeded", name)
+			}
+			err := d.saveState(&VMState{Name: name, PID: 123, StartedAt: time.Now()})
+			if err == nil {
+				t.Fatalf("saveState(%q) succeeded", name)
+			}
+		})
+	}
+}
+
+func TestDaemonStatePathIsContained(t *testing.T) {
+	dir := t.TempDir()
+	d := NewDaemon(dir)
+	state := &VMState{Name: "safe-vm_1", PID: os.Getpid(), StartedAt: time.Now()}
+
+	if err := d.saveState(state); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+
+	path := filepath.Join(dir, state.Name+".json")
+	if err := os.WriteFile(path, []byte("{}"), 0644); err != nil {
+		t.Fatalf("precreate state file: %v", err)
+	}
+	if err := d.saveState(state); err != nil {
+		t.Fatalf("saveState existing file: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("state file was not written under state dir: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil {
+		t.Fatalf("stat state file: %v", err)
+	} else if got := info.Mode().Perm(); got != 0600 {
+		t.Fatalf("state file mode = %o, want 0600", got)
+	}
+
+	got, err := d.GetState(state.Name)
+	if err != nil {
+		t.Fatalf("GetState: %v", err)
+	}
+	if got.Name != state.Name {
+		t.Fatalf("Name=%q want %q", got.Name, state.Name)
+	}
+}
+
+func TestDaemonCleanupRuntimeFilesRefusesPathsOutsideStateDir(t *testing.T) {
+	dir := t.TempDir()
+	d := NewDaemon(dir)
+	outside := filepath.Join(t.TempDir(), "outside.log")
+	if err := os.WriteFile(outside, []byte("keep"), 0644); err != nil {
+		t.Fatalf("write outside log: %v", err)
+	}
+
+	state := &VMState{Name: "safe-vm", PID: os.Getpid(), LogFile: outside, StartedAt: time.Now()}
+	if err := d.saveState(state); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+
+	d.cleanupRuntimeFiles(state.Name)
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside log should not be removed: %v", err)
+	}
+}

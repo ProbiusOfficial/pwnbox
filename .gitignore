@@ -1,0 +1,50 @@
+# ---- 构建产物 ----
+/dist/
+/build/
+/app/build/bin/
+/app/pwnbox.exe
+/app/pwnbox-settings.json
+/runtime/runtime_*.exe
+/runtime_new.exe
+/.export-layer.exe
+/pwn-layer.tar.gz
+
+# ---- 镜像与虚拟机产物（体积大，走 Releases / 网盘） ----
+*.oci.tar
+*.qcow2
+*.raw
+*.img
+/runtime/embed/guest_agent_linux_amd64
+/runtime/embed/guest_agent_linux_arm64
+
+# ---- 调试 / 做题临时文件 ----
+pwn2.elf*
+pwn5
+input.bin
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.gdb
+/core
+/cover/
+
+# ---- 备份 ----
+/backup/
+/.backup-ws/
+
+# ---- 本地数据与环境 ----
+/.workbuddy/
+/data/
+/.tmp*
+*.log
+
+# ---- 语言 / 工具 ----
+node_modules/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
