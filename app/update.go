@@ -271,8 +271,8 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 	}
 	defer os.RemoveAll(staging)
 
-	target := filepath.Join(dir, "pwnbox.exe")
-	next := filepath.Join(staging, "pwnbox.exe")
+	target := filepath.Join(dir, appExeName())
+	next := filepath.Join(staging, appExeName())
 
 	prepared := false
 	if st.PatchAsset != "" {
@@ -360,7 +360,7 @@ func applyPatchTo(current, patchPath, out string) error {
 // 中途断电/被杀时，目标要么是旧版要么是新版，不会是半个可执行文件。
 func replaceExe(target, next string) error {
 	backup := target + ".old"
-	tmp := filepath.Join(filepath.Dir(target), "pwnbox.exe.new")
+	tmp := filepath.Join(filepath.Dir(target), appExeName()+".new")
 	_ = os.MkdirAll(filepath.Dir(target), 0o755)
 	_ = os.Remove(tmp)
 
@@ -437,7 +437,7 @@ func copyFile(src, dst string, mode os.FileMode) error {
 func (a *App) relaunch(dir string) {
 	// 临时目录里有新 exe 的副本，先清掉再退出（defer 会因 os.Exit 而不执行）
 	_ = os.RemoveAll(filepath.Join(dir, ".update"))
-	exe := filepath.Join(dir, "pwnbox.exe")
+	exe := filepath.Join(dir, appExeName())
 	cmd := exec.Command(exe, "--after-update="+strconv.Itoa(os.Getpid()))
 	cmd.Dir = dir
 	if err := cmd.Start(); err != nil {
@@ -460,7 +460,7 @@ func cleanupUpdateLeftovers() {
 		return
 	}
 	_ = os.RemoveAll(filepath.Join(dir, ".update"))
-	_ = os.RemoveAll(filepath.Join(dir, "pwnbox.exe.new"))
+	_ = os.RemoveAll(filepath.Join(dir, appExeName()+".new"))
 	if time.Since(processStart) < 20*time.Second {
 		go func() {
 			time.Sleep(20 * time.Second)

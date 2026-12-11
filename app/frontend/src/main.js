@@ -2591,7 +2591,8 @@ function wizShow(step) {
 // 已有配置时沿用原值，避免重装改变位置。
 function derivedDataDir(installDir) {
   if (!installDir) return '';
-  return installDir.replace(/[\\/]+$/, '') + '\\data';
+  const sep = installDir.includes('\\') ? '\\' : '/';
+  return installDir.replace(/[\\/]+$/, '') + sep + 'data';
 }
 
 async function openWizard(st) {

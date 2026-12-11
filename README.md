@@ -146,6 +146,22 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 
 见 [docs/build.md](docs/build.md)。
 
+### 方式四：macOS（实验性）
+
+macOS 没有单文件 `.exe` 安装包，直接构建 `.app`：
+
+```bash
+brew install go qemu
+go install github.com/wailsapp/wails/v2/cmd/wails@latest
+scripts/build-macos.sh
+open app/build/bin/pwnbox.app
+```
+
+沙箱固定请求 `arch: amd64`（PWN 镜像与工具链是 x86-64）：Intel Mac 走 HVF 全速；
+Apple Silicon 上 x86-64 客户机用不了 HVF，runtime 会自动回退 TCG，能正常做题但明显更慢。
+数据目录在 `~/Library/Application Support/pwnbox/data`，卸载走「设置 → 卸载」。
+细节与限制见 [docs/build-macos.md](docs/build-macos.md)。
+
 ## 工具链镜像
 
 镜像约 546 MB，三种拿到它的方式：
