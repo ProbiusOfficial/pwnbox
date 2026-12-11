@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -169,6 +170,10 @@ func (a *App) checkUpdateIn(dir string) UpdateStatus {
 	// 内置离线快照只带组件（没有 app 段），别拿它当"有更新"的依据
 	if m.App.Version == "" || m.App.Sha256 == "" {
 		st.Note = "当前用的是离线清单，连网后再检查更新"
+		return st
+	}
+	if goruntime.GOOS != "windows" && isWindowsOnlyAsset(m.App.Asset) {
+		st.Note = "当前发布通道仅提供 Windows 主程序，Linux 请从源码更新"
 		return st
 	}
 	st.Latest = m.App.Version

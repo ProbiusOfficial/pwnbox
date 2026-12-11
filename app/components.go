@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"time"
 
@@ -200,6 +201,11 @@ func componentBaseDir(target string) string {
 	return data
 }
 
+func isWindowsOnlyAsset(asset string) bool {
+	lower := strings.ToLower(strings.TrimSpace(asset))
+	return strings.Contains(lower, "win64") || strings.Contains(lower, "win32") || strings.HasSuffix(lower, ".exe")
+}
+
 // localFilesPresent 只看存在性与大小；哈希成本高，留到登记与下载后做。
 func localFilesPresent(comp *ManifestComponent) (bool, string) {
 	base := componentBaseDir(comp.Target)
@@ -210,6 +216,26 @@ func localFilesPresent(comp *ManifestComponent) (bool, string) {
 			return true, ""
 		}
 		return false, "镜像未导入"
+	}
+	if goruntime.GOOS != "windows" {
+		switch comp.ID {
+		case "runtime":
+			if _, err := runtimePath(); err == nil {
+				return true, ""
+			}
+			return false, "未找到 " + runtimeBinaryName()
+		case "qemu":
+			exe, _ := os.Executable()
+			if findQEMUBinary(exe) != "" {
+				return true, ""
+			}
+			return false, "未找到 " + qemuBinaryName() + "（请用系统包管理器安装 QEMU）"
+		case "kernel":
+			if note := assetProblem(base); note != "" {
+				return false, note
+			}
+			return true, ""
+		}
 	}
 	for _, f := range comp.Files {
 		p := safeJoin(base, f.Path)
@@ -294,6 +320,16 @@ func (a *App) FetchComponent(id string) error {
 	comp := m.component(id)
 	if comp == nil {
 		return fmt.Errorf("清单里没有组件 %s", id)
+	}
+	if goruntime.GOOS != "windows" && isWindowsOnlyAsset(comp.Asset) {
+		switch id {
+		case "runtime":
+			return fmt.Errorf("当前发布包仅提供 Windows 运行时，Linux 请从源码编译 %s", runtimeBinaryName())
+		case "qemu":
+			return errors.New("当前发布包仅提供 Windows QEMU，Linux 请通过系统包管理器安装 QEMU")
+		default:
+			return fmt.Errorf("组件 %s 仅提供 Windows 安装包", id)
+		}
 	}
 	if offlineMode() {
 		return errOffline

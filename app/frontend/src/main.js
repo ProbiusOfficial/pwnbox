@@ -1978,6 +1978,12 @@ async function checkUpdate(quiet) {
 
 $('#updCheck').addEventListener('click', () => checkUpdate(false));
 
+function joinHostPath(base, ...parts) {
+  const b = String(base || '').replace(/[\\/]+$/, '');
+  const sep = b.includes('\\') && !b.startsWith('/') ? '\\' : '/';
+  return [b, ...parts].filter(Boolean).join(sep);
+}
+
 $('#exportComp')?.addEventListener('click', async () => {
   const btn = $('#exportComp');
   if (btn.disabled) return;
@@ -1986,7 +1992,7 @@ $('#exportComp')?.addEventListener('click', async () => {
   try {
     const dir = (await api.DataDir()) || '';
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const dst = `${dir}\\export\\pwnbox-components-${stamp}.zip`;
+    const dst = joinHostPath(dir, 'export', `pwnbox-components-${stamp}.zip`);
     await api.ExportComponents(dst);
     toast('离线包已导出：' + dst, 'ok');
   } catch (err) {
@@ -2571,7 +2577,7 @@ function wizShow(step) {
 // 数据目录只有一个规则：跟着安装位置走（<安装位置>\helloctf），用户只选一次。
 // 已有配置/历史目录就沿用（老用户重装不能悄悄换地方），否则才用派生值。
 function derivedDataDir(installDir) {
-  return installDir ? installDir + '\\helloctf' : '';
+  return installDir ? joinHostPath(installDir, 'helloctf') : '';
 }
 
 async function openWizard(st) {

@@ -416,13 +416,19 @@ func kernelPathIn(dataDir string) string {
 	tag := kernelTagIn(dataDir)
 	dir := filepath.Join(dataDir, "kernels")
 	if tag != "" {
-		p := filepath.Join(dir, "vmlinuz-"+tag)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+		for _, name := range []string{"vmlinuz-" + tag, "vmlinuz-" + tag + "-amd64", "vmlinuz-" + tag + "-arm64"} {
+			p := filepath.Join(dir, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
 		}
 	}
 	if matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*")); len(matches) > 0 {
-		return matches[0]
+		for _, m := range matches {
+			if !strings.HasSuffix(m, ".info") {
+				return m
+			}
+		}
 	}
 	return ""
 }
