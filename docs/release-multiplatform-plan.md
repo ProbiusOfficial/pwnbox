@@ -1,6 +1,6 @@
 # pwnbox 多平台发版方案（Windows / macOS / Linux）
 
-> 状态：**方案稿，未实施**。基线 `main 6c4f618`（v0.1.3）。
+> 状态：**P1 已实施，P2 已进入 workflow**：客户端支持 schema 4 精确通道；Release 矩阵会构建 Windows amd64、macOS amd64/arm64 与 Linux amd64，尚待下一个真实 tag 首发验证。
 > 配套 PR：#5（Unix/Linux 适配）、#6（macOS 桌面端）。
 > 本文只写**增量与改动**；现有 Windows 单平台链路见 [docs/pipeline.md](pipeline.md)。
 
@@ -10,7 +10,7 @@
 
 | 决策 | 结论 | 直接后果 |
 |---|---|---|
-| Apple 开发者账号 | 暂无 → 首批 **ad-hoc 签名 + 不公证**，P3 再补 Developer ID | DMG 首次打开需 `xattr` 或「系统设置 → 仍要打开」；Release 必须置顶说明 |
+| Apple 开发者账号 | 暂无 → 首批 **ad-hoc 签名 + 不公证**，P3 再补 Developer ID | `.app.zip` 首次打开需 `xattr` 或「系统设置 → 仍要打开」；Release 必须置顶说明 |
 | macOS QEMU | 用户 `brew install qemu`，**不随包分发** | 免 GPL 分发义务、免逐二进制签名、省 170MB；首启向导要检测并给可复制命令 |
 | Linux 基线 | `container: ubuntu:22.04` + `-tags webkit2_41`（glibc 2.35 + libsoup3） | 一份 Linux 二进制覆盖 22.04 / 24.04 / Debian 12+ / Fedora 40+ / Arch |
 | arm64 客户机 | **不做**，客户机固定 amd64 | kernel / image 仍是单一版本，不出现第二套组件 |
@@ -23,7 +23,7 @@
 | 通道 | 主程序 | runtime | QEMU | 更新方式 | 补丁 |
 |---|---|---|---|---|---|
 | `windows-amd64` | `pwnbox.exe` + `pwnbox-full-setup-<v>-win64.exe` | 独立组件 zip | 随包 | 原地替换 + 提权助手 | bsdiff |
-| `darwin-arm64` | `pwnbox-<v>-darwin-arm64.dmg`（内 `.app`，runtime 在 bundle 内） | **内置** | 系统 brew | 整包替换 / 引导下载 | 无 |
+| `darwin-arm64` | `pwnbox-<v>-darwin-arm64.zip`（内 `.app`，runtime 在 bundle 内） | **内置** | 系统 brew | 整包替换 / 引导下载 | 无 |
 | `darwin-amd64` | 同上 | 内置 | 系统 brew | 同上 | 无 |
 | `linux-amd64` | `pwnbox-<v>-linux-amd64.tar.gz`（AppImage/deb 后置） | 独立组件（无签名约束） | 系统 apt | 原地替换 | 可选 |
 
@@ -31,7 +31,7 @@
 
 ```
 app       pwnbox.exe                                   ← windows 不变（老客户端兼容）
-app       pwnbox-<ver>-<os>-<arch>.dmg | .tar.gz
+app       pwnbox-<ver>-<os>-<arch>.zip | .tar.gz
 runtime   pwnbox-runtime-<ver>-<os>-<arch>.zip         ← 原 -win64.zip 停用（仅新 manifest 引用）
 qemu      pwnbox-qemu-<ver>-win64.zip                  ← 只有 windows 有
 kernel    pwnbox-kernel-<ver>.zip                      ← 共享
@@ -154,7 +154,7 @@ resolve  ──► build(windows | macos-arm64 | macos-amd64 | linux) ──► 
 |---|---|---|
 | resolve | ubuntu-latest | 解析 tag/版本、取 `prev_tag`、读 `components.json`、输出通道矩阵 |
 | build:windows | windows-latest | `wails build -o pwnbox.exe`；`go build` runtime；`make-installer.py`；bsdiff（拉上一版 exe） |
-| build:macos-arm64 | macos-14 | `wails build -o pwnbox`（arm64）；runtime 打进 `.app/Contents/MacOS/`；`codesign`；打 DMG |
+| build:macos-arm64 | macos-latest | `wails build -o pwnbox`（arm64）；runtime 打进 `.app/Contents/MacOS/`；`codesign`；打确定性 ZIP |
 | build:macos-amd64 | macos-13（或 14 上 `GOARCH=amd64` 交叉） | 同上 |
 | build:linux | ubuntu-latest + `container: ubuntu:22.04` | apt `libgtk-3-dev libwebkit2gtk-4.1-dev`；`wails build -tags webkit2_41 -o pwnbox`；打 tar.gz |
 | assemble | ubuntu-latest | 下载全部 artifact；`release-manifest.py` 合并 fragment → `manifest.json` + 每平台快照；`gen-sums.py` |
@@ -180,8 +180,8 @@ resolve  ──► build(windows | macos-arm64 | macos-amd64 | linux) ──► 
 | 通道 | 必存在资产 |
 |---|---|
 | windows-amd64 | `pwnbox.exe`、`pwnbox-full-setup-<v>-win64.exe`、`pwnbox-runtime-<v>-win64.zip`、`pwnbox-qemu-*.zip`、`pwnbox-kernel-*.zip`、`pwnbox-pwn-ubuntu24.oci.tar`、`manifest.json`、`SHA256SUMS.txt`（有历史版本再加 `.bsdiff`） |
-| darwin-arm64 | `pwnbox-<v>-darwin-arm64.dmg`（+ 校验它存在 `manifest.json` 的对应 app 节点） |
-| darwin-amd64 | `pwnbox-<v>-darwin-amd64.dmg` |
+| darwin-arm64 | `pwnbox-<v>-darwin-arm64.zip`（+ 校验它存在 `manifest.json` 的对应 app 节点） |
+| darwin-amd64 | `pwnbox-<v>-darwin-amd64.zip` |
 | linux-amd64 | `pwnbox-<v>-linux-amd64.tar.gz` |
 | 全局 | `manifest.json` 里每个被引用的 asset 都必须在 release 中，且 sha256 一致 |
 
@@ -194,7 +194,10 @@ resolve  ──► build(windows | macos-arm64 | macos-amd64 | linux) ──► 
 
 ## 5. macOS 分发
 
-### 5.1 DMG 制作（CI，macos runner）
+### 5.1 当前 ZIP 与后续 DMG
+
+P2 当前由 `scripts/make-platform-package.py` 生成保留 `.app` 的确定性 ZIP，并在解压后重新执行
+`codesign --verify --deep --strict`。Developer ID/公证启用后再切换为 DMG；以下 DMG 流程属于 P3：
 
 ```bash
 # 1) 组装
@@ -308,8 +311,8 @@ changelog:
 | 阶段 | 内容 | 触及 | 验收 |
 |---|---|---|---|
 | **P0** 平台地基（1 天） | cherry-pick arch 修复；合 PR #5；PR #6 转 darwin 覆盖层；补 linux 平台实现；CI 加 mac/linux **只编译不发布** | `app/*_darwin.go`、`app/*_linux.go`、`ci.yml` | 三平台 CI 全绿；Windows 发布产物名/数量与 v0.1.3 完全一致 |
-| **P1** 清单多通道（2–3 天） | schema 4（channels/platforms/bundled/provider）；客户端按平台选取；快照按平台生成；`make-release.py --platform`；`release-manifest.py` | `components.go`、`update.go`、`make-release.py`、`manifest_snapshot.json` | 0.1.3 老客户端读新 manifest 仍能更新；新 Windows 行为零变化 |
-| **P2** 三平台出包（3–5 天） | mac DMG（ad-hoc）+ linux tar.gz；`release-prepare/verify.py`；`release.yml` 拆矩阵；`release.yml` 里删掉 PowerShell | `release.yml`、`scripts/*`、`docs/`、`README.md` | mac 双击（或 xattr 一次）能起 VM；linux 能起；Windows 资产不受影响；verify 全绿 |
+| **P1** 清单多通道（已完成） | schema 4（channels/platforms/bundled/provider）；客户端按精确平台选取；顶层保留 Windows 镜像 | `components.go`、`update.go`、`make-release.py`、`manifest_snapshot.json` | v0.1.3 老客户端继续读顶层 Windows 节点；新客户端不会跨平台误选 |
+| **P2** 三平台出包（已实现，待首发） | macOS `.app.zip`（ad-hoc）+ Linux tar.gz；`release.yml` 原生矩阵；schema 4 汇总验证 | `release.yml`、`make-platform-package.py`、平台构建脚本 | 下一个 tag 验证 macOS/Linux 候选包、Windows 兼容资产与全部通道契约 |
 | **P3** 打磨（按需） | Developer ID + 公证 + staple；AppImage/deb；补丁保留策略；`docs/release.md` 固化流程 | `release.yml`、`docs/release.md` | 冷启动无 Gatekeeper 拦截；发版手册可交付他人执行 |
 
 ---

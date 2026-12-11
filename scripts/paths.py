@@ -10,7 +10,8 @@
     ├── components/  组件包 + manifest.json（发布清单）
     ├── bundle/      学员整包 / 离线包（本地分发，不上传 Release）
     ├── release/     仅待上传的资产 + SHA256SUMS.txt
-    └── state/       缓存与中间件：.release-state.json、artifacts.json、payload-<ver>.zip
+    └── state/       缓存与中间件：.release-state.json、.hash-cache.json、
+                       .artifact-cache.json、artifacts.json、payload-<ver>.zip
 
 约定：
   - 除工具链镜像（545MB，只登记不复制）外，上传物只在 release/ 里；
@@ -28,6 +29,12 @@ COMPONENTS = os.path.join(OUT, "components")
 BUNDLE = os.path.join(OUT, "bundle")
 RELEASE = os.path.join(OUT, "release")
 STATE = os.path.join(OUT, "state")
+
+# Cache files are shared by multiple packaging commands. Each caller supplies
+# its concrete target to artifact_utils; paths.py deliberately has no global
+# target default.
+HASH_CACHE = os.path.join(STATE, ".hash-cache.json")
+ARTIFACT_CACHE = os.path.join(STATE, ".artifact-cache.json")
 
 ALL_DIRS = (STAGE, COMPONENTS, BUNDLE, RELEASE, STATE)
 

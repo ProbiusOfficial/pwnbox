@@ -2,13 +2,13 @@
 """把分发包打成单文件安装器（产物进 out/release）。
 
 产物 = pwnbox.exe 原始字节 + payload.zip + 尾部标记：
-    <exe><zip>\\nPWNBOX-PAYLOAD-V1:<zip 偏移>\\n
+    <exe><zip>\nPWNBOX-PAYLOAD-V1:<zip 偏移>\n
 
 程序启动时读尾部标记自解包到临时目录再走安装向导，不依赖 7z SFX 之类的第三方模块，
 也不会被误认成自解压壳。
 
-payload 直接从 out/stage 打包，**不再往中间目录拷一份 262MB 的副本**：
-少一次全量拷贝，也没有需要清理的中间目录（只有一个 payload.zip，用完即删）。
+有 manifest 时，payload 的组件条目按 manifest 精确选择；没有 manifest 时保留旧版
+stage 白名单回退。payload 直接从 out/stage 读取，不创建全量中间副本。
 
 用法：
     python scripts/make-installer.py --version 0.1.3
@@ -18,6 +18,7 @@ payload 直接从 out/stage 打包，**不再往中间目录拷一份 262MB 的�
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import sys
 import time
@@ -25,6 +26,7 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths  # noqa: E402
+import artifact_utils as au  # noqa: E402
 
 ROOT = paths.ROOT
 DIST = paths.STAGE
@@ -40,92 +42,354 @@ ASSET_FILES = [
     "vmlinuz-6.12-lts.info",
 ]
 
-# 已经是压缩格式的，直接存储更省时间
-STORE_EXT = (".img", ".zst", ".tar", ".gz", ".xz", ".7z")
-
+STORE_EXT = (".img", ".zst", ".tar", ".gz", ".xz", ".7z", ".zip")
 MARKER = b"\nPWNBOX-PAYLOAD-V1:"
 VERSION = "0.1.1"
+TARGET_PLATFORM = "windows"
+TARGET_ARCH = "amd64"
 
 
-def payload_entries():
-    """返回 [(源文件, zip 内路径)]，直接指向 out/stage，不做中间拷贝。"""
+def _validate_level(value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("压缩等级必须在 1-9 之间")
+    if value < 1 or value > 9:
+        raise argparse.ArgumentTypeError("压缩等级必须在 1-9 之间")
+    return value
+
+
+def _validate_version(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value):
+        raise argparse.ArgumentTypeError("版本号含有非法路径字符")
+    return value
+
+
+def _manifest_path():
+    return os.path.join(paths.COMPONENTS, "manifest.json")
+
+
+def _load_manifest():
+    path = _manifest_path()
+    if not os.path.isfile(path):
+        return None
+    try:
+        return au.load_manifest(path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit("manifest.json 无法解析：{}".format(exc))
+
+
+def _add_entry(entries, seen, source, arc):
+    arc = au.normalize_rel(arc)
+    if arc in seen:
+        raise SystemExit("payload 条目重复: " + arc)
+    if not os.path.isfile(source):
+        raise SystemExit("缺少 payload 文件: " + source)
+    seen.add(arc)
+    entries.append((source, arc))
+
+
+def _component_member_entries(manifest, component_id, hasher, mapper):
+    component = au.component_for_target(
+        manifest, component_id, TARGET_PLATFORM, TARGET_ARCH
+    )
+    if not component or component.get("kind") != "zip":
+        raise SystemExit("manifest 缺少 zip 组件: " + component_id)
+    try:
+        archive = au.manifest_component_path(
+            manifest, component_id, paths.COMPONENTS, hasher=hasher,
+            platform=TARGET_PLATFORM, arch=TARGET_ARCH,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit("组件 {} 无效：{}".format(component_id, exc))
+
+    records = {}
+    component_files = component.get("files") or []
+    if not component_files:
+        raise SystemExit("组件 {} 缺少 files 清单".format(component_id))
+    for record in component_files:
+        try:
+            name = au.normalize_rel(record.get("path") or "")
+        except (ValueError, TypeError) as exc:
+            raise SystemExit("组件 {} 条目路径异常：{}".format(component_id, exc))
+        if name in records:
+            raise SystemExit("组件 {} 清单条目重复：{}".format(component_id, name))
+        records[name] = record
+
+    with zipfile.ZipFile(archive) as source_archive:
+        members = {}
+        for info in source_archive.infolist():
+            if info.is_dir():
+                continue
+            try:
+                name = au.normalize_rel(info.filename)
+            except ValueError as exc:
+                raise SystemExit("组件 {} ZIP 条目异常：{}".format(component_id, exc))
+            if name in members:
+                raise SystemExit("组件 {} ZIP 条目重复：{}".format(component_id, name))
+            members[name] = info
+        result = []
+        for name, record in sorted(records.items()):
+            info = members.get(name)
+            if info is None:
+                raise SystemExit("组件 {} ZIP 缺少清单条目：{}".format(component_id, name))
+            expected_size = record.get("size")
+            expected_digest = str(record.get("sha256") or "").lower()
+            if not isinstance(expected_size, int) or expected_size != info.file_size:
+                raise SystemExit("组件 {} 条目大小不符：{}".format(component_id, name))
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+                raise SystemExit("组件 {} 条目 SHA256 无效：{}".format(component_id, name))
+            digest = hashlib.sha256()
+            with source_archive.open(info, "r") as source:
+                while True:
+                    chunk = source.read(au.CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            if digest.hexdigest() != expected_digest:
+                raise SystemExit("组件 {} 条目 SHA256 不符：{}".format(component_id, name))
+            mapped = mapper(name)
+            if mapped is None:
+                continue
+            result.append((archive, info.filename, mapped,
+                           info.file_size, expected_digest))
+        return result
+
+
+def _manifest_entries(manifest, hasher=None):
+    """按 manifest 的组件 ZIP 成员构造安装器所需的平面 payload。"""
     entries = []
-
-    for name in PAYLOAD_FILES:
-        src = os.path.join(DIST, name)
-        if not os.path.isfile(src):
-            raise SystemExit(f"缺少 {name}，先跑 python scripts/build.py app --version <ver> / runtime")
-        entries.append((src, name))
-
+    seen = set()
+    app, _components, _available = au.manifest_target(
+        manifest, TARGET_PLATFORM, TARGET_ARCH
+    )
+    if app.get("asset") != "pwnbox.exe":
+        raise SystemExit("Windows 安装器要求 manifest app.asset=pwnbox.exe")
+    app_path = os.path.join(DIST, "pwnbox.exe")
+    try:
+        au.verify_file(app_path, app.get("size"), app.get("sha256"), hasher=hasher)
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit("manifest app 资产无效：{}".format(exc))
+    _add_entry(entries, seen, app_path, "pwnbox.exe")
+    for name in ("LICENSE", "NOTICE"):
+        _add_entry(entries, seen, os.path.join(DIST, name), name)
     for name in OPTIONAL_PAYLOAD_FILES:
-        src = os.path.join(DIST, name)
-        if os.path.isfile(src):
-            entries.append((src, name))
+        source = os.path.join(DIST, name)
+        if os.path.isfile(source):
+            _add_entry(entries, seen, source, name)
 
+    entries.extend(_component_member_entries(
+        manifest, "runtime", hasher, lambda name: name
+    ))
+    def qemu_arc(name):
+        if not name.startswith("qemu/"):
+            raise SystemExit("qemu 组件条目路径异常: " + name)
+        return name
+
+    entries.extend(_component_member_entries(manifest, "qemu", hasher, qemu_arc))
+
+    def kernel_arc(name):
+        if name == "kernels/current":
+            return None
+        if not (name.startswith("initramfs/") or name.startswith("kernels/")):
+            raise SystemExit("kernel 组件条目路径异常: " + name)
+        return "assets/" + name.rsplit("/", 1)[1]
+
+    entries.extend(_component_member_entries(manifest, "kernel", hasher, kernel_arc))
+    # Component members were checked for duplicates within each archive; check
+    # mapped names once more after combining the three archives.
+    combined = set()
+    for entry in entries:
+        arc = entry[1] if len(entry) == 2 else entry[2]
+        arc = au.normalize_rel(arc)
+        if arc in combined:
+            raise SystemExit("payload 条目重复: " + arc)
+        combined.add(arc)
+    return entries
+
+
+def _fallback_entries(hasher):
+    """没有 manifest 时保留旧白名单，并复用同一 QEMU 安全去重规则。"""
+    entries = []
+    seen = set()
+    for name in PAYLOAD_FILES:
+        source = os.path.join(DIST, name)
+        if not os.path.isfile(source):
+            raise SystemExit(f"缺少 {name}，先跑 python scripts/build.py app --version <ver> / runtime")
+        _add_entry(entries, seen, source, name)
+    for name in OPTIONAL_PAYLOAD_FILES:
+        source = os.path.join(DIST, name)
+        if os.path.isfile(source):
+            _add_entry(entries, seen, source, name)
     for name in PAYLOAD_DIRS:
         base = os.path.join(DIST, name)
         if not os.path.isdir(base):
             raise SystemExit(f"缺少目录 {name}/，请先把分发包放进 out/stage")
-        for root, dirs, files in os.walk(base):
-            dirs.sort()
-            for f in sorted(files):
-                full = os.path.join(root, f)
-                arc = os.path.relpath(full, DIST).replace(os.sep, "/")
-                entries.append((full, arc))
-
+        qemu_records = []
+        for source, rel in au.iter_files(base):
+            arc = os.path.relpath(source, DIST).replace(os.sep, "/")
+            qemu_records.append({
+                "arc": arc,
+                "source": source,
+                "size": os.path.getsize(source),
+                "sha256": (hasher.digest(source) if hasher else au.sha256_file(source)),
+            })
+        qemu_records, removed = au.deduplicate_qemu_share(qemu_records)
+        if removed:
+            print(f"      QEMU 固件去重：回退路径移除 {len(removed)} 个嵌套重复项")
+        for record in qemu_records:
+            _add_entry(entries, seen, record["source"], record["arc"])
     for name in ASSET_FILES:
-        src = os.path.join(DIST, "assets", name)
-        if not os.path.isfile(src):
+        source = os.path.join(DIST, "assets", name)
+        if not os.path.isfile(source):
             raise SystemExit(f"缺少 assets/{name}")
-        entries.append((src, "assets/" + name))
-
+        _add_entry(entries, seen, source, "assets/" + name)
     return entries
 
 
+def payload_entries(hasher=None, expected_version=None):
+    """返回 [(源文件, zip 内路径)]，优先使用 manifest 的精确文件集合。"""
+    manifest = _load_manifest()
+    if manifest is not None:
+        app, _components, _available = au.manifest_target(
+            manifest, TARGET_PLATFORM, TARGET_ARCH
+        )
+        if expected_version and app.get("version") != expected_version:
+            raise SystemExit("manifest app.version {} 与安装器版本 {} 不一致".format(
+                app.get("version"), expected_version
+            ))
+        return _manifest_entries(manifest, hasher)
+    return _fallback_entries(hasher)
+
+
+def _entry_arc(entry):
+    return entry[1] if len(entry) == 2 else entry[2]
+
+
+def _entry_size(entry):
+    if len(entry) == 2:
+        return os.path.getsize(entry[0])
+    return int(entry[3])
+
+
 def build_payload_zip(entries, archive, level):
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=level) as z:
-        for src, arc in entries:
-            comp = zipfile.ZIP_STORED if src.lower().endswith(STORE_EXT) else zipfile.ZIP_DEFLATED
-            z.write(src, arc, compress_type=comp)
+    """以固定元数据写 payload.zip，并原子替换目标。"""
+    seen = set()
+    ordered = sorted(entries, key=lambda entry: au.normalize_rel(_entry_arc(entry)))
+    archives = {}
+    try:
+        with au.atomic_zipfile(archive, zipfile.ZIP_DEFLATED, level) as zf:
+            for entry in ordered:
+                arc = au.normalize_rel(_entry_arc(entry))
+                if arc in seen:
+                    raise ValueError("payload 条目重复: " + arc)
+                seen.add(arc)
+                if len(entry) == 2:
+                    source = entry[0]
+                    stored = source.lower().endswith(STORE_EXT)
+                    au.write_zip_file(zf, source, arc, level=level, stored=stored)
+                    continue
+                source_zip, member, _arc, size, _digest = entry
+                source_archive = archives.get(source_zip)
+                if source_archive is None:
+                    source_archive = zipfile.ZipFile(source_zip)
+                    archives[source_zip] = source_archive
+                info = source_archive.getinfo(member)
+                stored = (arc.lower().endswith(STORE_EXT) or size > 64 << 20 or
+                          info.compress_type == zipfile.ZIP_STORED or
+                          (info.file_size and info.compress_size >= info.file_size * 95 // 100))
+                au.copy_zip_entry(zf, source_archive, info, arcname=arc,
+                                  level=level, stored=stored)
+    finally:
+        for source_archive in archives.values():
+            source_archive.close()
+
+
+def _payload_records(entries, hasher):
+    records = []
+    for entry in sorted(entries, key=lambda item: _entry_arc(item)):
+        arc = _entry_arc(entry)
+        if len(entry) == 2:
+            source = entry[0]
+            digest = hasher.digest(source)
+            size = os.path.getsize(source)
+        else:
+            _source_zip, _member, _arc, size, digest = entry
+        records.append({"path": arc, "size": size, "sha256": digest})
+    return records
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default=VERSION, help=f"安装包版本号（默认 {VERSION}）")
-    ap.add_argument("--level", type=int, default=6, help="zip 压缩等级 1-9（默认 6）")
+    ap.add_argument("--version", type=_validate_version, default=VERSION,
+                    help=f"安装包版本号（默认 {VERSION}）")
+    ap.add_argument("--level", type=_validate_level, default=6,
+                    help="zip 压缩等级 1-9（默认 6）")
     ap.add_argument("--keep", action="store_true", help="保留 out/state/payload-<ver>.zip")
     args = ap.parse_args()
 
     paths.ensure(OUT, paths.STATE)
-    entries = payload_entries()
-    total = sum(os.path.getsize(src) for src, _ in entries)
+    hasher = au.HashCache.load(paths.HASH_CACHE, root=ROOT,
+                               platform=TARGET_PLATFORM,
+                               arch=TARGET_ARCH)
+    entries = payload_entries(hasher, expected_version=args.version)
+    total = sum(_entry_size(entry) for entry in entries)
     print(f"[1/3] payload 就绪：{paths.human(total)}，{len(entries)} 个条目（已排除工具链镜像 tar）")
 
-    base_exe = os.path.join(DIST, "pwnbox.exe")
-    archive = os.path.join(paths.STATE, f"payload-{args.version}.zip")
-    t0 = time.time()
-    build_payload_zip(entries, archive, args.level)
-    zip_mb = os.path.getsize(archive) / (1024 * 1024)
-    print(f"[2/3] payload.zip：{zip_mb:.0f} MB，耗时 {time.time() - t0:.0f}s")
-
+    records = _payload_records(entries, hasher)
+    key = au.artifact_key(
+        "installer",
+        records,
+        options={"level": args.level, "marker": "PWNBOX-PAYLOAD-V1",
+                  "version": args.version, "format": 3},
+        platform=TARGET_PLATFORM,
+        arch=TARGET_ARCH,
+    )
+    cache = au.ArtifactCache(paths.ARTIFACT_CACHE, root=ROOT,
+                             platform=TARGET_PLATFORM, arch=TARGET_ARCH)
     setup_name = f"pwnbox-full-setup-{args.version}-win64.exe"
     setup_path = os.path.join(OUT, setup_name)
-    offset = os.path.getsize(base_exe)
-    with open(setup_path, "wb") as out:
-        with open(base_exe, "rb") as src:
-            shutil.copyfileobj(src, out, 8 << 20)
-        with open(archive, "rb") as src:
-            shutil.copyfileobj(src, out, 8 << 20)
-        out.write(MARKER + str(offset).encode() + b"\n")
+    archive = os.path.join(paths.STATE, f"payload-{args.version}.zip")
 
+    cached_setup = cache.get("installer:" + key, key, setup_path, hasher=hasher.digest)
+    if cached_setup:
+        hasher.save(paths.HASH_CACHE)
+        print(f"[2/3] payload.zip：复用内容键 {key[-12:]}")
+        print(f"[3/3] 单文件安装器：{paths.rel(setup_path)}  "
+              f"{cached_setup['size'] / (1024 * 1024):.0f} MB（复用）")
+        print(f"      SHA256 {cached_setup['sha256']}")
+        if not args.keep and os.path.isfile(archive):
+            os.remove(archive)
+        return
+
+    cached_payload = cache.get("installer-payload:" + key, key, archive,
+                               hasher=hasher.digest)
+    if cached_payload:
+        print(f"[2/3] payload.zip：复用 {paths.rel(archive)}")
+    else:
+        t0 = time.time()
+        build_payload_zip(entries, archive, args.level)
+        payload_digest = hasher.digest(archive)
+        cache.put("installer-payload:" + key, key, archive, payload_digest)
+        zip_mb = os.path.getsize(archive) / (1024 * 1024)
+        print(f"[2/3] payload.zip：{zip_mb:.0f} MB，耗时 {time.time() - t0:.0f}s")
+
+    base_exe = os.path.join(DIST, "pwnbox.exe")
+    offset = os.path.getsize(base_exe)
+    with au.atomic_output(setup_path, "wb", file_mode=0o755) as output:
+        with open(base_exe, "rb") as source:
+            shutil.copyfileobj(source, output, au.CHUNK_SIZE)
+        with open(archive, "rb") as source:
+            shutil.copyfileobj(source, output, au.CHUNK_SIZE)
+        output.write(MARKER + str(offset).encode() + b"\n")
+
+    digest = hasher.digest(setup_path)
+    cache.put("installer:" + key, key, setup_path, digest)
+    cache.save()
+    hasher.save(paths.HASH_CACHE)
     print(f"[3/3] 单文件安装器：{paths.rel(setup_path)}  "
           f"{os.path.getsize(setup_path) / (1024 * 1024):.0f} MB（payload 偏移 {offset}）")
-
-    sha = hashlib.sha256()
-    with open(setup_path, "rb") as f:
-        for chunk in iter(lambda: f.read(8 << 20), b""):
-            sha.update(chunk)
-    print(f"      SHA256 {sha.hexdigest()}")
+    print(f"      SHA256 {digest}")
 
     if args.keep:
         print(f"      payload.zip 保留在 {paths.rel(archive)}（--keep）")

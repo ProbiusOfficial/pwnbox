@@ -1,76 +1,167 @@
 # 从源码构建
 
-官方分发包与安装器面向 Windows，Linux 可直接从源码构建 `runtime` 与 `app`（macOS 同理，`runtime` 本身跨平台）。
+Windows 安装器由 `scripts/build.py release` 组装；Linux 桌面端用 `scripts/build-linux.sh`
+原生构建，macOS 用 `scripts/build-macos.sh` 构建双架构 `.app`。Release workflow 将三者打成
+Windows amd64、macOS amd64/arm64、Linux amd64 候选包后统一生成 schema 4 清单。`runtime`
+可由 `build.py` 交叉编译；macOS 签名细节见 [build-macos.md](build-macos.md)。
+
+## 构建平台参数
+
+`runtime` 与 `app` 子命令都接受显式的 host（运行构建命令的机器）和 target（产物平台）：
+
+```text
+--host OS/ARCH       --target OS/ARCH
+--host-os OS         --host-arch ARCH
+--target-os OS       --target-arch ARCH
+```
+
+OS 可取 `windows`、`linux`、`darwin`，架构可取 `amd64`、`arm64`；`runtime` 支持这三个
+OS，`build.py app` 的实际构建接 `windows`/`linux`（Darwin 可 dry-run），macOS app 交给
+`scripts/build-macos.sh`。
+`--host` 和 `--target` 是分别成对指定 OS/arch 的简写，`--platform` 也是 `--target` 的别名。
+未指定时 host 从当前机器检测；若环境中明确设置了 `GOOS`/`GOARCH`，它们作为 target
+缺省值；否则 Windows host 的默认 target 仍为 `windows/amd64`，以保持旧 CLI，其他 host 默认
+target 为本机平台。真实构建时显式 host 还必须与当前机器一致；`--dry-run` 可用声明的 host
+预览其他构建机。无效 OS、架构或成对参数冲突会在调用 Go/Wails 前报错。
+
+`--dry-run` 只打印经过校验的命令和环境，不检查工具、不创建 `out/`、不写产物；可在 macOS
+上预览 Linux 构建：
+
+```bash
+python3 scripts/build.py runtime --target linux/arm64 --dry-run
+python3 scripts/build.py app --version 0.1.3 --target linux/amd64 --dry-run
+scripts/build-linux.sh 0.1.3 --arch amd64 --dry-run
+```
 
 ## 依赖
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| Go | 推荐 1.27.5+ | app、runtime、guest-agent 三个 `go.mod` 的语言基线均为 1.26，并用 `toolchain go1.27.5` 自动选择已修复标准库漏洞的工具链 |
-| Wails CLI | v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`（Linux 也可直接 `go build`） |
+| Go | 精确 1.27.5 | app、runtime、guest-agent 三个 `go.mod` 的语言基线均为 1.26；本地、CI 与发布构建统一校验 `toolchain go1.27.5` |
+| Wails CLI | v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`；Linux app 通过 Wails 链接 WebKitGTK |
 | WebView2 / WebKit2GTK | 系统自带 / 4.1 | Windows 10/11 默认有；Linux 需 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`（Arch 为 `gtk3` + `webkit2gtk-4.1`） |
 | QEMU | 10.x | Windows 分发用便携版；Linux / macOS 用系统包管理器安装（Linux 推荐启用 KVM） |
-| Python | 3.9+ | 只有 `scripts/build-pwn-image.py` 用 |
+| Python | 3.9+ | `scripts/build.py`、Linux wrapper 和镜像脚本使用；只用标准库 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包，没有构建步骤。
 
 ## 1. 编 runtime
 
-```bash
-# Windows 分发版（脚本固定 GOOS=windows GOARCH=amd64 CGO_ENABLED=0，可在任意宿主交叉编译）：
-python scripts/build.py runtime      # → out/stage/runtime_windows_amd64.exe
-# 等价手写：
-# cd runtime && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -trimpath \
-#   -o ../out/stage/runtime_windows_amd64.exe ./cmd/runtime
+`runtime` 是纯 Go 构建，脚本强制 `CGO_ENABLED=0`，因此可以在任意受支持的 host 上交叉编译
+Linux amd64/arm64；不需要在目标架构上启动 Wails。
 
-# Linux / macOS 本机版（按本机 GOOS/GOARCH 命名，复用仓库内预编译的 guest_agent_*.zst）：
-cd runtime && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath \
-  -o "runtime_$(go env GOOS)_$(go env GOARCH)" ./cmd/runtime
+```bash
+# Windows 兼容 CLI（在 Windows amd64 host 上仍输出旧文件名）：
+python scripts/build.py runtime                 # → out/stage/runtime_windows_amd64.exe
+
+# Linux amd64 / arm64；host/target 写全，结果分别落在不同文件名：
+python3 scripts/build.py runtime \
+  --host-os linux --host-arch amd64 \
+  --target-os linux --target-arch amd64
+python3 scripts/build.py runtime \
+  --host-os linux --host-arch amd64 \
+  --target-os linux --target-arch arm64
+
+# 也可以从 macOS 交叉编 runtime；这一步不需要 WebKitGTK：
+python3 scripts/build.py runtime --target linux/arm64
 ```
 
-Linux 下 `runtime` 用 `CGO_ENABLED=0` 编为纯静态二进制，不绑定编译机的 glibc 版本（`app` 因 WebKitGTK 仍需 cgo）。
-产物命名统一为 `runtime_<goos>_<arch>`（Windows 带 `.exe`）：在仓库里运行 `app/build/bin/pwnbox` 时会向上找到
-`runtime/runtime_linux_<arch>`；若把 `pwnbox` 拷到仓库外运行，必须把同平台的 `runtime_<goos>_<arch>` 放到
-`pwnbox` 同级目录（完整查找顺序见 `app/README.md`）。
+产物命名为 `runtime_<target_os>_<target_arch>`，Windows 额外带 `.exe`：
+`out/stage/runtime_linux_amd64`、`out/stage/runtime_linux_arm64`，以及兼容旧链路的
+`out/stage/runtime_windows_amd64.exe`。不同 target 使用不同文件名，连续构建不会相互覆盖。
 
-`embed/guest_agent_linux_{amd64,arm64}.zst` 是预编译的虚拟机内代理，已经提交在仓库里，
-不需要重新编译。只有改动 `guest-agent/` 时才需要重做：
+`runtime/embed/guest_agent_linux_{amd64,arm64}.zst` 是预编译的虚拟机内代理，已经提交在仓库里，
+不需要重新编译。只有改动 `guest-agent/` 时才需要重做（在 Linux 或 CI 环境执行）：
 
 ```bash
 cd runtime
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o embed/guest_agent_linux_amd64 ./guest-agent
-go run ./cmd/embedcompress -in embed/guest_agent_linux_amd64 -out embed/guest_agent_linux_amd64.zst
+make -j2 agent
 ```
+
+该目标从独立 guest-agent module 同时构建 linux/amd64、linux/arm64，使用 `-mod=readonly`、
+`-buildvcs=false`、`-trimpath` 和 `-s -w`，再压缩为 tracked `.zst`。CI 会干净重建并逐字比较，
+防止源码或依赖更新后嵌入产物漂移。
 
 ## 2. 编桌面端
 
+版本号**必须**从命令行注入 `-ldflags "-X main.appVersion=<ver>"`。源码里的默认值是
+`0.1.2-dev`，带 `-dev` 后缀的构建会被更新检查判定为开发版，不要用它发版。`-s` 跳过前端构建，
+因为前端是纯静态资源。
+
+### Windows（兼容入口）
+
+在 Windows amd64 上，旧命令和旧文件名保持不变：
+
 ```bash
-python scripts/build.py app --version 0.1.1     # → out/stage/pwnbox.exe
-# 等价手写：
-# cd app && wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.1.1"
-# cp build/bin/pwnbox.exe ../out/stage/
-
-# Linux（WebKit2GTK 4.1）：
-cd app && wails build -clean -s -tags webkit2_41 -o pwnbox -ldflags "-X main.appVersion=0.1.1"
-# 不装 wails CLI 时：
-cd app && go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.1.1" -o build/bin/pwnbox .
-
-# macOS：见 docs/build-macos.md（或 scripts/build-macos.sh）
+python scripts/build.py app --version 0.1.3       # → out/stage/pwnbox.exe
 ```
 
-版本号**必须**从命令行注入 `-ldflags "-X main.appVersion=<ver>"`。源码里的默认值是
-`0.1.2-dev`，带 `-dev` 后缀的构建会被更新检查判定为开发版，不要用它发版。
+`release`、`make-release.py` 和 `make-installer.py` 仍读取 `pwnbox.exe` 与
+`runtime_windows_amd64.exe`，所以 Windows 组装链的资产名不变。
 
-`-s` 跳过前端构建（前端没有构建流程）。**Windows / 无标签 `go build` 必须用 `wails build` 或显式传 `-tags "desktop,production"`**，
-否则直接 `go build` 出来的二进制启动会弹
-`Wails applications will not build without the correct build tags`。
+### Linux amd64 / arm64
 
-`scripts/build.py app` 仅面向 Windows：wails 产物在 `app/build/bin/pwnbox.exe`，脚本会复制到 `out/stage/` 并删掉源码树里的旧副本。
-Linux 下产物为 `app/build/bin/pwnbox`（暂不提供 Linux 离线安装器与提权自更新）：
-首启向导会检测 `pwnbox` 同目录（或仓库 `runtime/` 下）的 `runtime_linux_<arch>` 与系统 QEMU；
-Release 里的 `pwnbox-runtime-*-win64.zip` 与 `pwnbox-qemu-*-win64.zip` 是 Windows 专用，Linux 无法在线下载这两项，
-需先按上文编好 runtime 并用包管理器安装 QEMU，内核与工具链镜像仍可在向导 / 组件页在线下载或离线导入。
-macOS 为 `.app`（runtime 内置于 `Contents/MacOS/` 并与主程序一起签名，更新需替换整个 `.app`），细节见 docs/build-macos.md。
+Linux app 通过 Wails 的 CGO 代码链接 WebKitGTK，必须在 Linux host 上做原生构建；wrapper 会
+强制传入 `webkit2_41`，并把 Wails 产物复制到带平台的 stage 名称。先在 Ubuntu/Debian 安装
+依赖：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+# Wails CLI：
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+```
+
+在对应架构的 Linux 机器上执行（从仓库根目录）：
+
+```bash
+# Linux amd64 host → amd64 app + runtime
+scripts/build-linux.sh 0.1.3 --arch amd64
+
+# Linux arm64 host → arm64 app + runtime
+scripts/build-linux.sh 0.1.3 --arch arm64
+
+# 只编纯 Go runtime，可在 amd64 host 交叉得到 arm64：
+scripts/build-linux.sh 0.1.3 --arch arm64 --runtime-only
+```
+
+等价且便于 CI 审计的直接入口是：
+
+```bash
+python3 scripts/build.py app --version 0.1.3 \
+  --host-os linux --host-arch amd64 \
+  --target-os linux --target-arch amd64
+```
+
+`build.py` 实际调用的 Wails 参数包含 `-tags webkit2_41`，并设置 `CGO_ENABLED=1`。这是
+WebKitGTK 4.1 + libsoup3 的 ABI 选择，不能用默认的 4.0 标签替代。Wails app 依赖 CGO，
+不能像 runtime 一样仅凭 `GOOS/GOARCH` 可靠地从 macOS/Windows 交叉编译；`host` 与
+`target` 的 OS、架构必须一致。若只需另一架构的 runtime，使用 `--runtime-only` 或单独运行
+`build.py runtime`。
+
+Linux app 的 stage 产物为：
+
+```text
+out/stage/pwnbox_linux_amd64
+out/stage/pwnbox_linux_arm64
+```
+
+它暂不提供 Windows 单文件安装器、Linux 离线安装器或提权自更新。Linux Release 的
+`pwnbox-<v>-linux-amd64.tar.gz` 同时包含 app 与 `runtime_linux_amd64`，QEMU 由包管理器提供；
+单独的 `pwnbox-runtime-*-win64.zip` 和 `pwnbox-qemu-*-win64.zip` 仍是 Windows 组件。macOS 使用
+`.app.zip`，runtime 内置于 `Contents/MacOS/` 并与主程序一起签名，见
+[build-macos.md](build-macos.md)。
+
+如果不使用 Wails CLI，在已经具备 Linux CGO/WebKitGTK 环境的 Linux host 上可执行等价的 Go
+命令（Wails 通常还会注入 `desktop,production` 标签）：
+
+```bash
+cd app
+CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -buildvcs=false \
+  -tags "desktop,production,webkit2_41" \
+  -ldflags "-s -w -X main.appVersion=0.1.3" \
+  -o build/bin/pwnbox .
+```
 
 ## 3. 构建 initramfs
 
@@ -130,19 +221,23 @@ PWNBOX_HOME=/path/to/data python scripts/build-pwn-image.py --add-layer
 
 ```
 out/
-├── stage/        组装区：分发包形态（下表）
-├── components/   组件 zip + manifest.json
+├── stage/        组装区：按平台保留二进制与共享资产
+├── components/   Windows 组件 zip + manifest.json
 ├── bundle/       学员整包 / 离线包（本地分发，不上传）
-├── release/      只放要上传的：pwnbox.exe、manifest.json、安装器、SHA256SUMS.txt
+├── release/      Windows 待上传资产、manifest.json、安装器、SHA256SUMS.txt
 └── state/        .release-state.json、artifacts.json、payload-<ver>.zip（中间件，用完即删）
 ```
 
-`out/stage/` 的结构：
+`out/stage/` 的二进制按 target 分名，Windows 安装器链仍读取带 `pwnbox.exe` 的旧名：
 
 ```
 stage/
-├── pwnbox.exe
-├── runtime_windows_amd64.exe
+├── pwnbox.exe                         # Windows amd64 兼容名
+├── pwnbox_linux_amd64                 # Linux amd64 app
+├── pwnbox_linux_arm64                 # Linux arm64 app
+├── runtime_windows_amd64.exe           # Windows amd64 runtime
+├── runtime_linux_amd64                # Linux amd64 runtime
+├── runtime_linux_arm64                # Linux arm64 runtime
 ├── 使用说明.txt
 ├── LICENSE
 ├── NOTICE
@@ -156,6 +251,10 @@ stage/
     ├── vmlinuz-6.12-lts.info
     └── pwnbox-pwn-ubuntu24.oci.tar
 ```
+
+这些名字可以同时存在；脚本只会重写相同 target 的文件，不会用 Linux 构建覆盖
+`pwnbox.exe` 或 `runtime_windows_amd64.exe`。Linux app 运行时把同目录的
+`runtime_linux_<arch>` 与系统 QEMU 作为前置条件；下面的安装器/Release 段落仍是 Windows 专用。
 
 首次运行的准备工作全部由应用向导完成（选安装位置/数据目录 → 释放文件 → 导入镜像）。
 向导检测到 `assets\*.oci.tar` 时会直接给出「使用内置镜像」按钮，
@@ -204,13 +303,15 @@ gdb -q -batch -ex "pi print('pwndbg ok')"
 
 ## 7. 发版：主程序与组件分开
 
-分发结构是「一个主程序 + 四个独立组件」，不再用一个 685 MB 的包：
+以下 Release/组件链当前是 Windows amd64 资产；Linux 的源码构建产物仍留在 `out/stage`，
+不会自动进入这套 Windows manifest。分发结构是「一个主程序 + 四个独立组件」，不再用一个
+685 MB 的包：
 
 | 资产 | 体积 | 变动频率 | 装到哪 |
 |---|---|---|---|
 | `pwnbox.exe` | 13 MB | 每次改动 | 安装目录 |
 | `pwnbox-runtime-<v>-win64.zip` | 16 MB | 偶尔 | 安装目录 |
-| `pwnbox-qemu-<v>-win64.zip` | 63 MB | 极少 | `data/qemu` |
+| `pwnbox-qemu-<v>-win64.zip` | 约 53 MB | 极少 | `data/qemu`（已去除重复固件） |
 | `pwnbox-kernel-<v>.zip` | 55 MB | 极少 | `data/initramfs` `data/kernels` |
 | `pwnbox-pwn-ubuntu24.oci.tar` | 546 MB | 换环境时 | `data/incoming` 后导入 |
 | `manifest.json` | 几 KB | 每次 | — |
@@ -218,13 +319,17 @@ gdb -q -batch -ex "pi print('pwndbg ok')"
 **版本解耦**：`scripts/components.json` 维护组件版本，组件内容变了才升版本号。
 app 版本与组件版本互不牵连——换 QEMU 不必让 pwnbox 版本号跟着涨。
 
-### 发版
+### 发版（Windows amd64）
 
 ```bash
-# 一条命令：编 runtime + app、组件、清单、补丁、安装器、校验清单
+# 在 Windows amd64 host 上一条命令：编 runtime + app、组件、清单、补丁、安装器、校验清单
 python scripts/build.py release 0.1.3 --build \
     --from 0.1.2 --from-exe out/state/old-0.1.2-pwnbox.exe
 ```
+
+`release --build` 有意固定使用 Windows/amd64 的 `pwnbox.exe` 与
+`runtime_windows_amd64.exe`，因为现有组件、补丁和安装器脚本的兼容契约仍是 Windows；Linux
+源码构建请使用上面的 `scripts/build-linux.sh`，不要把 Linux stage 文件直接传给 Windows 安装器。
 
 产物：
 

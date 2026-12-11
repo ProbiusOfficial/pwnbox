@@ -15,13 +15,18 @@ out/state       缓存与中间件（.release-state.json、artifacts.json、payl
 | 文件 | 用途 |
 |---|---|
 | `paths.py` | 产物目录的唯一约定（`out/` 五个子目录），其它脚本都从这里取路径。 |
+| `artifact_utils.py` | 共享哈希缓存、内容键、安全路径、确定性 ZIP 与原子写入。 |
+| `toolchain.py` | 从三个 `go.mod` 与 app Wails 依赖派生并校验精确工具链版本。 |
+| `requirements-release-windows.lock` | Windows Release 的 `bsdiff4` wheel 版本与 SHA256 锁。 |
+| `test_artifact_utils.py` | 产物缓存、路径、确定性、去重、schema 4 与 vendor 钉住测试。 |
 | `build.py` | 构建入口：`runtime` / `app` / `release` / `bundle` / `publish` / `migrate` / `status` / `clean`。日常只需要它。 |
 | `components.json` | 组件版本表（runtime / qemu / kernel / image），组件内容变了就在这里升版本号。 |
-| `make-release.py` | 生成 4 个组件包 + `manifest.json`（schema 3）+ bsdiff，并同步 `out/release`。内容没变就复用上次的包。 |
+| `make-release.py` | 生成 4 个组件包 + `manifest.json`（schema 4，顶层保留 Windows 镜像）+ bsdiff，并同步 `out/release`。内容没变就复用上次的包。 |
 | `make-installer.py` | 从 `out/stage` 直接打单文件安装器（payload 追加在 exe 末尾自解包，不依赖 7-Zip / NSIS）。 |
 | `make-package.py` | 把 `out/stage` 打成学员分发包 `out/bundle/pwnbox-sandbox-win64.zip`（仅本地/离线用，不上传）。 |
 | `make-offline.py` | 把组件包合成离线一键包 `out/bundle/pwnbox-offline-<ver>-win64.zip`。 |
-| `gen-sums.py` | 生成 `out/release/SHA256SUMS.txt` 与上传索引 `out/state/artifacts.json`。 |
+| `make-platform-package.py` | 生成确定性的 macOS `.app.zip` 与 Linux app+runtime `.tar.gz`。 |
+| `gen-sums.py` | 生成 `SHA256SUMS.txt` 与绑定 commit/ref/channel 的上传索引 `artifacts.json`。 |
 | `list-release-assets.py` | 按索引列出待上传资产（CI 用）。 |
 | `upload-release.py` | 手动上传（读索引，可重复运行，已传且哈希一致会跳过）。 |
 | `build-pwn-image.py` | 工具链镜像的导出 / 构造 OCI archive / 导入 / 增量加层（`--export` / `--build-archive` / `--load` / `--add-layer`）。 |

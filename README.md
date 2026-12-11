@@ -118,8 +118,8 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 
    | 组件 | 体积 | 说明 |
    |---|---|---|
-   | 运行时 | 16 MB | 本地服务，**装完才能进主界面** |
-   | QEMU 虚拟机体 | 63 MB | 起虚拟机 |
+   | 运行时 | 约 18 MB | 本地服务，**装完才能进主界面** |
+   | QEMU 虚拟机体 | 约 53 MB | 起虚拟机（已去除重复固件） |
    | 启动内核 | 55 MB | vmlinuz + initramfs |
    | 工具链镜像 | 546 MB | pwntools / pwndbg / gdb，可以稍后再装 |
 
@@ -152,7 +152,7 @@ macOS 没有单文件 `.exe` 安装包，直接构建 `.app`：
 
 ```bash
 brew install go qemu
-go install github.com/wailsapp/wails/v2/cmd/wails@latest
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
 scripts/build-macos.sh
 open app/build/bin/pwnbox.app
 ```
@@ -160,7 +160,19 @@ open app/build/bin/pwnbox.app
 沙箱固定请求 `arch: amd64`（PWN 镜像与工具链是 x86-64）：Intel Mac 走 HVF 全速；
 Apple Silicon 上 x86-64 客户机用不了 HVF，runtime 会自动回退 TCG，能正常做题但明显更慢。
 数据目录在 `~/Library/Application Support/pwnbox/data`，卸载走「设置 → 卸载」。
-细节与限制见 [docs/build-macos.md](docs/build-macos.md)。
+细节与限制见 [docs/build-macos.md](docs/build-macos.md)。Go 1.27 构建要求 macOS 13 或更高。
+
+### 方式五：Linux（实验性）
+
+Ubuntu 22.04+ 安装 WebKitGTK 4.1 与 QEMU 后，可构建 app 与同平台 runtime：
+
+```bash
+sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev qemu-system-x86
+scripts/build-linux.sh 0.1.3 --arch amd64
+```
+
+Linux arm64 可交叉构建 runtime；Wails app 因 CGO/WebKitGTK 需要在对应架构的原生 Linux 环境构建。
+完整边界与产物位置见 [docs/build.md](docs/build.md)。
 
 ## 工具链镜像
 
