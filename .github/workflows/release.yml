@@ -813,6 +813,7 @@ jobs:
               if candidate.name not in keep:
                   candidate.unlink()
           manifest["app"]["patches"] = patches
+          manifest["channels"]["windows-amd64"]["app"] = json.loads(json.dumps(manifest["app"]))
           au.atomic_write_json(path, manifest)
           au.atomic_copy_file(path, "out/release/manifest.json")
           print(f"canonical Windows patches: {len(patches)}")

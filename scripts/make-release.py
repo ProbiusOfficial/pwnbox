@@ -442,7 +442,7 @@ def collect_patches(args, old_manifest, cache=None):
 
     t0 = time.time()
     patch = bsdiff4.diff(old, new)
-    asset = f"pwnbox-{args.from_version}-to-{args.version}.bsdiff"
+    asset = f"pwnbox-{args.from_version}-to-{args.version}-win64.bsdiff"
     ppath = au.safe_join(OUTDIR, asset)
     old_bytes = None
     if os.path.isfile(ppath):
