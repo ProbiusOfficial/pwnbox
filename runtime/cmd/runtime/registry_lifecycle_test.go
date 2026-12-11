@@ -28,7 +28,7 @@ func TestEnsureRegistryOnPortKeepsExistingRegistries(t *testing.T) {
 	})
 
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("PWNBOX_HOME", filepath.Join(home, ".helloctf"))
 	if err := os.MkdirAll(filepath.Join(home, ".helloctf", "images"), 0700); err != nil {
 		t.Fatal(err)
 	}

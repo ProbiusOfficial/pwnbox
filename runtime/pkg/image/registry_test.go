@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -281,12 +282,12 @@ func TestRegistryAuthStorePermissions(t *testing.T) {
 	}
 	if info, err := os.Stat(path); err != nil {
 		t.Fatal(err)
-	} else if got := info.Mode().Perm(); got != 0600 {
+	} else if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0600 {
 		t.Fatalf("auth file mode = %o, want 0600", got)
 	}
 	if info, err := os.Stat(filepath.Dir(path)); err != nil {
 		t.Fatal(err)
-	} else if got := info.Mode().Perm(); got != 0700 {
+	} else if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0700 {
 		t.Fatalf("auth dir mode = %o, want 0700", got)
 	}
 }

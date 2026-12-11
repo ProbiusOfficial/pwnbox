@@ -3,6 +3,7 @@ package vm
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -56,8 +57,10 @@ func TestDaemonStatePathIsContained(t *testing.T) {
 	}
 	if info, err := os.Stat(path); err != nil {
 		t.Fatalf("stat state file: %v", err)
-	} else if got := info.Mode().Perm(); got != 0600 {
-		t.Fatalf("state file mode = %o, want 0600", got)
+	} else if runtime.GOOS != "windows" {
+		if got := info.Mode().Perm(); got != 0600 {
+			t.Fatalf("state file mode = %o, want 0600", got)
+		}
 	}
 
 	got, err := d.GetState(state.Name)

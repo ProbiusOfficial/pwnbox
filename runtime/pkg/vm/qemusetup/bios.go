@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"pwnbox/runtime/pkg/paths"
 )
 
 // BIOSDirArgs 返回便携 QEMU 需要的 -L 参数。
@@ -15,15 +17,14 @@ func BIOSDirArgs(qemuBin string) []string {
 	if strings.TrimSpace(qemuBin) == "" {
 		return nil
 	}
-	hasBios := func(dir string) bool {
-		if strings.TrimSpace(dir) == "" {
-			return false
+	withAbs := func(dir string) []string {
+		if abs, err := filepath.Abs(dir); err == nil {
+			return []string{"-L", abs}
 		}
-		st, err := os.Stat(filepath.Join(dir, "bios-256k.bin"))
-		return err == nil && !st.IsDir()
+		return []string{"-L", dir}
 	}
-	if v := strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")); hasBios(v) {
-		return []string{"-L", v}
+	if v := strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")); paths.HasFirmware(v) {
+		return withAbs(v)
 	}
 	binDir := filepath.Dir(qemuBin)
 	for _, cand := range []string{
@@ -31,13 +32,9 @@ func BIOSDirArgs(qemuBin string) []string {
 		filepath.Join(binDir, "..", "share"),
 		filepath.Join(binDir, "share"),
 	} {
-		if !hasBios(cand) {
-			continue
+		if paths.HasFirmware(cand) {
+			return withAbs(cand)
 		}
-		if abs, err := filepath.Abs(cand); err == nil {
-			return []string{"-L", abs}
-		}
-		return []string{"-L", cand}
 	}
 	return nil
 }

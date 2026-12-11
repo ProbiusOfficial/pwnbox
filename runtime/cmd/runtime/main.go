@@ -20,6 +20,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/spf13/cobra"
+	"golang.org/x/term"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	agentv1 "pwnbox/runtime/api/agent/v1"
 	"pwnbox/runtime/pkg/config"
 	"pwnbox/runtime/pkg/container"
@@ -28,10 +32,6 @@ import (
 	"pwnbox/runtime/pkg/registry"
 	vmlib "pwnbox/runtime/pkg/vm"
 	"pwnbox/runtime/pkg/vm/kernel"
-	"github.com/spf13/cobra"
-	"golang.org/x/term"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/connectivity"
 )
 
 var (
@@ -943,13 +943,19 @@ func autoStartVM(ctx context.Context, name, arch string) error {
 	// 显式指定的要落盘：跨架构宿主（Apple Silicon 跑 amd64 镜像）下，
 	// 后续 resolveVMState 之类只拿得到名字，没有这条记录就会退回宿主架构，
 	// 表现为「第一次能起、重启后报 kernel not found for arch arm64」。
-	arch = normalizeRuntimeArch(arch)
-	if arch != "" && arch != "auto" && vmDef.Arch == "" {
-		vmDef.Arch = arch
-		cfg.VMs[name] = vmDef
-		if saveErr := config.Save(cfg); saveErr != nil {
-			fmt.Fprintf(os.Stderr, "persist VM arch failed: %v\n", saveErr)
+	if arch, err = validateRuntimeArch(arch); err != nil {
+		return err
+	}
+	if arch != "" {
+		if vmDef.Arch != arch {
+			vmDef.Arch = arch
+			cfg.VMs[name] = vmDef
+			if err := config.Save(cfg); err != nil {
+				return fmt.Errorf("persist VM arch: %w", err)
+			}
 		}
+	} else if vmDef.Arch, err = validateRuntimeArch(vmDef.Arch); err != nil {
+		return fmt.Errorf("VM %s config: %w", name, err)
 	}
 	if vmDef.Arch == "" {
 		if strings.HasSuffix(name, "-amd64") {

@@ -155,12 +155,116 @@ func TestDownloadFileRejectsBadURL(t *testing.T) {
 }
 
 func TestEnsureQEMU_AlreadyInstalled(t *testing.T) {
-	// 如果 QEMU 已安装，EnsureQEMU 应该直接返回路径
-	path, err := EnsureQEMU(runtime.GOARCH)
-	if err != nil {
-		t.Skipf("QEMU not installed: %v", err)
+	dir := t.TempDir()
+	name := qemuBinaryName("amd64")
+	if runtime.GOOS == "windows" {
+		name += ".exe"
 	}
-	if path == "" {
-		t.Error("should return non-empty path")
+	want := filepath.Join(dir, name)
+	if err := os.WriteFile(want, []byte("qemu"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWNBOX_QEMU_DIR", dir)
+	path, err := EnsureQEMU("amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != want {
+		t.Fatalf("EnsureQEMU() = %q, want %q", path, want)
+	}
+}
+
+func TestQemuBinaryNameNormalizesAliases(t *testing.T) {
+	cases := map[string]string{
+		"x86_64":      "qemu-system-x86_64",
+		"linux/amd64": "qemu-system-x86_64",
+		" AMD64 ":     "qemu-system-x86_64",
+		"aarch64":     "qemu-system-aarch64",
+		"linux/arm64": "qemu-system-aarch64",
+	}
+	for in, want := range cases {
+		if got := qemuBinaryName(in); got != want {
+			t.Errorf("qemuBinaryName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLocalBinQEMUPreferredOverPathAndValidated(t *testing.T) {
+	home := t.TempDir()
+	pathDir := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	t.Setenv("PATH", pathDir)
+
+	bin := qemuBinaryName("amd64")
+	exeName := bin
+	if runtime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	localExe := filepath.Join(home, "bin", exeName)
+	pathExe := filepath.Join(pathDir, exeName)
+	for _, p := range []string{localExe, pathExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, ok := tryFindQEMUBinary(bin)
+	if !ok || got != localExe {
+		t.Fatalf("应优先命中 ~/.helloctf/bin 中已安装的 QEMU: got=%q ok=%v want=%q", got, ok, localExe)
+	}
+
+	// 目录同名不能误判为可执行文件
+	armBin := qemuBinaryName("arm64")
+	armExe := armBin
+	if runtime.GOOS == "windows" {
+		armExe += ".exe"
+	}
+	if err := os.MkdirAll(filepath.Join(home, "bin", armExe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := tryFindQEMUBinary(armBin); p == filepath.Join(home, "bin", armExe) {
+		t.Fatalf("不应把目录当成 QEMU 可执行文件: %q", p)
+	}
+
+	// Unix 下不可执行文件不能命中
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(localExe, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(pathExe); err != nil {
+			t.Fatal(err)
+		}
+		if p, _ := tryFindQEMUBinary(bin); p == localExe {
+			t.Fatalf("0644 不可执行文件不应命中: %q", p)
+		}
+	}
+}
+
+func TestCopyExecutable(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyExecutable(src, dst); err != nil {
+		t.Fatalf("copyExecutable: %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil || string(data) != "#!/bin/sh\n" {
+		t.Fatalf("dst content = %q err=%v", data, err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("dst mode = %o, want 755", info.Mode().Perm())
+		}
 	}
 }

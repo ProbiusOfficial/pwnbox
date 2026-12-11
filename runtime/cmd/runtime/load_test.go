@@ -18,7 +18,7 @@ import (
 
 func TestDaemonImageLoadRawStream(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("PWNBOX_HOME", filepath.Join(home, ".helloctf"))
 	store, err := container.NewStateStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestDaemonImageLoadRawStream(t *testing.T) {
 
 func TestLoadCommandReadsFileAndPrintsLoadedImage(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("PWNBOX_HOME", filepath.Join(home, ".helloctf"))
 	store, err := container.NewStateStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestLoadCommandReadsFileAndPrintsLoadedImage(t *testing.T) {
 
 func TestDaemonImageLoadEndpointRejectsWrongMethod(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("PWNBOX_HOME", filepath.Join(home, ".helloctf"))
 	store, err := container.NewStateStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

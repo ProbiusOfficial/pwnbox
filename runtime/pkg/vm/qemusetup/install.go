@@ -57,31 +57,24 @@ func EnsureQEMU(targetArch string) (string, error) {
 	}
 }
 
-// tryFindQEMUBinary 在 bundled QEMU、PATH、Windows 默认安装目录、~/.helloctf/bin 中查找 QEMU（不触发安装）。
+// tryFindQEMUBinary 在 bundled QEMU、~/.helloctf/bin、PATH、Windows 默认安装目录中查找 QEMU（不触发安装）。
 func tryFindQEMUBinary(bin string) (string, bool) {
 	for _, dir := range bundledQEMUDirs() {
 		if p := executableInDir(dir, bin); p != "" {
 			return p, true
 		}
 	}
+	// downloadPrebuilt 落在 <PWNBOX_HOME>/bin：优先于系统 PATH，避免下次启动悄悄换用另一份 QEMU。
+	if p := executableInDir(localBinDir(), bin); p != "" {
+		return p, true
+	}
 	if path := findExecutable(bin); path != "" {
 		return path, true
 	}
 	if runtime.GOOS == "windows" {
-		if path := findExecutable(bin + ".exe"); path != "" {
-			return path, true
-		}
 		if p := findQEMUInWindowsProgramFiles(bin); p != "" {
 			return p, true
 		}
-	}
-	exe := bin
-	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(bin), ".exe") {
-		exe = bin + ".exe"
-	}
-	localBin := filepath.Join(localBinDir(), exe)
-	if _, err := os.Stat(localBin); err == nil {
-		return localBin, true
 	}
 	return "", false
 }
@@ -155,21 +148,17 @@ func findQEMUInWindowsProgramFiles(bin string) string {
 	if runtime.GOOS != "windows" {
 		return ""
 	}
-	exe := bin
-	if !strings.HasSuffix(strings.ToLower(bin), ".exe") {
-		exe = bin + ".exe"
+	var dirs []string
+	for _, base := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)")} {
+		if v := strings.TrimSpace(base); v != "" {
+			dirs = append(dirs, filepath.Join(v, "qemu"))
+		}
 	}
-	pf := os.Getenv("ProgramFiles")
-	pfx86 := os.Getenv("ProgramFiles(x86)")
-	local := os.Getenv("LocalAppData")
-	candidates := []string{
-		filepath.Join(pf, "qemu", exe),
-		filepath.Join(pfx86, "qemu", exe),
-		filepath.Join(pf, "QEMU", exe),
-		filepath.Join(local, "Programs", "qemu", exe),
+	if v := strings.TrimSpace(os.Getenv("LocalAppData")); v != "" {
+		dirs = append(dirs, filepath.Join(v, "Programs", "qemu"))
 	}
-	for _, p := range candidates {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+	for _, dir := range dirs {
+		if p := executableInDir(dir, bin); p != "" {
 			return p
 		}
 	}
@@ -198,17 +187,7 @@ func executableInDir(dir, bin string) string {
 }
 
 func qemuBinaryName(targetArch string) string {
-	switch targetArch {
-	case "arm64":
-		return "qemu-system-aarch64"
-	case "amd64":
-		return "qemu-system-x86_64"
-	default:
-		if runtime.GOARCH == "arm64" {
-			return "qemu-system-aarch64"
-		}
-		return "qemu-system-x86_64"
-	}
+	return paths.QEMUBinaryName(targetArch, runtime.GOARCH)
 }
 
 func packageManagerName() string {
@@ -320,14 +299,21 @@ func downloadPrebuilt(bin string) (string, error) {
 	fmt.Fprintf(os.Stderr, "Downloading QEMU from %s...\n", url)
 
 	binDir := localBinDir()
-	os.MkdirAll(binDir, 0755)
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		return "", fmt.Errorf("create bin dir: %w", err)
+	}
 
 	// 下载 bottle tar.gz
-	tmpFile := filepath.Join(binDir, "qemu-bottle.tar.gz")
+	tmp, err := os.CreateTemp(binDir, ".qemu-bottle-*.tar.gz")
+	if err != nil {
+		return "", fmt.Errorf("create temp archive: %w", err)
+	}
+	tmpFile := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpFile)
 	if err := downloadFile(url, tmpFile); err != nil {
 		return "", fmt.Errorf("download failed: %w", err)
 	}
-	defer os.Remove(tmpFile)
 
 	// 完整性校验：bottle sha256 来自 Homebrew 官方 formula/manifest（见 bottleSHA256）
 	if want := bottleSHA256(); want != "" {
@@ -341,11 +327,13 @@ func downloadPrebuilt(bin string) (string, error) {
 		fmt.Fprintf(os.Stderr, "Checksum OK: %s\n", got)
 	}
 
-	// 解压 — bottle 结构是 qemu/{version}/bin/qemu-system-*
+	// 解压 — bottle 结构是 qemu/{version}/bin/{qemu-system-*,qemu-img}
 	fmt.Fprintf(os.Stderr, "Extracting...\n")
-	extractDir := filepath.Join(binDir, "qemu-extract")
-	os.RemoveAll(extractDir)
-	os.MkdirAll(extractDir, 0755)
+	extractDir, err := os.MkdirTemp(binDir, ".qemu-extract-*")
+	if err != nil {
+		return "", fmt.Errorf("create extract dir: %w", err)
+	}
+	defer os.RemoveAll(extractDir)
 
 	tarCmd := exec.Command("tar", "xzf", tmpFile, "-C", extractDir)
 	sysprocess.SetHidden(tarCmd)
@@ -353,28 +341,37 @@ func downloadPrebuilt(bin string) (string, error) {
 		return "", fmt.Errorf("extract failed: %w", err)
 	}
 
-	// 找到 qemu-system-* 二进制并复制到 binDir
 	found := false
-	filepath.Walk(extractDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	var copyErr error
+	walkErr := filepath.Walk(extractDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		name := info.Name()
-		if strings.HasPrefix(name, "qemu-system-") {
-			dst := filepath.Join(binDir, name)
-			cpCmd := exec.Command("cp", path, dst)
-			sysprocess.SetHidden(cpCmd)
-			cpCmd.Run()
-			os.Chmod(dst, 0755)
-			if name == bin {
-				found = true
+		if !strings.HasPrefix(name, "qemu-system-") && name != "qemu-img" {
+			return nil
+		}
+		dst := filepath.Join(binDir, name)
+		if err := copyExecutable(path, dst); err != nil {
+			if name == bin || copyErr == nil {
+				copyErr = fmt.Errorf("install %s: %w", name, err)
 			}
+			return nil
+		}
+		if name == bin {
+			found = true
 		}
 		return nil
 	})
-
-	os.RemoveAll(extractDir)
-
+	if walkErr != nil {
+		return "", fmt.Errorf("scan extracted package: %w", walkErr)
+	}
+	if copyErr != nil {
+		return "", copyErr
+	}
 	if !found {
 		return "", fmt.Errorf("%s not found in downloaded package", bin)
 	}
@@ -382,6 +379,27 @@ func downloadPrebuilt(bin string) (string, error) {
 	result := filepath.Join(binDir, bin)
 	fmt.Fprintf(os.Stderr, "Installed: %s\n", result)
 	return result, nil
+}
+
+func copyExecutable(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Chmod(dst, 0o755)
 }
 
 // bottleURL 返回当前平台的预编译 QEMU 下载 URL

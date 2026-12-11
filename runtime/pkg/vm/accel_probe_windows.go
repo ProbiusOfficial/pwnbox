@@ -4,6 +4,7 @@ package vm
 
 import (
 	"os/exec"
+	"runtime"
 
 	sysprocess "pwnbox/runtime/pkg/sys/process"
 )
@@ -12,9 +13,13 @@ import (
 // 必须带上 -L 固件目录：便携 QEMU 找不到编译期前缀时会在加载 BIOS 阶段就退出，
 // 不带 -L 会把"找不到 BIOS"误判成"加速器不可用"，从而白白退回 TCG。
 func probeAccelWorks(qemuBin, accel string) bool {
+	machine := "q35"
+	if runtime.GOARCH == "arm64" {
+		machine = "virt"
+	}
 	args := []string{
 		"-accel", accel,
-		"-machine", "q35",
+		"-machine", machine,
 		"-display", "none",
 		"-S",
 	}

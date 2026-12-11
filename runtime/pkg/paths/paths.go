@@ -9,6 +9,7 @@
 package paths
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -108,16 +109,47 @@ func (r *Resolver) QEMUDirs() []string {
 func (r *Resolver) systemQEMUDirs() []string {
 	switch r.GOOS {
 	case "windows":
-		return []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "qemu"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "qemu"),
-			filepath.Join(os.Getenv("LocalAppData"), "Programs", "qemu"),
+		var dirs []string
+		for _, base := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)")} {
+			if v := strings.TrimSpace(base); v != "" {
+				dirs = append(dirs, filepath.Join(v, "qemu"))
+			}
 		}
+		if v := strings.TrimSpace(os.Getenv("LocalAppData")); v != "" {
+			dirs = append(dirs, filepath.Join(v, "Programs", "qemu"))
+		}
+		return dirs
 	case "darwin":
 		return []string{"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"}
 	default:
-		return []string{"/usr/local/bin", "/usr/bin", "/bin"}
+		dirs := []string{"/usr/local/bin", "/usr/bin", "/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"}
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+		}
+		return dirs
 	}
+}
+
+func isRegularFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+func isExecutableFile(goos, path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	return goos == "windows" || st.Mode()&0o111 != 0
+}
+
+// HasFirmware 判断目录是否含 QEMU 固件（x86 BIOS 或 arm64 UEFI）。
+func HasFirmware(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	return isRegularFile(filepath.Join(dir, "bios-256k.bin")) ||
+		isRegularFile(filepath.Join(dir, "edk2-aarch64-code.fd"))
 }
 
 // QEMUBinary 解析 qemu-system-<arch> 的完整路径。
@@ -133,7 +165,7 @@ func (r *Resolver) QEMUBinary(arch string) Resolution {
 		for _, name := range names {
 			p := filepath.Join(dir, name)
 			res.Searched = append(res.Searched, p)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if isExecutableFile(r.GOOS, p) {
 				res.Path, res.Found = p, true
 				res.Source = r.sourceOf(dir)
 				return res
@@ -209,8 +241,8 @@ func (r *Resolver) QEMUBios() Resolution {
 		if st, err := os.Stat(clean); err != nil || !st.IsDir() {
 			continue
 		}
-		// 空目录不算命中：真正的固件目录必须含 bios-256k.bin
-		if _, berr := os.Stat(filepath.Join(clean, "bios-256k.bin")); berr == nil {
+		// 空目录不算命中：真正的固件目录必须含 BIOS/UEFI 固件
+		if HasFirmware(clean) {
 			res.Path, res.Found, res.Source = clean, true, c.source
 			return res
 		}
@@ -230,7 +262,7 @@ func (r *Resolver) FindExecutable(dirs []string, names ...string) (path string, 
 	for _, dir := range dirs {
 		for _, name := range expanded {
 			p := filepath.Join(dir, name)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if isExecutableFile(r.GOOS, p) {
 				return p, r.sourceOf(dir)
 			}
 		}
@@ -238,7 +270,7 @@ func (r *Resolver) FindExecutable(dirs []string, names ...string) (path string, 
 	return "", SourceSystem
 }
 
-// KernelTag 读取 <home>/kernels/current；缺失时回退 config.json 的 default_kernel。
+// KernelTag 读取 <home>/kernels/current；缺失时回退 <home>/config.json 的 default_kernel。
 // 这样内核升版本只改一个文件，不再需要改代码里写死的 "6.12-lts"。
 func (r *Resolver) KernelTag() string {
 	if p := r.homeSub("kernels", "current"); p != "" {
@@ -248,50 +280,119 @@ func (r *Resolver) KernelTag() string {
 			}
 		}
 	}
-	if cfg, err := gbconfig.Load(); err == nil && strings.TrimSpace(cfg.DefaultKernel) != "" {
-		return strings.TrimSpace(cfg.DefaultKernel)
+	if p := r.homeSub("config.json"); p != "" {
+		if data, err := os.ReadFile(p); err == nil {
+			var cfg struct {
+				DefaultKernel string `json:"default_kernel"`
+			}
+			if json.Unmarshal(data, &cfg) == nil && strings.TrimSpace(cfg.DefaultKernel) != "" {
+				return strings.TrimSpace(cfg.DefaultKernel)
+			}
+		}
 	}
-	return ""
+	return strings.TrimSpace(gbconfig.DefaultConfig().DefaultKernel)
 }
 
-// Kernel 解析启动内核 vmlinuz-<tag>。
+func archMatchesName(name, arch string, suffixes ...string) bool {
+	if arch == "" {
+		return true
+	}
+	base := filepath.Base(name)
+	for _, ext := range suffixes {
+		base = strings.TrimSuffix(base, ext)
+	}
+	if strings.HasSuffix(base, "-amd64") || strings.HasSuffix(base, "-arm64") {
+		return strings.HasSuffix(base, "-"+arch)
+	}
+	return true
+}
+
+// Kernel 解析启动内核（兼容无架构后缀与 amd64 / arm64 后缀）。
 func (r *Resolver) Kernel() Resolution {
+	return r.KernelForArch("")
+}
+
+// KernelForArch 解析指定客户机架构的启动内核：优先 vmlinuz-<tag>-<arch>，
+// 兼容旧版无后缀的 vmlinuz-<tag>；通配兜底跳过 .info 侧车文件、目录与其它架构。
+func (r *Resolver) KernelForArch(arch string) Resolution {
 	res := Resolution{Kind: "kernel", Searched: []string{}}
 	tag := r.KernelTag()
+	arch = NormalizeArch(arch)
 	if tag != "" {
-		p := r.homeSub("kernels", "vmlinuz-"+tag)
-		res.Searched = append(res.Searched, p)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			res.Path, res.Found, res.Source = p, true, SourceHome
-			return res
+		var names []string
+		if arch != "" {
+			names = []string{"vmlinuz-" + tag + "-" + arch, "vmlinuz-" + tag}
+		} else {
+			names = []string{"vmlinuz-" + tag, "vmlinuz-" + tag + "-amd64", "vmlinuz-" + tag + "-arm64"}
+		}
+		for _, name := range names {
+			p := r.homeSub("kernels", name)
+			if p == "" {
+				continue
+			}
+			res.Searched = append(res.Searched, p)
+			if isRegularFile(p) {
+				res.Path, res.Found, res.Source = p, true, SourceHome
+				return res
+			}
 		}
 	}
 	// 版本目录被手工改过时，按 vmlinuz-* 兜底，避免「文件明明在却说缺内核」
 	if dir := r.homeSub("kernels"); dir != "" {
 		if matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*")); len(matches) > 0 {
-			res.Searched = append(res.Searched, matches[0])
-			res.Path, res.Found, res.Source = matches[0], true, SourceHome
+			for _, m := range matches {
+				if strings.HasSuffix(m, ".info") || !isRegularFile(m) || !archMatchesName(m, arch) {
+					continue
+				}
+				res.Searched = append(res.Searched, m)
+				res.Path, res.Found, res.Source = m, true, SourceHome
+				return res
+			}
 		}
 	}
 	return res
 }
 
-// Initramfs 解析 initramfs-<tag>-<arch>.img，同样带 vmlinuz 式兜底。
+// Initramfs 解析 initramfs（默认优先宿主架构，兼容 amd64 / arm64）。
 func (r *Resolver) Initramfs() Resolution {
+	return r.InitramfsForArch("")
+}
+
+// InitramfsForArch 解析指定客户机架构的 initramfs-<tag>-<arch>.img。
+// Apple Silicon 跑 amd64 客户机时必须传 "amd64"，不能只看宿主 GOARCH。
+func (r *Resolver) InitramfsForArch(arch string) Resolution {
 	res := Resolution{Kind: "initramfs", Searched: []string{}}
 	tag := r.KernelTag()
+	arch = NormalizeArch(arch)
 	if tag != "" {
-		p := r.homeSub("initramfs", "initramfs-"+tag+"-"+r.GOARCH+".img")
-		res.Searched = append(res.Searched, p)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			res.Path, res.Found, res.Source = p, true, SourceHome
-			return res
+		arches := []string{"amd64", "arm64"}
+		if arch != "" {
+			arches = []string{arch}
+		} else if NormalizeArch(r.GOARCH) == "arm64" {
+			arches = []string{"arm64", "amd64"}
+		}
+		for _, a := range arches {
+			p := r.homeSub("initramfs", "initramfs-"+tag+"-"+a+".img")
+			if p == "" {
+				continue
+			}
+			res.Searched = append(res.Searched, p)
+			if isRegularFile(p) {
+				res.Path, res.Found, res.Source = p, true, SourceHome
+				return res
+			}
 		}
 	}
 	if dir := r.homeSub("initramfs"); dir != "" {
 		if matches, _ := filepath.Glob(filepath.Join(dir, "*.img")); len(matches) > 0 {
-			res.Searched = append(res.Searched, matches[0])
-			res.Path, res.Found, res.Source = matches[0], true, SourceHome
+			for _, m := range matches {
+				if !isRegularFile(m) || !archMatchesName(m, arch, ".img") {
+					continue
+				}
+				res.Searched = append(res.Searched, m)
+				res.Path, res.Found, res.Source = m, true, SourceHome
+				return res
+			}
 		}
 	}
 	return res
@@ -299,23 +400,44 @@ func (r *Resolver) Initramfs() Resolution {
 
 // All 返回所有组件路径，供 doctor / 环境自检一次性展示。
 func (r *Resolver) All() []Resolution {
+	return r.AllForArch("")
+}
+
+// AllForArch 按指定客户机架构返回所有组件路径。
+func (r *Resolver) AllForArch(arch string) []Resolution {
 	return []Resolution{
-		r.QEMUBinary(""),
+		r.QEMUBinary(arch),
 		r.QEMUBios(),
-		r.Kernel(),
-		r.Initramfs(),
+		r.KernelForArch(arch),
+		r.InitramfsForArch(arch),
+	}
+}
+
+// NormalizeArch 将常见架构别名（含 linux/<arch> 平台串）归一化为 amd64 / arm64。
+func NormalizeArch(arch string) string {
+	arch = strings.ToLower(strings.TrimSpace(arch))
+	if i := strings.LastIndexByte(arch, '/'); i >= 0 {
+		arch = arch[i+1:]
+	}
+	switch arch {
+	case "x86_64", "x64":
+		return "amd64"
+	case "aarch64":
+		return "arm64"
+	default:
+		return arch
 	}
 }
 
 // QEMUBinaryName 由目标架构推导 QEMU 可执行文件名。
 func QEMUBinaryName(targetArch, hostArch string) string {
-	switch targetArch {
+	switch NormalizeArch(targetArch) {
 	case "arm64":
 		return "qemu-system-aarch64"
 	case "amd64":
 		return "qemu-system-x86_64"
 	default:
-		if hostArch == "arm64" {
+		if NormalizeArch(hostArch) == "arm64" {
 			return "qemu-system-aarch64"
 		}
 		return "qemu-system-x86_64"

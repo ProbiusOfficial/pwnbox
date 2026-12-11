@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 )
@@ -20,6 +21,19 @@ func normalizeRuntimeArch(value string) string {
 		return "arm64"
 	default:
 		return value
+	}
+}
+
+// validateRuntimeArch 归一化并校验请求架构；空字符串与 "auto" 统一返回 ""，表示由配置/宿主决定。
+func validateRuntimeArch(value string) (string, error) {
+	arch := normalizeRuntimeArch(value)
+	switch arch {
+	case "", "auto":
+		return "", nil
+	case "amd64", "arm64":
+		return arch, nil
+	default:
+		return "", fmt.Errorf("unsupported arch %q: want amd64 or arm64", value)
 	}
 }
 

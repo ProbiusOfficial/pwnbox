@@ -21,6 +21,7 @@ func qemuAccelProbeOK(cmd *exec.Cmd) bool {
 		return false
 	case <-time.After(qemuAccelProbeDuration):
 		killQemuAccelProbe(cmd)
+		<-done
 		return true
 	}
 }
