@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.2)"
+        required: true
+      from_version:
+        description: "Previous version for bsdiff patch (optional, auto-detected if empty)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: |
+            app/go.sum
+            runtime/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python & Wails build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install bsdiff4
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+
+      - name: Resolve release versions
+        id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FROM: ${{ inputs.from_version }}
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = $env:INPUT_VERSION.TrimStart("v")
+          } else {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          }
+          $tag = "v$ver"
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+          $prevVer = $env:INPUT_FROM.TrimStart("v")
+          if (-not $prevVer) {
+            $releases = gh release list --limit 20 --json tagName,isDraft | ConvertFrom-Json
+            foreach ($r in $releases) {
+              if (-not $r.isDraft -and $r.tagName -ne $tag) {
+                $prevVer = $r.tagName.TrimStart("v")
+                break
+              }
+            }
+          }
+          if ($prevVer) {
+            echo "prev_version=$prevVer" >> $env:GITHUB_OUTPUT
+            echo "prev_tag=v$prevVer" >> $env:GITHUB_OUTPUT
+          } else {
+            echo "prev_version=" >> $env:GITHUB_OUTPUT
+            echo "prev_tag=" >> $env:GITHUB_OUTPUT
+          }
+          Write-Host "Target: $tag (previous: $prevVer)"
+
+      - name: Fetch base component assets from previous release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREV_TAG: ${{ steps.ver.outputs.prev_tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\pwnbox-sandbox\assets", "dist\components", "dist\tmp-fetch" | Out-Null
+          Copy-Item "LICENSE", "NOTICE" -Destination "dist\pwnbox-sandbox\"
+
+          if (-not $env:PREV_TAG) {
+            throw "No previous release found to supply qemu/kernel/image base assets."
+          }
+
+          $comp = Get-Content "scripts\components.json" -Raw | ConvertFrom-Json
+          $qemuZip = "pwnbox-qemu-$($comp.qemu)-win64.zip"
+          $kernelZip = "pwnbox-kernel-$($comp.kernel).zip"
+          $imageTar = "pwnbox-pwn-ubuntu24.oci.tar"
+
+          gh release download $env:PREV_TAG -p "pwnbox.exe" -D "dist\tmp-fetch"
+          if ($LASTEXITCODE -eq 0 -and (Test-Path "dist\tmp-fetch\pwnbox.exe")) {
+            Move-Item "dist\tmp-fetch\pwnbox.exe" "dist\old-pwnbox.exe" -Force
+          }
+
+          gh release download $env:PREV_TAG -p $qemuZip -D "dist\tmp-fetch"
+          if ($LASTEXITCODE -ne 0) { throw "Missing $qemuZip in $env:PREV_TAG" }
+          Expand-Archive -Path "dist\tmp-fetch\$qemuZip" -DestinationPath "dist\pwnbox-sandbox" -Force
+
+          gh release download $env:PREV_TAG -p $kernelZip -D "dist\tmp-fetch"
+          if ($LASTEXITCODE -ne 0) { throw "Missing $kernelZip in $env:PREV_TAG" }
+          Expand-Archive -Path "dist\tmp-fetch\$kernelZip" -DestinationPath "dist\tmp-fetch\kernel-extract" -Force
+          Get-ChildItem "dist\tmp-fetch\kernel-extract\initramfs\*" | Copy-Item -Destination "dist\pwnbox-sandbox\assets\" -Force
+          Get-ChildItem "dist\tmp-fetch\kernel-extract\kernels\*" -Exclude "current" | Copy-Item -Destination "dist\pwnbox-sandbox\assets\" -Force
+
+          gh release download $env:PREV_TAG -p $imageTar -D "dist\pwnbox-sandbox\assets"
+          if ($LASTEXITCODE -ne 0) { throw "Missing $imageTar in $env:PREV_TAG" }
+
+          Remove-Item -Recurse -Force "dist\tmp-fetch"
+
+      - name: Build runtime
+        working-directory: runtime
+        run: |
+          $env:CGO_ENABLED = "0"
+          go build -ldflags="-s -w" -trimpath -o ..\dist\pwnbox-sandbox\runtime_windows_amd64.exe ./cmd/runtime
+
+      - name: Build app (Wails)
+        working-directory: app
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=$env:VERSION"
+          Copy-Item "build\bin\pwnbox.exe" "..\dist\pwnbox-sandbox\pwnbox.exe" -Force
+
+      - name: Generate release components, bsdiff patch, and manifest
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          PREV_VERSION: ${{ steps.ver.outputs.prev_version }}
+        run: |
+          $argsList = @("scripts/make-release.py", "--version", $env:VERSION)
+          if ($env:PREV_VERSION -and ($env:PREV_VERSION -ne $env:VERSION) -and (Test-Path "dist\old-pwnbox.exe")) {
+            $argsList += @("--from", $env:PREV_VERSION, "--from-exe", "dist/old-pwnbox.exe")
+          }
+          python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # If manifest_snapshot.json changed, rebuild pwnbox.exe so embedded snapshot matches,
+          # then refresh only the app node & bsdiff in manifest.json.
+          $snapDiff = git status --porcelain app/manifest_snapshot.json
+          if ($snapDiff) {
+            Write-Host "app/manifest_snapshot.json updated; rebuilding pwnbox.exe to embed latest snapshot..."
+            Push-Location app
+            wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=$env:VERSION"
+            Copy-Item "build\bin\pwnbox.exe" "..\dist\pwnbox-sandbox\pwnbox.exe" -Force
+            Pop-Location
+            $argsList += @("--only", "app")
+            python @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build single-file installer and SHA256SUMS
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python scripts/make-installer.py --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/gen-sums.py --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $files = @'
+import json, os
+with open('dist/components/manifest.json', encoding='utf-8') as f:
+    m = json.load(f)
+out = ['dist/components/manifest.json', 'dist/pwnbox-sandbox/pwnbox.exe']
+for p in m.get('app', {}).get('patches', []):
+    if p.get('asset'):
+        out.append('dist/components/' + p['asset'])
+for c in m.get('components', []):
+    if c.get('kind') == 'file':
+        out.append('dist/pwnbox-sandbox/assets/' + c['asset'])
+    else:
+        out.append('dist/components/' + c['asset'])
+out.append(f"dist/pwnbox-full-setup-{os.environ['VERSION']}-win64.exe")
+out.append('dist/SHA256SUMS.txt')
+print('\n'.join(out))
+'@ | python -
+          $assetArgs = $files -split "`r?`n" | Where-Object { $_ -and (Test-Path $_) }
+
+          $exists = $true
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if (-not $exists) {
+            gh release create $env:TAG --title $env:TAG --generate-notes @assetArgs
+          } else {
+            gh release upload $env:TAG --clobber @assetArgs
+          }

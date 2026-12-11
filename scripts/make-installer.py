@@ -25,7 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST = os.path.join(ROOT, "dist", "pwnbox-sandbox")
 OUT = os.path.join(ROOT, "dist")
 
-PAYLOAD_FILES = ["pwnbox.exe", "runtime_windows_amd64.exe", "LICENSE", "NOTICE", "使用说明.txt"]
+PAYLOAD_FILES = ["pwnbox.exe", "runtime_windows_amd64.exe", "LICENSE", "NOTICE"]
+OPTIONAL_PAYLOAD_FILES = ["使用说明.txt"]
 PAYLOAD_DIRS = ["qemu"]
 ASSET_FILES = [
     "initramfs-6.12-lts-amd64.img",
@@ -69,6 +70,12 @@ def collect(stage: str) -> int:
             raise SystemExit(f"缺少 {name}，请先构建分发包")
         shutil.copy2(src, os.path.join(stage, name))
         expected.add(name)
+
+    for name in OPTIONAL_PAYLOAD_FILES:
+        src = os.path.join(DIST, name)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(stage, name))
+            expected.add(name)
 
     for name in PAYLOAD_DIRS:
         src = os.path.join(DIST, name)
@@ -117,6 +124,7 @@ def build_zip(stage: str, archive: str, level: int) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", default=VERSION, help=f"安装包版本号（默认 {VERSION}）")
     ap.add_argument("--level", type=int, default=6, help="zip 压缩等级 1-9（默认 6）")
     ap.add_argument("--keep", action="store_true", help="保留中间产物 build/installer")
     args = ap.parse_args()
@@ -132,7 +140,7 @@ def main() -> None:
     zip_mb = os.path.getsize(archive) / (1024 * 1024)
     print(f"[2/3] payload.zip：{zip_mb:.0f} MB，耗时 {time.time() - t0:.0f}s")
 
-    setup_name = f"pwnbox-full-setup-{VERSION}-win64.exe"
+    setup_name = f"pwnbox-full-setup-{args.version}-win64.exe"
     setup_path = os.path.join(OUT, setup_name)
     offset = os.path.getsize(base_exe)
     with open(setup_path, "wb") as out:
