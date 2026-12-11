@@ -190,7 +190,7 @@
           <div class="kv"><label>组件</label><span class="mono" id="updComponents">—</span></div>
           <div class="import-bar" id="updBar" hidden><i id="updFill"></i><span id="updText"></span></div>
           <div class="comp-list" id="settingsCompList"></div>
-          <div class="hint" id="updHint">程序本体只走差分补丁，通常 1～3 MB；运行时/虚拟机/镜像属于组件，各自独立更新。</div>
+          <div class="hint" id="updHint">裸程序通道优先使用差分补丁；DMG/tar.gz 等归档包会保存后提示手动安装。运行时/虚拟机/镜像属于组件，各自独立更新。</div>
           <div class="panel-actions">
             <button class="btn sm" id="updCheck" type="button">检查更新</button>
             <button class="btn sm primary" id="updApply" type="button" hidden>下载并安装</button>

@@ -37,11 +37,23 @@ func TestAlpineVersion(t *testing.T) {
 }
 
 func TestAlpineArch(t *testing.T) {
-	if alpineArch("arm64") != "aarch64" {
-		t.Error("arm64 -> aarch64")
+	for input, want := range map[string]string{
+		"arm64":   "aarch64",
+		"aarch64": "aarch64",
+		"amd64":   "x86_64",
+		"x86_64":  "x86_64",
+		"mips":    "",
+	} {
+		if got := alpineArch(input); got != want {
+			t.Errorf("alpineArch(%q) = %q, want %q", input, got, want)
+		}
 	}
-	if alpineArch("amd64") != "x86_64" {
-		t.Error("amd64 -> x86_64")
+}
+
+func TestBuildRejectsUnknownArchitectureBeforeNetwork(t *testing.T) {
+	err := Build(&BuildConfig{Arch: "mips", GuestAgentBin: []byte("agent"), OutputPath: filepath.Join(t.TempDir(), "initramfs.img")})
+	if err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+		t.Fatalf("Build(mips) error = %v", err)
 	}
 }
 

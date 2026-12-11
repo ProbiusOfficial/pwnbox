@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/wailsapp/wails/v2 v2.17.2
-	golang.org/x/sys v0.48.0
+	golang.org/x/sys v0.50.0
 )
 
 require (
@@ -38,5 +38,3 @@ require (
 	golang.org/x/net v0.60.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 )
-
-// replace github.com/wailsapp/wails/v2 v2.13.0 => C:\Users\admin\go\pkg\mod

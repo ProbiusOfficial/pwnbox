@@ -204,10 +204,11 @@ func saveSettingsIn(dir string, s appSettings) error {
 func configuredInstallDir() string {
 	// macOS runtime 必须留在 .app/Contents/MacOS 才能随 bundle 一起签名；
 	// 其他平台在线安装时优先使用向导已经保存的目标目录。
-	if appBundlePath() == "" {
-		if dir := strings.TrimSpace(loadSettings().InstallDir); dir != "" {
-			return filepath.Clean(dir)
-		}
+	if appBundlePath() != "" {
+		return runtimeInstallDir()
+	}
+	if dir := strings.TrimSpace(loadSettings().InstallDir); dir != "" {
+		return filepath.Clean(dir)
 	}
 	return installDir()
 }

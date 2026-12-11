@@ -136,6 +136,33 @@ func validateVMName(name string) error {
 	return nil
 }
 
+func validateBootAsset(path, arch, kind string) error {
+	target, err := paths.ParseArch(arch)
+	if err != nil || target == "" {
+		return fmt.Errorf("unsupported architecture %q", arch)
+	}
+	arch = target
+	if strings.TrimSpace(path) == "" {
+		if kind == "kernel" {
+			return fmt.Errorf("kernel path is required")
+		}
+		return nil
+	}
+	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("%s %s not found", kind, path)
+	}
+	base := strings.ToLower(filepath.Base(path))
+	for _, ext := range []string{".gz", ".xz", ".zst", ".bz2", ".img"} {
+		base = strings.TrimSuffix(base, ext)
+	}
+	for _, suffix := range []string{"-amd64", "-arm64", "-x86_64", "-x64", "-aarch64"} {
+		if strings.HasSuffix(base, suffix) && paths.NormalizeArch(strings.TrimPrefix(suffix, "-")) != arch {
+			return fmt.Errorf("%s %s is for another architecture (want %s)", kind, path, arch)
+		}
+	}
+	return nil
+}
+
 func (d *Daemon) containedPath(name, ext string) (string, error) {
 	if err := validateVMName(name); err != nil {
 		return "", err
@@ -188,11 +215,17 @@ func (d *Daemon) Start(name, kernelPath, initrdPath, arch string, memory int64, 
 		d.teardownVM(name, state.AgentPort)
 	}
 
-	// 确定架构
-	if arch == "" {
-		arch = runtime.GOARCH
+	// 确定架构；显式未知值不能回退到宿主架构。
+	arch, err := paths.ResolveArch(arch)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve VM architecture: %w", err)
 	}
-	arch = paths.NormalizeArch(arch)
+	if err := validateBootAsset(kernelPath, arch, "kernel"); err != nil {
+		return nil, nil, err
+	}
+	if err := validateBootAsset(initrdPath, arch, "initramfs"); err != nil {
+		return nil, nil, err
+	}
 
 	// 确保 QEMU 可用（自动安装）
 	qemuBin, err := qemusetup.EnsureQEMU(arch)

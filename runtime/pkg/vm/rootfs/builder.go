@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 
+	"pwnbox/runtime/pkg/paths"
 	"pwnbox/runtime/pkg/vm/kernel"
 )
 
@@ -64,34 +64,38 @@ func alpineVersion(kernelVer string) (kernelAlpine, pkgAlpine, rootfsAlpine stri
 	}
 }
 
-// goArch 转换为 Alpine 架构名
+// goArch 转换为 Alpine 架构名。
 func alpineArch(arch string) string {
-	switch arch {
-	case "arm64":
+	switch paths.NormalizeArch(arch) {
+	case paths.ArchARM64:
 		return "aarch64"
-	case "amd64":
+	case paths.ArchAMD64:
 		return "x86_64"
 	default:
-		return "aarch64"
+		return ""
 	}
 }
 
 // Build 在内存中解析 tar、合并 rootfs，仅将最终 initramfs 写入 OutputPath（不落盘展开目录）。
 func Build(cfg *BuildConfig) error {
+	if cfg == nil {
+		return fmt.Errorf("rootfs build config is nil")
+	}
+	resolvedArch, err := paths.ResolveArch(cfg.Arch)
+	if err != nil {
+		return fmt.Errorf("resolve rootfs architecture: %w", err)
+	}
+	cfg.Arch = resolvedArch
+	if len(cfg.GuestAgentBin) == 0 {
+		return fmt.Errorf("guest-agent binary not provided")
+	}
 	if cfg.Mirror == "" {
 		cfg.Mirror = strings.TrimSpace(os.Getenv("PWNBOX_ALPINE_MIRROR"))
 	}
 	if cfg.Mirror == "" {
 		cfg.Mirror = kernel.SelectFastestMirror(context.Background(), kernel.DefaultMirrors).URL
 	}
-	if cfg.Arch == "" {
-		cfg.Arch = runtime.GOARCH
-	}
 	noCache = cfg.NoCache
-
-	if len(cfg.GuestAgentBin) == 0 {
-		return fmt.Errorf("guest-agent binary not provided")
-	}
 	stamp := newInitramfsBuildStamp(cfg)
 	if !cfg.ForceRebuild {
 		if _, err := os.Stat(cfg.OutputPath); err == nil && initramfsStampCurrent(cfg.OutputPath, stamp) {
@@ -103,6 +107,9 @@ func Build(cfg *BuildConfig) error {
 	}
 
 	arch := alpineArch(cfg.Arch)
+	if arch == "" {
+		return fmt.Errorf("unsupported rootfs architecture %q", cfg.Arch)
+	}
 	kernelAlpine, pkgAlpine, rootfsAlpine := alpineVersion(cfg.KernelVersion)
 
 	fs := newMemFS()

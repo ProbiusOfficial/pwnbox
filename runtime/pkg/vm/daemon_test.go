@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -88,5 +89,26 @@ func TestDaemonCleanupRuntimeFilesRefusesPathsOutsideStateDir(t *testing.T) {
 	d.cleanupRuntimeFiles(state.Name)
 	if _, err := os.Stat(outside); err != nil {
 		t.Fatalf("outside log should not be removed: %v", err)
+	}
+}
+
+func TestValidateBootAssetRejectsArchitectureMismatch(t *testing.T) {
+	kernelPath := filepath.Join(t.TempDir(), "vmlinuz-test-arm64")
+	if err := os.WriteFile(kernelPath, []byte("kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBootAsset(kernelPath, "amd64", "kernel"); err == nil || !strings.Contains(err.Error(), "another architecture") {
+		t.Fatalf("architecture mismatch error = %v", err)
+	}
+	if err := validateBootAsset(kernelPath, "aarch64", "kernel"); err != nil {
+		t.Fatalf("architecture alias should match: %v", err)
+	}
+}
+
+func TestDaemonStartRejectsUnknownArchitectureBeforeQEMU(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	_, _, err := d.Start("test-vm", filepath.Join(t.TempDir(), "missing-kernel"), "", "mips", 512, 1, 19090, "", 0)
+	if err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+		t.Fatalf("Start(mips) error = %v", err)
 	}
 }

@@ -305,3 +305,58 @@ func TestQEMUBiosAcceptsARM64UEFI(t *testing.T) {
 		t.Fatalf("仅含 edk2-aarch64-code.fd 的固件目录应命中: %+v", res)
 	}
 }
+
+func TestUnknownArchitectureFailsClosed(t *testing.T) {
+	if _, err := ParseArch("mips"); err == nil {
+		t.Fatal("ParseArch(mips) should fail")
+	}
+	if got := QEMUBinaryName("mips", "arm64"); got != "" {
+		t.Fatalf("QEMUBinaryName(mips) = %q, want empty", got)
+	}
+	if got := QEMUBinaryName("", "riscv64"); got != "" {
+		t.Fatalf("QEMUBinaryName with unknown host = %q, want empty", got)
+	}
+}
+
+func TestBootAssetsFallbackKeepsVersionsPaired(t *testing.T) {
+	home := t.TempDir()
+	arch := runtimeArch()
+	writeTestFile(t, filepath.Join(home, "kernels", "current"), 0o644)
+	if err := os.WriteFile(filepath.Join(home, "kernels", "current"), []byte("new-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, "kernels", "vmlinuz-new-kernel-"+arch), 0o644)
+	writeTestFile(t, filepath.Join(home, "kernels", "vmlinuz-old-kernel-"+arch), 0o644)
+	writeTestFile(t, filepath.Join(home, "initramfs", "initramfs-old-kernel-"+arch+".img"), 0o644)
+
+	kernelRes, initrdRes := NewIn(home, "").BootAssetsForArch(arch)
+	if !kernelRes.Found || !initrdRes.Found {
+		t.Fatalf("matching fallback pair not found: kernel=%+v initrd=%+v", kernelRes, initrdRes)
+	}
+	if !strings.Contains(kernelRes.Path, "old-kernel") || !strings.Contains(initrdRes.Path, "old-kernel") {
+		t.Fatalf("boot assets mixed versions: kernel=%q initrd=%q", kernelRes.Path, initrdRes.Path)
+	}
+}
+
+func TestLegacyBootAssetsAreNotUsedCrossArchitecture(t *testing.T) {
+	home := t.TempDir()
+	hostArch := runtimeArch()
+	otherArch := "amd64"
+	if hostArch == "amd64" {
+		otherArch = "arm64"
+	}
+	writeTestFile(t, filepath.Join(home, "kernels", "current"), 0o644)
+	if err := os.WriteFile(filepath.Join(home, "kernels", "current"), []byte("legacy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, "kernels", "vmlinuz-legacy"), 0o644)
+	writeTestFile(t, filepath.Join(home, "initramfs", "initramfs-legacy.img"), 0o644)
+
+	r := &Resolver{Home: home, GOOS: runtime.GOOS, GOARCH: hostArch}
+	if kernelRes, initrdRes := r.BootAssetsForArch(otherArch); kernelRes.Found || initrdRes.Found {
+		t.Fatalf("cross-arch lookup used legacy assets: kernel=%+v initrd=%+v", kernelRes, initrdRes)
+	}
+	if kernelRes, initrdRes := r.BootAssetsForArch(hostArch); !kernelRes.Found || !initrdRes.Found {
+		t.Fatalf("host lookup did not use legacy assets: kernel=%+v initrd=%+v", kernelRes, initrdRes)
+	}
+}

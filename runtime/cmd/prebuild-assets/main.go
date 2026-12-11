@@ -54,10 +54,14 @@ func run(output, kernelVersion string) error {
 			}
 		}
 		outputPath := filepath.Join(initramfsDir, fmt.Sprintf("initramfs-%s-%s.img", kernelVersion, arch))
+		agentBin, err := embedded.GuestAgent(arch)
+		if err != nil {
+			return fmt.Errorf("select guest-agent %s: %w", arch, err)
+		}
 		if err := rootfs.Build(&rootfs.BuildConfig{
 			Arch:          arch,
 			KernelVersion: kernelVersion,
-			GuestAgentBin: embedded.GuestAgent(arch),
+			GuestAgentBin: agentBin,
 			OutputPath:    outputPath,
 		}); err != nil {
 			return fmt.Errorf("build initramfs %s/%s: %w", kernelVersion, arch, err)

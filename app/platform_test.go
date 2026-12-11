@@ -315,3 +315,90 @@ func TestQemuExecutableDirInCrossPlatform(t *testing.T) {
 		t.Fatalf("qemuExecutableDirIn(%q) = %q, want %q", dir, got, dir)
 	}
 }
+
+func TestPlatformArtifactNamesMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch         string
+		app, runtime         string
+		qemuAMD64, qemuARM64 string
+	}{
+		{"windows", "amd64", "pwnbox.exe", "runtime_windows_amd64.exe", "qemu-system-x86_64.exe", "qemu-system-aarch64.exe"},
+		{"windows", "arm64", "pwnbox.exe", "runtime_windows_arm64.exe", "qemu-system-x86_64.exe", "qemu-system-aarch64.exe"},
+		{"linux", "amd64", "pwnbox", "runtime_linux_amd64", "qemu-system-x86_64", "qemu-system-aarch64"},
+		{"linux", "arm64", "pwnbox", "runtime_linux_arm64", "qemu-system-x86_64", "qemu-system-aarch64"},
+		{"darwin", "amd64", "pwnbox", "runtime_darwin_amd64", "qemu-system-x86_64", "qemu-system-aarch64"},
+		{"darwin", "arm64", "pwnbox", "runtime_darwin_arm64", "qemu-system-x86_64", "qemu-system-aarch64"},
+	} {
+		t.Run(tc.goos+"/"+tc.goarch, func(t *testing.T) {
+			if got := appExeNameFor(tc.goos); got != tc.app {
+				t.Fatalf("appExeNameFor() = %q, want %q", got, tc.app)
+			}
+			if got := runtimeFileNameFor(tc.goos, tc.goarch); got != tc.runtime {
+				t.Fatalf("runtimeFileNameFor() = %q, want %q", got, tc.runtime)
+			}
+			if got := qemuBinaryNameFor(tc.goos, "amd64"); got != tc.qemuAMD64 {
+				t.Fatalf("qemuBinaryNameFor(amd64) = %q, want %q", got, tc.qemuAMD64)
+			}
+			if got := qemuBinaryNameFor(tc.goos, "arm64"); got != tc.qemuARM64 {
+				t.Fatalf("qemuBinaryNameFor(arm64) = %q, want %q", got, tc.qemuARM64)
+			}
+		})
+	}
+}
+
+func TestUnixExecutableDetectionRejectsWindowsSuffix(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qemu-system-x86_64.exe")
+	if err := os.WriteFile(path, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if isExecutableFileFor("linux", path) {
+		t.Fatal("Unix 不应把 Windows .exe 当成本机可执行文件")
+	}
+	if !isExecutableFileFor("windows", path) {
+		t.Fatal("Windows 仍应接受普通 .exe 文件")
+	}
+}
+
+func TestBundleExecutableAndInstallDirectorySelection(t *testing.T) {
+	root := t.TempDir()
+	bundle := filepath.Join(root, "PWNBOX.APP")
+	exe := filepath.Join(bundle, "Contents", "MacOS", "pwnbox")
+	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := appBundlePathFor("darwin", filepath.ToSlash(exe)); got != bundle {
+		t.Fatalf("appBundlePathFor() = %q, want %q", got, bundle)
+	}
+	if got := installDirFor("darwin", exe); got != root {
+		t.Fatalf("installDirFor() = %q, want %q", got, root)
+	}
+	if got := appExecutablePathFor("darwin", exe); got != exe {
+		t.Fatalf("appExecutablePathFor() = %q, want %q", got, exe)
+	}
+	if got := updateExecutablePathFor("darwin", exe, root); got != exe {
+		t.Fatalf("updateExecutablePathFor() = %q, want %q", got, exe)
+	}
+
+	customBundle := filepath.Join(root, "custom.app")
+	customDir := filepath.Join(customBundle, "Contents", "MacOS")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customExe := filepath.Join(customDir, "PwnboxUI")
+	if err := os.WriteFile(customExe, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plist := "<plist><dict><key>CFBundleExecutable</key><string>PwnboxUI</string></dict></plist>"
+	if err := os.WriteFile(filepath.Join(customBundle, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := appExecutablePathFor("darwin", customExe); got != customExe {
+		t.Fatalf("应读取 CFBundleExecutable: got %q, want %q", got, customExe)
+	}
+	if got := appBundlePathFor("linux", exe); got != "" {
+		t.Fatalf("Linux 不应识别 macOS bundle: %q", got)
+	}
+}

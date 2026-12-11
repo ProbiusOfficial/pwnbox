@@ -1,6 +1,6 @@
 # pwnbox 构建 / 发布 / 更新 全链路
 
-> 本文按当前仓库（2026-12-11，main 1bda8ed）实际脚本与工作流整理，不含推测。
+> 本文按当前仓库的实际脚本与工作流整理；未进入正式 Release 矩阵的平台会明确标注。
 > 涉及文件：`runtime/Makefile`、`app/`、`scripts/*.py`、`.github/workflows/{ci,release}.yml`、`app/components.go`、`app/update.go`。
 
 ---
@@ -103,7 +103,7 @@ pwnbox/
 │   │   ├── qemu/{bin,share}
 │   │   └── assets/{initramfs-*, vmlinuz-*, pwnbox-pwn-ubuntu24.oci.tar}
 │   ├── components/
-│   │   ├── manifest.json             ← 发布清单（schema 3）
+│   │   ├── manifest.json             ← 发布清单（schema 4，顶层 Windows 兼容镜像）
 │   │   ├── pwnbox-runtime-1.0.0-win64.zip
 │   │   ├── pwnbox-qemu-8.2.0-r1-win64.zip
 │   │   ├── pwnbox-kernel-6.12-lts-r1.zip
@@ -180,8 +180,8 @@ pwnbox/
 ```bash
 python scripts/build.py runtime
 # 等价手写：
-# cd runtime && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath \
-#   -o ../out/stage/runtime_windows_amd64.exe ./cmd/runtime
+# cd runtime && CGO_ENABLED=0 go build -mod=readonly -buildvcs=false \
+#   -ldflags="-s -w" -trimpath -o ../out/stage/runtime_windows_amd64.exe ./cmd/runtime
 ```
 
 - 产物直接落 `out/stage/`，源码树不留副本。
@@ -238,20 +238,16 @@ python scripts/build-pwn-image.py --load
 
 ### 3.1 CI 发布（推荐）：push tag `v*` 或手动 dispatch
 
-`.github/workflows/release.yml`（windows-latest）：
+`.github/workflows/release.yml`：
 
-1. **准备**：checkout、Go、Python 3.12、`bsdiff4`、`wails@v2.17.2`；`PYTHONUTF8=1` 防中文输出崩。
-2. **解析版本**：tag 去 `v`，或用 `inputs.version`；自动挑上一个非 draft release 作为 `prev_tag`。
-3. **复用大件**：从上一 release 下载 `qemu zip`、`kernel zip`、`image tar`、旧 `pwnbox.exe`（→ `out/state/old-pwnbox.exe`），解到 `out/stage`。
-4. **编 runtime**：`go build ... -o ..\out\stage\runtime_windows_amd64.exe`（**在 runner 上编，字节与本地不同**）。
-5. **编 app**：`wails build -ldflags "-X main.appVersion=$ver"` → 覆盖 `out/stage/pwnbox.exe`。
-6. **生成组件与清单**：`python scripts/make-release.py --version X [--from Y --from-exe out/state/old-pwnbox.exe]`。
-   - 组件按 `components.json` 版本 + 内容指纹决定「复用 / 新建」。
-   - 生成 `manifest.json`（schema 3）、`.release-state.json`、bsdiff 补丁。
-   - 顺带同步 `app/manifest_snapshot.json`（**剔除 app 与 generated 节点**，避免 exe 自我引用哈希）。
-7. **快照变了就重编 app**：`git status` 发现 `manifest_snapshot.json` 变化 → 重新 `wails build` → `make-release.py --only app`（只更新 app 节点与补丁）。
-8. **安装器与校验**：`make-installer.py` → `pwnbox-full-setup-X-win64.exe`；`gen-sums.py` → `SHA256SUMS.txt`。
-9. **发布**：`list-release-assets.py` 列资产 → `gh release create/upload --clobber` → **回读自证**（资产数 < 8 直接 fail）。
+1. **三端候选构建**：Windows amd64、macOS amd64/arm64、Linux amd64 在各自 runner 构建；macOS 包解压后再次校验签名，Linux 包同时包含 app/runtime。
+2. **解析版本与可复现时间**：tag 去 `v`，或用 `inputs.version`；`SOURCE_DATE_EPOCH` 取目标 commit 时间。
+3. **验证并复用大件**：读取上一稳定版 manifest、SHA256SUMS 与 GitHub digest，逐文件验证 QEMU/kernel/image；版本变化时才确定性重打。
+4. **编 Windows app/runtime**：统一 `-trimpath -buildvcs=false`；runtime 或 QEMU 内容变化但组件版本未升时直接失败。
+5. **生成 schema 4 清单**：`channels` 包含四个宿主通道，顶层始终镜像 Windows app/components，供旧客户端读取。
+6. **生成快照与补丁**：快照剔除所有 app/generated 节点，保留各通道组件；快照变化时重编一次 Windows app。
+7. **安装器与索引**：生成 Windows 单文件安装器、精确上传索引和 `SHA256SUMS.txt`；schema 4 的共享资产只上传一份。
+8. **事务式发布**：`artifacts.json` 绑定目标 commit/ref；先创建 draft，上传后等待 GitHub size/digest 就绪并核对精确资产集合，为 `SHA256SUMS.txt` 生成 build provenance，全部通过后才公开为 stable/latest。
 
 ### 3.2 本地手动发布
 

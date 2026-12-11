@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"pwnbox/runtime/pkg/image/oci"
+	"pwnbox/runtime/pkg/paths"
 )
 
 // Manager 镜像管理器
@@ -77,6 +79,15 @@ func (m *Manager) WithTransientAuth(auth *RegistryAuth) *Manager {
 // Pull 拉取镜像。tag 已存在时比对远端 manifest config digest 与本地 ImageInfo.Digest：
 // 相同则跳过（幂等），不同则覆盖重拉，保证同 tag 迭代的镜像能刷新。
 func (m *Manager) Pull(ctx context.Context, ref string) error {
+	var expectedPlatform *loadPlatform
+	if strings.TrimSpace(m.registry.platform) != "" {
+		platform, _, err := parseLoadPlatform(m.registry.platform)
+		if err != nil {
+			return err
+		}
+		expectedPlatform = &platform
+	}
+
 	parsed, err := ParseImageReference(ref)
 	if err != nil {
 		return fmt.Errorf("failed to parse image ref: %w", err)
@@ -91,6 +102,10 @@ func (m *Manager) Pull(ctx context.Context, ref string) error {
 	configData, err := m.store.GetBlob(ctx, manifest.Config.Digest)
 	if err != nil {
 		return fmt.Errorf("read config blob after pull: %w", err)
+	}
+	arch, err := validateImageConfigPlatform(configData, expectedPlatform)
+	if err != nil {
+		return fmt.Errorf("validate pulled image platform: %w", err)
 	}
 
 	var layerDigests []string
@@ -112,7 +127,6 @@ func (m *Manager) Pull(ctx context.Context, ref string) error {
 	}
 
 	createdAt := parseCreatedAt(configData)
-	arch := parseArch(configData)
 	info := &ImageInfo{
 		Name:      name,
 		Tag:       tag,
@@ -238,15 +252,34 @@ func (m *Manager) GetLayers(ctx context.Context, ref string) ([][]byte, error) {
 	return layers, nil
 }
 
-// parseArch 从 OCI image config JSON 中解析架构
-func parseArch(configData []byte) string {
+func validateImageConfigPlatform(configData []byte, expected *loadPlatform) (string, error) {
 	var config struct {
+		OS           string `json:"os"`
 		Architecture string `json:"architecture"`
 	}
 	if err := json.Unmarshal(configData, &config); err != nil {
-		return ""
+		return "", fmt.Errorf("parse image config: %w", err)
 	}
-	return config.Architecture
+	if !strings.EqualFold(strings.TrimSpace(config.OS), "linux") {
+		return "", fmt.Errorf("unsupported image OS %q: want linux", config.OS)
+	}
+	arch, err := paths.ParseArch(config.Architecture)
+	if err != nil || arch == "" {
+		if err == nil {
+			err = fmt.Errorf("architecture is required")
+		}
+		return "", err
+	}
+	if expected != nil && arch != expected.Arch {
+		return "", fmt.Errorf("image is linux/%s, want %s/%s", arch, expected.OS, expected.Arch)
+	}
+	return arch, nil
+}
+
+// parseArch 从 OCI image config JSON 中解析架构
+func parseArch(configData []byte) string {
+	arch, _ := validateImageConfigPlatform(configData, nil)
+	return arch
 }
 
 // ImageConfig 镜像运行配置

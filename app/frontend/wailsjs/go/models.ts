@@ -41,6 +41,7 @@ export namespace main {
 	    detail: string;
 	    tier: number;
 	    required: boolean;
+	    action: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ComponentStatus(source);
@@ -56,6 +57,7 @@ export namespace main {
 	        this.detail = source["detail"];
 	        this.tier = source["tier"];
 	        this.required = source["required"];
+	        this.action = source["action"];
 	    }
 	}
 	export class EnvStatus {
@@ -186,6 +188,7 @@ export namespace main {
 	    fullSize: number;
 	    components: number;
 	    note: string;
+	    updateMode: string;
 	    canAutoUpdate: boolean;
 	
 	    static createFrom(source: any = {}) {
@@ -203,6 +206,7 @@ export namespace main {
 	        this.fullSize = source["fullSize"];
 	        this.components = source["components"];
 	        this.note = source["note"];
+	        this.updateMode = source["updateMode"];
 	        this.canAutoUpdate = source["canAutoUpdate"];
 	    }
 	}

@@ -23,7 +23,11 @@ import (
 // EnsureQEMU 确保 QEMU 可用，不可用时交互式引导安装
 // 返回 qemu-system 二进制路径
 func EnsureQEMU(targetArch string) (string, error) {
-	bin := qemuBinaryName(targetArch)
+	arch, err := paths.ResolveArch(targetArch)
+	if err != nil {
+		return "", fmt.Errorf("resolve guest architecture: %w", err)
+	}
+	bin := qemuBinaryName(arch)
 
 	if p, ok := tryFindQEMUBinary(bin); ok {
 		return p, nil
@@ -59,6 +63,9 @@ func EnsureQEMU(targetArch string) (string, error) {
 
 // tryFindQEMUBinary 在 bundled QEMU、~/.helloctf/bin、PATH、Windows 默认安装目录中查找 QEMU（不触发安装）。
 func tryFindQEMUBinary(bin string) (string, bool) {
+	if strings.TrimSpace(bin) == "" {
+		return "", false
+	}
 	for _, dir := range bundledQEMUDirs() {
 		if p := executableInDir(dir, bin); p != "" {
 			return p, true
@@ -88,7 +95,7 @@ func findExecutable(name string) string {
 			continue
 		}
 		p := filepath.Join(dir, name)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && (runtime.GOOS == "windows" || st.Mode()&0111 != 0) {
 			return p
 		}
 	}
@@ -218,7 +225,11 @@ func localBinDir() string {
 
 // ResolveQEMUPath 在 bundled QEMU、PATH、平台默认目录、~/.helloctf/bin 中查找 QEMU，不触发安装。
 func ResolveQEMUPath(targetArch string) (string, error) {
-	bin := qemuBinaryName(targetArch)
+	arch, err := paths.ResolveArch(targetArch)
+	if err != nil {
+		return "", fmt.Errorf("resolve guest architecture: %w", err)
+	}
+	bin := qemuBinaryName(arch)
 	if p, ok := tryFindQEMUBinary(bin); ok {
 		return p, nil
 	}

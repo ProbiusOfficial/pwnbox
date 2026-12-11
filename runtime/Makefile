@@ -1,113 +1,128 @@
-.PHONY: build agent runtime windows linux mac all release clean FORCE
+.DEFAULT_GOAL := build
 
-# Guest outputs as real targets; phony `agent` depends on both (parallel when make uses -j).
-GUEST_ARM64 := embed/guest_agent_linux_arm64
-GUEST_AMD64 := embed/guest_agent_linux_amd64
-GUEST_ARM64_ZST := embed/guest_agent_linux_arm64.zst
-GUEST_AMD64_ZST := embed/guest_agent_linux_amd64.zst
-# Without prerequisites, embed/guest_agent_* would never rebuild after the first build.
-GUEST_AGENT_DEPS := $(wildcard guest-agent/*.go) guest-agent/go.mod guest-agent/go.sum \
-	$(wildcard api/agent/v1/*.go) $(wildcard pkg/portutil/*.go)
-GUEST_COMPRESS_DEPS := cmd/embedcompress/main.go go.mod go.sum
+GO ?= go
+UPX ?= upx
+RUNTIME_GO_BUILD ?= $(GO) build
+AGENT_GO_BUILD ?= $(GO) build
 
-GOOS := $(shell go env GOOS)
-GOARCH := $(shell go env GOARCH)
-HOST_GOOS := $(shell go env GOHOSTOS)
-HOST_GOARCH := $(shell go env GOHOSTARCH)
-RUNTIME_BIN := runtime_$(GOOS)_$(GOARCH)
+GOOS := $(shell $(GO) env GOOS)
+GOARCH := $(shell $(GO) env GOARCH)
+HOST_GOOS := $(shell $(GO) env GOHOSTOS)
+HOST_GOARCH := $(shell $(GO) env GOHOSTARCH)
+
 ifeq ($(GOOS),windows)
-RUNTIME_BIN := $(RUNTIME_BIN).exe
+NATIVE_RUNTIME := runtime_$(GOOS)_$(GOARCH).exe
+else
+NATIVE_RUNTIME := runtime_$(GOOS)_$(GOARCH)
 endif
 
-LDFLAGS := -ldflags="-s -w"
-TRIMPATH := -trimpath
-RUNTIME_GO_BUILD ?= go build
-AGENT_GO_BUILD ?= go build
+WINDOWS_RUNTIMES := runtime_windows_amd64.exe runtime_windows_arm64.exe
+LINUX_RUNTIMES := runtime_linux_amd64 runtime_linux_arm64
+DARWIN_RUNTIMES := runtime_darwin_amd64 runtime_darwin_arm64
+ALL_RUNTIMES := $(WINDOWS_RUNTIMES) $(LINUX_RUNTIMES) $(DARWIN_RUNTIMES)
 
-# Parallel job count for `make build` / `make all` (override: make PARALLEL_JOBS=8)
-PARALLEL_JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+GUEST_AMD64 := embed/guest_agent_linux_amd64
+GUEST_ARM64 := embed/guest_agent_linux_arm64
+GUEST_BINS := $(GUEST_AMD64) $(GUEST_ARM64)
+GUEST_AMD64_ZST := $(GUEST_AMD64).zst
+GUEST_ARM64_ZST := $(GUEST_ARM64).zst
+GUEST_ZSTS := $(GUEST_AMD64_ZST) $(GUEST_ARM64_ZST)
 
-# Cross-compiled outputs (real targets for incremental + parallel builds)
-RUNTIME_WIN := runtime_windows_amd64.exe
-ALL_CROSS_RUNTIMES := $(RUNTIME_WIN) runtime_linux_amd64 runtime_linux_arm64 runtime_darwin_amd64 runtime_darwin_arm64
+BUILD_FLAGS := -mod=readonly -buildvcs=false -ldflags="-s -w" -trimpath
+GUEST_AGENT_DEPS := $(wildcard guest-agent/*.go) guest-agent/go.mod guest-agent/go.sum \
+	$(wildcard api/agent/v1/*.go) go.mod go.sum Makefile
+EMBEDCOMPRESS_DEPS := cmd/embedcompress/main.go go.mod go.sum Makefile
+RUNTIME_DEPS := $(wildcard cmd/runtime/*.go) $(wildcard embed/*.go) \
+	$(wildcard api/agent/v1/*.go) $(wildcard pkg/*/*.go) $(wildcard pkg/*/*/*.go) \
+	go.mod go.sum Makefile $(GUEST_ZSTS)
 
-# Local build: embed guest_agent + runtime_<os>_<arch> (nested make runs guest + runtime in parallel)
-build:
-	@echo "build: guest_agent + runtime ($(GOOS)/$(GOARCH), parallel $(PARALLEL_JOBS))"
-	@$(MAKE) -s -f $(firstword $(MAKEFILE_LIST)) -j$(PARALLEL_JOBS) agent runtime
-	@echo "Build complete: $(RUNTIME_BIN), guest agents under embed/"
+.PHONY: build agent runtime windows linux mac all release clean distclean
 
-# All platforms: after guest agents, cross-compile all runtimes (parallelism PARALLEL_JOBS)
-all:
-	@echo "all: cross-compile all runtimes (parallel $(PARALLEL_JOBS))"
-	@$(MAKE) -s -f $(firstword $(MAKEFILE_LIST)) -j$(PARALLEL_JOBS) $(ALL_CROSS_RUNTIMES)
-	@echo "Build complete: all cross-compiled runtimes ($(PARALLEL_JOBS) parallel jobs)."
-	@echo "  artifacts:"
-	@ls -lh $(ALL_CROSS_RUNTIMES)
+build: runtime
+	@echo "Build complete: $(NATIVE_RUNTIME); guest agents under embed/"
 
-# All platforms + UPX
+agent: $(GUEST_ZSTS)
+	@echo "Guest agents ready: $(GUEST_ZSTS)"
+
+runtime: $(NATIVE_RUNTIME)
+	@echo "Runtime ready: $(NATIVE_RUNTIME)"
+
+windows: $(WINDOWS_RUNTIMES)
+	@echo "Windows runtimes ready: $(WINDOWS_RUNTIMES)"
+
+linux: $(LINUX_RUNTIMES)
+	@echo "Linux runtimes ready: $(LINUX_RUNTIMES)"
+
+mac: $(DARWIN_RUNTIMES)
+	@echo "macOS runtimes ready: $(DARWIN_RUNTIMES)"
+
+all: $(ALL_RUNTIMES)
+	@echo "All runtimes ready: $(ALL_RUNTIMES)"
+
 release: all
-	@echo "release: UPX compress (failures ignored)"
-	@upx --best --lzma runtime_linux_amd64 runtime_linux_arm64 runtime_windows_amd64.exe 2>/dev/null || true
-	@upx --best --lzma runtime_darwin_amd64 runtime_darwin_arm64 2>/dev/null || echo "  (skipped UPX on darwin if unavailable)"
-	@echo "  artifacts:"
-	@ls -lh runtime_*
+	@echo "Compressing release runtimes with UPX (unsupported formats are skipped)"
+	@command -v "$(UPX)" >/dev/null 2>&1 || { echo "UPX not found; keeping stripped Go binaries"; exit 0; }
+	@set -eu; for file in $(ALL_RUNTIMES); do \
+		output=$$("$(UPX)" --best --lzma "$$file" 2>&1) && { printf '%s\n' "$$output"; continue; }; \
+		status=$$?; printf '%s\n' "$$output"; \
+		case "$$output" in *AlreadyPackedException*|*CantPackException*|*"not supported"*|*"Not supported"*|*"not yet supported"*) ;; \
+			*) exit $$status ;; esac; \
+	done
 
-$(RUNTIME_WIN): agent
-	@echo "  cross-compile windows/amd64 -> $@"
-	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(RUNTIME_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o $@ ./cmd/runtime
+runtime_windows_amd64.exe: $(RUNTIME_DEPS)
+	@echo "  runtime windows/amd64 -> $@"
+	@rm -f "$@.tmp"
+	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(RUNTIME_GO_BUILD) $(BUILD_FLAGS) -o "$@.tmp" ./cmd/runtime
+	@mv -f "$@.tmp" "$@"
 
-runtime_linux_amd64: agent
-	@echo "  cross-compile linux/amd64 -> $@"
-	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(RUNTIME_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o $@ ./cmd/runtime
+runtime_windows_arm64.exe: $(RUNTIME_DEPS)
+	@echo "  runtime windows/arm64 -> $@"
+	@rm -f "$@.tmp"
+	@CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(RUNTIME_GO_BUILD) $(BUILD_FLAGS) -o "$@.tmp" ./cmd/runtime
+	@mv -f "$@.tmp" "$@"
 
-runtime_linux_arm64: agent
-	@echo "  cross-compile linux/arm64 -> $@"
-	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(RUNTIME_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o $@ ./cmd/runtime
+runtime_linux_amd64: $(RUNTIME_DEPS)
+	@echo "  runtime linux/amd64 -> $@"
+	@rm -f "$@.tmp"
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(RUNTIME_GO_BUILD) $(BUILD_FLAGS) -o "$@.tmp" ./cmd/runtime
+	@mv -f "$@.tmp" "$@"
 
-runtime_darwin_amd64: agent
-	@echo "  cross-compile darwin/amd64 -> $@"
-	@CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(RUNTIME_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o $@ ./cmd/runtime
+runtime_linux_arm64: $(RUNTIME_DEPS)
+	@echo "  runtime linux/arm64 -> $@"
+	@rm -f "$@.tmp"
+	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(RUNTIME_GO_BUILD) $(BUILD_FLAGS) -o "$@.tmp" ./cmd/runtime
+	@mv -f "$@.tmp" "$@"
 
-runtime_darwin_arm64: agent
-	@echo "  cross-compile darwin/arm64 -> $@"
-	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(RUNTIME_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o $@ ./cmd/runtime
+runtime_darwin_amd64: $(RUNTIME_DEPS)
+	@echo "  runtime darwin/amd64 -> $@"
+	@rm -f "$@.tmp"
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 $(RUNTIME_GO_BUILD) $(BUILD_FLAGS) -o "$@.tmp" ./cmd/runtime
+	@mv -f "$@.tmp" "$@"
 
-# Single-platform targets (linux/mac use -j2 for both archs)
-windows:
-	@echo "windows: runtime (windows/amd64)"
-	@$(MAKE) -s -f $(firstword $(MAKEFILE_LIST)) $(RUNTIME_WIN)
+runtime_darwin_arm64: $(RUNTIME_DEPS)
+	@echo "  runtime darwin/arm64 -> $@"
+	@rm -f "$@.tmp"
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(RUNTIME_GO_BUILD) $(BUILD_FLAGS) -o "$@.tmp" ./cmd/runtime
+	@mv -f "$@.tmp" "$@"
 
-linux:
-	@echo "linux: runtime (linux/amd64 + arm64, parallel 2)"
-	@$(MAKE) -s -f $(firstword $(MAKEFILE_LIST)) -j2 runtime_linux_amd64 runtime_linux_arm64
+$(GUEST_BINS): embed/guest_agent_linux_%: $(GUEST_AGENT_DEPS)
+	@echo "  guest-agent linux/$* -> $@"
+	@rm -f "$@.tmp"
+	@cd guest-agent && CGO_ENABLED=0 GOOS=linux GOARCH=$* $(AGENT_GO_BUILD) $(BUILD_FLAGS) -o "../$@.tmp" .
+	@mv -f "$@.tmp" "$@"
 
-mac:
-	@echo "mac: runtime (darwin/amd64 + arm64, parallel 2)"
-	@$(MAKE) -s -f $(firstword $(MAKEFILE_LIST)) -j2 runtime_darwin_amd64 runtime_darwin_arm64
-
-$(GUEST_ARM64): $(GUEST_AGENT_DEPS)
-	@echo "  guest_agent linux/arm64 -> $(GUEST_ARM64)"
-	@cd guest-agent && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(AGENT_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o ../$(GUEST_ARM64) .
-
-$(GUEST_AMD64): $(GUEST_AGENT_DEPS)
-	@echo "  guest_agent linux/amd64 -> $(GUEST_AMD64)"
-	@cd guest-agent && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(AGENT_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o ../$(GUEST_AMD64) .
-
-$(GUEST_ARM64_ZST): $(GUEST_ARM64) $(GUEST_COMPRESS_DEPS) FORCE
-	@echo "  zstd guest_agent linux/arm64 -> $(GUEST_ARM64_ZST)"
-	@GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) CGO_ENABLED=0 go run ./cmd/embedcompress -input $(GUEST_ARM64) -output $(GUEST_ARM64_ZST)
-
-$(GUEST_AMD64_ZST): $(GUEST_AMD64) $(GUEST_COMPRESS_DEPS) FORCE
-	@echo "  zstd guest_agent linux/amd64 -> $(GUEST_AMD64_ZST)"
-	@GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) CGO_ENABLED=0 go run ./cmd/embedcompress -input $(GUEST_AMD64) -output $(GUEST_AMD64_ZST)
-
-agent: $(GUEST_ARM64_ZST) $(GUEST_AMD64_ZST)
-
-runtime: agent
-	@echo "  runtime $(GOOS)/$(GOARCH) -> $(RUNTIME_BIN)"
-	@CGO_ENABLED=0 $(RUNTIME_GO_BUILD) $(LDFLAGS) $(TRIMPATH) -o $(RUNTIME_BIN) ./cmd/runtime
+$(GUEST_ZSTS): embed/guest_agent_linux_%.zst: embed/guest_agent_linux_% $(EMBEDCOMPRESS_DEPS)
+	@echo "  zstd guest-agent linux/$* -> $@"
+	@rm -f "$@.tmp"
+	@GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) CGO_ENABLED=0 \
+		$(GO) run ./cmd/embedcompress -input "$<" -output "$@.tmp"
+	@mv -f "$@.tmp" "$@"
 
 clean:
-	@echo "clean: remove generated runtime and guest_agent binaries"
-	@rm -f runtime runtime_* runtime*.exe embed/guest_agent_*
+	@echo "clean: remove generated binaries (tracked .zst files are kept)"
+	@rm -f runtime runtime.exe $(ALL_RUNTIMES) $(GUEST_BINS) \
+		$(addsuffix .tmp,$(ALL_RUNTIMES) $(GUEST_BINS) $(GUEST_ZSTS))
+
+distclean: clean
+	@echo "distclean: remove tracked compressed guest-agent assets"
+	@rm -f $(GUEST_ZSTS)

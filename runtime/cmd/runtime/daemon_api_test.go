@@ -576,6 +576,8 @@ func TestValidateRuntimeArch(t *testing.T) {
 		{in: "arm64", want: "arm64"},
 		{in: " ARM64 ", want: "arm64"},
 		{in: "linux/aarch64", want: "arm64"},
+		{in: "linux/amd64/v2", want: "amd64"},
+		{in: "linux/auto", wantErr: true},
 		{in: "mips", wantErr: true},
 		{in: "386", wantErr: true},
 		{in: "ppc64le", wantErr: true},
@@ -591,6 +593,17 @@ func TestValidateRuntimeArch(t *testing.T) {
 		}
 		if err != nil || got != tc.want {
 			t.Errorf("validateRuntimeArch(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestPlatformArchValidation(t *testing.T) {
+	if got, ok := platformArch("linux/x86_64/v2"); !ok || got != "amd64" {
+		t.Fatalf("platformArch alias = (%q, %v)", got, ok)
+	}
+	for _, platform := range []string{"amd64", "windows/amd64", "linux/mips", "linux/amd64/"} {
+		if got, ok := platformArch(platform); ok {
+			t.Errorf("platformArch(%q) = (%q, true), want invalid", platform, got)
 		}
 	}
 }

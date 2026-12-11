@@ -144,14 +144,14 @@ func VMDir() string {
 func DefaultConfig() *Config {
 	preset := AutoPreset()
 	return &Config{
-		DefaultKernel: "6.18-lts",
+		DefaultKernel: "6.12-lts",
 		DefaultMemory: preset.Memory,
 		DefaultCPUs:   preset.CPUs,
 		AgentBasePort: 19090,
 		// 不设置 RegistryMirrors 和 KernelMirrors，使用硬编码默认值
 		VMs: map[string]*VMDef{
 			"default": {
-				Kernel: "6.18-lts",
+				Kernel: "6.12-lts",
 				Memory: preset.Memory,
 				CPUs:   preset.CPUs,
 				Port:   19090,

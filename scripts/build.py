@@ -2,14 +2,16 @@
 # -*- coding: utf-8 -*-
 """pwnbox 的构建入口 —— 一进（stage）一出（release）。
 
-    python scripts/build.py runtime                     # 编 runtime → out/stage
-    python scripts/build.py app --version 0.1.3         # 编桌面端 → out/stage
-    python scripts/build.py release 0.1.3 [--build]     # 组件 + 安装器 + 校验清单 一条链
-    python scripts/build.py bundle 0.1.3 [--offline]    # 学员整包 / 离线包 → out/bundle
-    python scripts/build.py publish 0.1.3 [--dry-run]   # 只从 out/release 上传
-    python scripts/build.py migrate                     # 旧 dist/ + build/ 搬进 out/
-    python scripts/build.py status                      # 看 out/ 现状
-    python scripts/build.py clean [--all]               # 清中间件（--all 清整个 out/）
+    python scripts/build.py runtime                         # 按 host 编 runtime
+    python scripts/build.py runtime --target linux/arm64   # 交叉编 runtime
+    python scripts/build.py app --version 0.1.3             # Windows CLI 兼容入口
+    scripts/build-linux.sh 0.1.3 --arch amd64               # Linux app + runtime
+    python scripts/build.py release 0.1.3 [--build]         # Windows 组件 + 安装器
+    python scripts/build.py bundle 0.1.3 [--offline]        # 学员整包 / 离线包
+    python scripts/build.py publish 0.1.3 [--dry-run]       # 只从 out/release 上传
+    python scripts/build.py migrate                         # 旧 dist/ + build/ 搬进 out/
+    python scripts/build.py status                          # 看 out/ 现状
+    python scripts/build.py clean [--all]                   # 清中间件（--all 清整个 out/）
 
 约定见 scripts/paths.py：除工具链镜像外，上传物只在 out/release/ 里；
 单文件安装器的中间件（out/state/payload-<ver>.zip，约 240MB）成功后自动删除。
@@ -17,12 +19,14 @@
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths  # noqa: E402
+import toolchain  # noqa: E402
 
 ROOT = paths.ROOT
 APP = os.path.join(ROOT, "app")
@@ -32,14 +36,194 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 
 # ---------- 基础 ----------
 
-def run(cmd, cwd=ROOT, env=None):
-    print("  $ " + " ".join(cmd))
+SUPPORTED_OS = ("windows", "linux", "darwin")
+SUPPORTED_ARCH = ("amd64", "arm64")
+APP_TARGET_OS = ("windows", "linux")
+
+
+def command_text(cmd):
+    # 保持旧 CLI 的命令行展示格式；实际执行仍通过参数列表，不经 shell 拼接。
+    return " ".join(str(part) for part in cmd)
+
+
+def run(cmd, cwd=ROOT, env=None, dry_run=False):
+    print("  $ " + command_text(cmd))
+    if dry_run:
+        return
     e = os.environ.copy()
     if env:
         e.update(env)
     r = subprocess.run(cmd, cwd=cwd, env=e)
     if r.returncode != 0:
-        sys.exit(f"命令失败（exit {r.returncode}）：{' '.join(cmd)}")
+        sys.exit(f"命令失败（exit {r.returncode}）：{command_text(cmd)}")
+
+
+def normalize_os(value):
+    value = str(value or "").strip().lower()
+    aliases = {
+        "mac": "darwin",
+        "macos": "darwin",
+        "osx": "darwin",
+        "win": "windows",
+        "win32": "windows",
+    }
+    return aliases.get(value, value)
+
+
+def normalize_arch(value):
+    value = str(value or "").strip().lower()
+    aliases = {
+        "x86_64": "amd64",
+        "x86-64": "amd64",
+        "x64": "amd64",
+        "aarch64": "arm64",
+    }
+    return aliases.get(value, value)
+
+
+def parse_platform_pair(value, option):
+    value = str(value or "").strip()
+    if value.count("/") != 1:
+        raise ValueError(f"{option} 必须是 OS/ARCH，例如 linux/amd64")
+    os_name, arch = value.split("/", 1)
+    os_name = normalize_os(os_name)
+    arch = normalize_arch(arch)
+    if not os_name or not arch:
+        raise ValueError(f"{option} 必须是 OS/ARCH，例如 linux/amd64")
+    return os_name, arch
+
+
+def detect_host_platform():
+    """返回当前构建机的规范化 host OS/arch，不依赖 Go 是否已安装。"""
+    return normalize_os(platform.system()), normalize_arch(platform.machine())
+
+
+def validate_platform_values(host_os, host_arch, target_os, target_arch):
+    for label, value, allowed in (
+        ("host OS", host_os, SUPPORTED_OS),
+        ("target OS", target_os, SUPPORTED_OS),
+        ("host arch", host_arch, SUPPORTED_ARCH),
+        ("target arch", target_arch, SUPPORTED_ARCH),
+    ):
+        if value not in allowed:
+            choices = ", ".join(allowed)
+            raise ValueError(f"不支持的 {label} {value!r}（可选：{choices}）")
+
+
+def _merge_platform_option(pair, os_value, arch_value, option):
+    if pair is None:
+        return os_value, arch_value
+    pair_os, pair_arch = parse_platform_pair(pair, option)
+    if os_value is not None and normalize_os(os_value) != pair_os:
+        raise ValueError(f"{option} 与 --{option}-os 冲突")
+    if arch_value is not None and normalize_arch(arch_value) != pair_arch:
+        raise ValueError(f"{option} 与 --{option}-arch 冲突")
+    return pair_os, pair_arch
+
+
+def resolve_platform_args(args):
+    """解析 host/target，默认 host 为本机；Windows 默认目标仍为 amd64。"""
+    detected_os, detected_arch = detect_host_platform()
+
+    host_os, host_arch = _merge_platform_option(
+        getattr(args, "host", None),
+        getattr(args, "host_os", None),
+        getattr(args, "host_arch", None),
+        "host",
+    )
+    target_os, target_arch = _merge_platform_option(
+        getattr(args, "target", None),
+        getattr(args, "target_os", None),
+        getattr(args, "target_arch", None),
+        "target",
+    )
+
+    host_os = normalize_os(host_os or detected_os)
+    host_arch = normalize_arch(host_arch or detected_arch)
+
+    # 没有显式 target 时，尊重显式设置给 Go 的 GOOS/GOARCH；否则 Windows
+    # 继续保持发行链的 amd64 默认，其他 host 采用本机架构。
+    if target_os is None and target_arch is None:
+        env_target_os = os.environ.get("GOOS")
+        env_target_arch = os.environ.get("GOARCH")
+        if env_target_os or env_target_arch:
+            target_os = normalize_os(env_target_os or host_os)
+            target_arch = normalize_arch(env_target_arch or host_arch)
+        else:
+            target_os = host_os
+            target_arch = "amd64" if host_os == "windows" else host_arch
+    else:
+        target_os = normalize_os(target_os or host_os)
+        target_arch = normalize_arch(target_arch or host_arch)
+
+    validate_platform_values(host_os, host_arch, target_os, target_arch)
+    return host_os, host_arch, target_os, target_arch
+
+
+def resolve_build_platform(host_os=None, host_arch=None, target_os=None, target_arch=None):
+    if any(value is None for value in (host_os, host_arch, target_os, target_arch)):
+        options = argparse.Namespace(
+            host=None,
+            host_os=host_os,
+            host_arch=host_arch,
+            target=None,
+            target_os=target_os,
+            target_arch=target_arch,
+        )
+        return resolve_platform_args(options)
+    host_os = normalize_os(host_os)
+    host_arch = normalize_arch(host_arch)
+    target_os = normalize_os(target_os)
+    target_arch = normalize_arch(target_arch)
+    validate_platform_values(host_os, host_arch, target_os, target_arch)
+    return host_os, host_arch, target_os, target_arch
+
+
+def validate_host_identity(host_os, host_arch, dry_run=False):
+    if dry_run:
+        return
+    detected_os, detected_arch = detect_host_platform()
+    if (host_os, host_arch) != (detected_os, detected_arch):
+        raise ValueError(
+            "声明的 host 与当前构建机不一致："
+            f"host={host_os}/{host_arch}，实际={detected_os}/{detected_arch}；"
+            "跨平台预览请加 --dry-run"
+        )
+
+
+def validate_app_platform(host_os, host_arch, target_os, target_arch, dry_run=False):
+    validate_platform_values(host_os, host_arch, target_os, target_arch)
+    validate_host_identity(host_os, host_arch, dry_run=dry_run)
+    if target_os not in APP_TARGET_OS:
+        if target_os == "darwin" and dry_run:
+            return
+        raise ValueError(
+            f"build.py app 暂不支持 target {target_os}/{target_arch}；"
+            "macOS 请使用 scripts/build-macos.sh"
+        )
+    if not dry_run and (host_os, host_arch) != (target_os, target_arch):
+        raise ValueError(
+            "Wails app 需要原生 CGO 构建：host 与 target 必须一致，"
+            f"当前 host={host_os}/{host_arch} target={target_os}/{target_arch}；"
+            "跨架构请先准备对应的原生 Linux/macOS/Windows 构建环境，runtime 可单独交叉编译"
+        )
+
+
+def runtime_artifact_name(target_os, target_arch):
+    suffix = ".exe" if target_os == "windows" else ""
+    return f"runtime_{target_os}_{target_arch}{suffix}"
+
+
+def app_artifact_name(target_os, target_arch):
+    # pwnbox.exe 是 Windows 0.1.x 客户端与打包脚本的兼容契约；其它平台显式带平台与架构。
+    if target_os == "windows" and target_arch == "amd64":
+        return "pwnbox.exe"
+    suffix = ".exe" if target_os == "windows" else ""
+    return f"pwnbox_{target_os}_{target_arch}{suffix}"
+
+
+def app_wails_output_name(target_os):
+    return "pwnbox.exe" if target_os == "windows" else "pwnbox"
 
 
 def rm_tree(path):
@@ -68,42 +252,95 @@ def need_tool(name, hint):
         sys.exit(f"找不到 {name}：{hint}")
 
 
+def validate_toolchain(kind, binary="go", module=None):
+    try:
+        if kind == "go":
+            return toolchain.validate_go(binary, module)
+        return toolchain.validate_wails(binary)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+
+
 # ---------- 编译 ----------
 
-def build_runtime():
-    print("[runtime] → out/stage/runtime_windows_amd64.exe")
-    paths.ensure(paths.STAGE)
-    out = os.path.join(paths.STAGE, "runtime_windows_amd64.exe")
-    run(["go", "build", "-ldflags=-s -w", "-trimpath", "-o", out, "./cmd/runtime"],
-        cwd=RUNTIME, env={"CGO_ENABLED": "0", "GOOS": "windows", "GOARCH": "amd64"})
-    # 源码树里那份 go build 默认产物是历史遗留，别留
-    stale = os.path.join(RUNTIME, "runtime_windows_amd64.exe")
+def build_runtime(host_os=None, host_arch=None, target_os=None, target_arch=None,
+                  dry_run=False):
+    host_os, host_arch, target_os, target_arch = resolve_build_platform(
+        host_os, host_arch, target_os, target_arch)
+    validate_host_identity(host_os, host_arch, dry_run=dry_run)
+
+    name = runtime_artifact_name(target_os, target_arch)
+    out = os.path.join(paths.STAGE, name)
+    print(f"[runtime] host {host_os}/{host_arch} → target {target_os}/{target_arch} → {paths.rel(out)}")
+    print("      env CGO_ENABLED=0 GOOS={} GOARCH={}".format(target_os, target_arch))
+    cmd = ["go", "build", "-mod=readonly", "-buildvcs=false",
+           "-ldflags=-s -w", "-trimpath", "-o", out, "./cmd/runtime"]
+    if not dry_run:
+        need_tool("go", "安装 go.mod 指定的 Go toolchain，并确认 go 在 PATH 中")
+        validate_toolchain("go", module="runtime")
+        paths.ensure(paths.STAGE)
+    run(cmd, cwd=RUNTIME,
+        env={"CGO_ENABLED": "0", "GOOS": target_os, "GOARCH": target_arch},
+        dry_run=dry_run)
+    if dry_run:
+        return
+
+    # 源码树里那份 go build 默认产物是历史遗留，只清理当前目标的副本。
+    stale = os.path.join(RUNTIME, name)
     if os.path.exists(stale):
         os.remove(stale)
         print("      已删源码树里的旧 runtime 副本")
     print(f"      {paths.human(os.path.getsize(out))}")
 
 
-def build_app(version):
-    if os.name != "nt":
-        sys.exit("build.py app 面向 Windows 分发包（out/stage/pwnbox.exe）；"
-                 "Linux 请按 docs/build.md 加 -tags webkit2_41 构建，macOS 请用 scripts/build-macos.sh")
-    print(f"[app] 版本 {version} → out/stage/pwnbox.exe")
-    need_tool("wails", "go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2")
-    paths.ensure(paths.STAGE)
-    run(["wails", "build", "-clean", "-s", "-o", "pwnbox.exe",
-         "-ldflags", f"-X main.appVersion={version}"], cwd=APP)
-    src = os.path.join(APP, "build", "bin", "pwnbox.exe")
+def build_app(version, host_os=None, host_arch=None, target_os=None, target_arch=None,
+              dry_run=False):
+    host_os, host_arch, target_os, target_arch = resolve_build_platform(
+        host_os, host_arch, target_os, target_arch)
+    validate_app_platform(host_os, host_arch, target_os, target_arch, dry_run=dry_run)
+
+    name = app_artifact_name(target_os, target_arch)
+    source_name = app_wails_output_name(target_os)
+    out = os.path.join(paths.STAGE, name)
+    print(f"[app] 版本 {version} host {host_os}/{host_arch} → "
+          f"target {target_os}/{target_arch} → {paths.rel(out)}")
+
+    # Wails 在 Linux 通过 cgo 链接 WebKitGTK；明确打开 cgo，避免继承 shell 中的 CGO_ENABLED=0。
+    env = {"GOOS": target_os, "GOARCH": target_arch}
+    if target_os == "linux":
+        env["CGO_ENABLED"] = "1"
+        print("      env CGO_ENABLED=1 GOOS={} GOARCH={} tags=webkit2_41".format(
+            target_os, target_arch))
+    else:
+        print("      env GOOS={} GOARCH={}".format(target_os, target_arch))
+
+    cmd = ["wails", "build", "-clean", "-s", "-platform",
+           f"{target_os}/{target_arch}", "-o", source_name]
+    if target_os == "linux":
+        cmd += ["-tags", "webkit2_41"]
+    cmd += ["-ldflags", f"-X main.appVersion={version}"]
+
+    if not dry_run:
+        wails_version = toolchain.expected_wails_version()
+        need_tool("wails", "go install github.com/wailsapp/wails/v2/cmd/wails@v" +
+                  wails_version)
+        validate_toolchain("go", module="app")
+        validate_toolchain("wails", binary="wails")
+        paths.ensure(paths.STAGE)
+    run(cmd, cwd=APP, env=env, dry_run=dry_run)
+    if dry_run:
+        return
+
+    src = os.path.join(APP, "build", "bin", source_name)
     if not os.path.isfile(src):
-        sys.exit("wails 没产出 app/build/bin/pwnbox.exe")
-    dst = os.path.join(paths.STAGE, "pwnbox.exe")
-    shutil.copy2(src, dst)
-    # 源码树里另存的那份 exe 也是历史遗留
-    stale = os.path.join(APP, "pwnbox.exe")
+        sys.exit(f"wails 没产出 app/build/bin/{source_name}")
+    shutil.copy2(src, out)
+    # 源码树里另存的那份 Windows exe 是历史遗留；只处理当前 source name。
+    stale = os.path.join(APP, source_name)
     if os.path.isfile(stale):
         os.remove(stale)
-        print("      已删 app/ 下的旧 exe 副本")
-    print(f"      {paths.human(os.path.getsize(dst))}")
+        print("      已删 app/ 下的旧 app 副本")
+    print(f"      {paths.human(os.path.getsize(out))}")
 
 
 # ---------- 打包 ----------
@@ -112,14 +349,19 @@ def build_release(version, from_version="", from_exe="", do_build=False, keep=Fa
     paths.ensure()
     snap_path = os.path.join(APP, "manifest_snapshot.json")
     snap_before = b""
+    host_os, host_arch = detect_host_platform()
     if do_build:
-        build_runtime()
-        build_app(version)
+        # release / make-release / make-installer 仍是 Windows amd64 兼容链；
+        # Linux/macOS 源码构建请分别使用 runtime/app 子命令或 build-linux.sh。
+        build_runtime(host_os, host_arch, "windows", "amd64")
+        build_app(version, host_os, host_arch, "windows", "amd64")
         if os.path.isfile(snap_path):
             snap_before = open(snap_path, "rb").read()
 
-    for name, where in (("pwnbox.exe", "python scripts/build.py app --version " + version),
-                        ("runtime_windows_amd64.exe", "python scripts/build.py runtime")):
+    release_app_name = app_artifact_name("windows", "amd64")
+    release_runtime_name = runtime_artifact_name("windows", "amd64")
+    for name, where in ((release_app_name, "python scripts/build.py app --version " + version),
+                        (release_runtime_name, "python scripts/build.py runtime")):
         if not os.path.isfile(os.path.join(paths.STAGE, name)):
             sys.exit(f"out/stage 缺 {name}，先跑：{where}")
 
@@ -135,7 +377,7 @@ def build_release(version, from_version="", from_exe="", do_build=False, keep=Fa
         snap_after = open(snap_path, "rb").read()
         if snap_after != snap_before:
             print("[app] 组件清单已变化，重编以嵌入新快照")
-            build_app(version)
+            build_app(version, host_os, host_arch, "windows", "amd64")
             run(cmd + ["--only", "app"])
 
     print("[installer] 单文件安装器")
@@ -305,14 +547,37 @@ def clean(all_out=False):
 
 # ---------- 入口 ----------
 
+def add_build_platform_options(parser):
+    parser.add_argument("--host", metavar="OS/ARCH",
+                        help="构建机平台，默认自动检测；例如 linux/amd64")
+    parser.add_argument("--host-os", "--gohostos", dest="host_os", metavar="OS",
+                        help="构建机 OS（windows/linux/darwin）")
+    parser.add_argument("--host-arch", "--gohostarch", dest="host_arch", metavar="ARCH",
+                        help="构建机架构（amd64/arm64）")
+    parser.add_argument("--target", "--platform", dest="target", metavar="OS/ARCH",
+                        help="目标平台，例如 linux/arm64")
+    parser.add_argument("--target-os", "--goos", dest="target_os", metavar="OS",
+                        help="目标 OS（windows/linux/darwin）")
+    parser.add_argument("--target-arch", "--goarch", dest="target_arch", metavar="ARCH",
+                        help="目标架构（amd64/arm64）")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="pwnbox 构建入口：产物统一在 out/")
+    ap = argparse.ArgumentParser(
+        description="pwnbox 构建入口：产物统一在 out/stage 等平台目录",
+        epilog=("runtime/app 可用 --host OS/ARCH 与 --target OS/ARCH；"
+                "Linux app + runtime 使用 scripts/build-linux.sh VERSION --arch amd64|arm64"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("runtime", help="编 runtime 到 out/stage")
+    p = sub.add_parser("runtime", help="按 host/target 编 runtime 到 out/stage")
+    add_build_platform_options(p)
+    p.add_argument("--dry-run", action="store_true", help="只打印命令，不调用 Go/写产物")
 
-    p = sub.add_parser("app", help="编桌面端到 out/stage")
+    p = sub.add_parser("app", help="按 host/target 编桌面端到 out/stage")
     p.add_argument("--version", required=True)
+    add_build_platform_options(p)
+    p.add_argument("--dry-run", action="store_true", help="只打印命令，不调用 Wails/写产物")
 
     p = sub.add_parser("release", help="组件 + 安装器 + 校验清单")
     p.add_argument("version")
@@ -339,22 +604,29 @@ def main():
 
     args = ap.parse_args()
 
-    if args.cmd == "runtime":
-        build_runtime()
-    elif args.cmd == "app":
-        build_app(args.version)
-    elif args.cmd == "release":
-        build_release(args.version, args.from_version, args.from_exe, args.build, args.keep)
-    elif args.cmd == "bundle":
-        build_bundle(args.version, args.offline, args.no_image)
-    elif args.cmd == "publish":
-        publish(args.version, args.dry_run, args.with_offline)
-    elif args.cmd == "migrate":
-        migrate()
-    elif args.cmd == "status":
-        status()
-    elif args.cmd == "clean":
-        clean(args.all)
+    try:
+        if args.cmd == "runtime":
+            host_os, host_arch, target_os, target_arch = resolve_platform_args(args)
+            build_runtime(host_os, host_arch, target_os, target_arch,
+                          dry_run=args.dry_run)
+        elif args.cmd == "app":
+            host_os, host_arch, target_os, target_arch = resolve_platform_args(args)
+            build_app(args.version, host_os, host_arch, target_os, target_arch,
+                      dry_run=args.dry_run)
+        elif args.cmd == "release":
+            build_release(args.version, args.from_version, args.from_exe, args.build, args.keep)
+        elif args.cmd == "bundle":
+            build_bundle(args.version, args.offline, args.no_image)
+        elif args.cmd == "publish":
+            publish(args.version, args.dry_run, args.with_offline)
+        elif args.cmd == "migrate":
+            migrate()
+        elif args.cmd == "status":
+            status()
+        elif args.cmd == "clean":
+            clean(args.all)
+    except ValueError as exc:
+        ap.error(str(exc))
 
 
 if __name__ == "__main__":
