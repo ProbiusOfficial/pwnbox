@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"testing"
 	"time"
 )
@@ -42,7 +43,10 @@ func zipOf(t *testing.T, files map[string][]byte) []byte {
 
 func TestSafeJoinBlocksTraversal(t *testing.T) {
 	base := t.TempDir()
-	bad := []string{"../evil.exe", "..\\evil.exe", "/etc/passwd", "a/../../evil", ""}
+	bad := []string{
+		"../evil.exe", "..\\evil.exe", "/etc/passwd", "a/../../evil", "",
+		`C:\Windows\evil.exe`, "https://example.invalid/evil", "file:stream", "bad\x00name",
+	}
 	for _, p := range bad {
 		if got := safeJoin(base, p); got != "" {
 			t.Errorf("safeJoin(%q) 应当被拒绝，实际 %q", p, got)
@@ -57,6 +61,78 @@ func TestSafeJoinBlocksTraversal(t *testing.T) {
 		if got := safeJoin(base, in); got != want {
 			t.Errorf("safeJoin(%q)=%q，期望 %q", in, got, want)
 		}
+	}
+}
+
+func differentComponentOS() string {
+	if goruntime.GOOS == "windows" {
+		return "linux"
+	}
+	return "windows"
+}
+
+func TestManifestComponentSelectsPlatformVariant(t *testing.T) {
+	m := &ManifestV3{Components: []ManifestComponent{
+		{ID: "runtime", Version: "legacy"},
+		{ID: "runtime", Version: "windows", Platforms: []string{"windows-amd64"}},
+		{ID: "runtime", Version: "mac", Platforms: []string{"darwin-*"}},
+		{ID: "runtime", Version: "linux", Platforms: []string{"linux-amd64"}},
+		{ID: "runtime", Version: "fallback", Platforms: []string{"*"}},
+	}}
+	for _, tc := range []struct {
+		goos, goarch, want string
+	}{
+		{"windows", "amd64", "windows"},
+		{"darwin", "arm64", "mac"},
+		{"linux", "amd64", "linux"},
+		{"freebsd", "amd64", "fallback"},
+	} {
+		t.Run(tc.goos+"-"+tc.goarch, func(t *testing.T) {
+			got := m.componentForPlatform("runtime", tc.goos, tc.goarch)
+			if got == nil || got.Version != tc.want {
+				t.Fatalf("选中的组件 = %+v，期望版本 %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestManifestJSONPlatformFields(t *testing.T) {
+	raw := []byte(`{"schema":3,"components":[{"id":"qemu","version":"1","platforms":["darwin-*","linux-amd64"],"provider":"system","installHint":"install QEMU"}]}`)
+	var m ManifestV3
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("带平台字段的 schema 3 清单应向后兼容解析：%v", err)
+	}
+	if len(m.Components) != 1 || len(m.Components[0].Platforms) != 2 ||
+		m.Components[0].Provider != "system" || m.Components[0].InstallHint != "install QEMU" {
+		t.Fatalf("平台字段解析不完整：%+v", m.Components)
+	}
+	if got := m.componentForPlatform("qemu", "darwin", "arm64"); got == nil {
+		t.Fatal("darwin-* 平台条目应可匹配")
+	}
+}
+
+func TestManifestLegacyPlatformSemantics(t *testing.T) {
+	legacyRuntime := &ManifestComponent{ID: "runtime"}
+	if !componentMatchesPlatform(legacyRuntime, "windows", "amd64") {
+		t.Fatal("无字段 runtime 应保持 legacy Windows/amd64 语义")
+	}
+	if componentMatchesPlatform(legacyRuntime, "windows", "arm64") ||
+		componentMatchesPlatform(legacyRuntime, "darwin", "arm64") {
+		t.Fatal("无字段 runtime 不应扩张到其他平台/架构")
+	}
+	for _, id := range []string{"kernel", "image"} {
+		shared := &ManifestComponent{ID: id}
+		if !componentMatchesPlatform(shared, "linux", "arm64") {
+			t.Fatalf("无字段 %s 应继续作为主机无关的共享资产", id)
+		}
+	}
+	emptyPlatforms := &ManifestComponent{ID: "runtime", Platforms: []string{}}
+	if componentMatchesPlatform(emptyPlatforms, "windows", "amd64") {
+		t.Fatal("显式空 platforms 不应回退成 legacy 清单")
+	}
+	platform := &ManifestComponent{ID: "runtime", Platforms: []string{"darwin-arm64"}}
+	if !componentMatchesPlatform(platform, "darwin", "arm64") {
+		t.Fatal("canonical darwin/arm64 平台应匹配")
 	}
 }
 
@@ -95,8 +171,48 @@ func newReleaseServer(t *testing.T, m ManifestV3, assets map[string][]byte) *htt
 	return httptest.NewServer(mux)
 }
 
+func TestFetchComponentSelectsCurrentPlatformAsset(t *testing.T) {
+	installRoot, dataRoot := t.TempDir(), t.TempDir()
+	restore := componentRoots
+	componentRoots = func() (string, string) { return installRoot, dataRoot }
+	defer func() { componentRoots = restore }()
+
+	payload := []byte("current-platform-plugin")
+	blob := zipOf(t, map[string][]byte{"plugins/current.bin": payload})
+	wrong := zipOf(t, map[string][]byte{"plugins/wrong.bin": []byte("wrong")})
+	m := ManifestV3{
+		Schema: 3,
+		App:    ManifestApp{Version: "9.9.9", Asset: appExeName(), Size: 1, Sha256: sum([]byte("x"))},
+		Components: []ManifestComponent{
+			{ID: "plugin", Version: "wrong", Platforms: []string{differentComponentOS() + "-" + goruntime.GOARCH},
+				Asset: "wrong.zip", Size: int64(len(wrong)), Sha256: sum(wrong), Kind: "zip", Target: "data",
+				Files: []ManifestFile{{Path: "plugins/wrong.bin", Size: 5, Sha256: sum([]byte("wrong"))}}},
+			{ID: "plugin", Version: "current", Platforms: []string{goruntime.GOOS + "-" + goruntime.GOARCH},
+				Asset: "current.zip", Size: int64(len(blob)), Sha256: sum(blob), Kind: "zip", Target: "data",
+				Files: []ManifestFile{{Path: "plugins/current.bin", Size: int64(len(payload)), Sha256: sum(payload)}}},
+		},
+	}
+	srv := newReleaseServer(t, m, map[string][]byte{"wrong.zip": wrong, "current.zip": blob})
+	defer srv.Close()
+	t.Setenv("PWNBOX_UPDATE_URL", srv.URL+"/manifest.json")
+
+	if err := (&App{}).FetchComponent("plugin"); err != nil {
+		t.Fatalf("FetchComponent: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dataRoot, "plugins", "current.bin"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("当前平台组件未正确安装：%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataRoot, "plugins", "wrong.bin")); !os.IsNotExist(err) {
+		t.Fatalf("错误平台资产也被安装，stat err=%v", err)
+	}
+}
+
 // 走差分补丁：只下补丁，用本机旧 exe 还原。
 func TestApplyUpdateDelta(t *testing.T) {
+	if goruntime.GOOS == "darwin" {
+		t.Skip("macOS 更新通道使用整包替换，update.go 不使用 bsdiff")
+	}
 	dir := t.TempDir()
 	oldExe, err := os.ReadFile("testdata/old.bin")
 	if err != nil {
@@ -194,15 +310,16 @@ func TestInstallZipComponent(t *testing.T) {
 
 	qemuExe := []byte("fake-qemu-binary")
 	cfg := []byte(`{"memory":2048}`)
+	qemuPath := filepath.ToSlash(filepath.Join("qemu", "bin", qemuBinaryName()))
 	blob := zipOf(t, map[string][]byte{
-		"qemu/bin/qemu-system-x86_64.exe": qemuExe,
-		"qemu/etc/cfg.json":               cfg,
+		qemuPath:            qemuExe,
+		"qemu/etc/cfg.json": cfg,
 	})
 	comp := ManifestComponent{
 		ID: "qemu", Version: "8.2.0-r1", Kind: "zip", Target: "data",
 		Asset: "qemu.zip", Size: int64(len(blob)), Sha256: sum(blob),
 		Files: []ManifestFile{
-			{Path: "qemu/bin/qemu-system-x86_64.exe", Size: int64(len(qemuExe)), Sha256: sum(qemuExe)},
+			{Path: qemuPath, Size: int64(len(qemuExe)), Sha256: sum(qemuExe)},
 			{Path: "qemu/etc/cfg.json", Size: int64(len(cfg)), Sha256: sum(cfg)},
 		},
 	}
@@ -213,12 +330,23 @@ func TestInstallZipComponent(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	legacy := filepath.Join(dataRoot, "qemu", "share", "qemu", "bios.bin")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("duplicate"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	a := &App{}
 	if err := a.installComponent(&comp, assetPath); err != nil {
 		t.Fatalf("installComponent: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(dataRoot, "qemu", "bin", "qemu-system-x86_64.exe")); err != nil || !bytes.Equal(got, qemuExe) {
+	if got, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(qemuPath))); err != nil || !bytes.Equal(got, qemuExe) {
 		t.Fatalf("qemu 文件未落地：%v", err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("旧版重复固件目录未清理：%v", err)
 	}
 	rec := loadComponentState().Components["qemu"]
 	if rec.Version != "8.2.0-r1" {

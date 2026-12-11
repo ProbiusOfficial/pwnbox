@@ -11,7 +11,7 @@ Wails v2 桌面壳，负责界面、终端、文件树、编辑器，以及与�
 wails dev                        # 热重载；也能在浏览器开 http://localhost:34115
 wails build -s -o pwnbox.exe     # Windows（-s 跳过前端构建）
 wails build -s -tags webkit2_41 -o pwnbox  # Linux（需 gtk3 + webkit2gtk-4.1）
-go build -tags "desktop,production,webkit2_41" -o build/bin/pwnbox .  # Linux 免 Wails CLI 构建
+go build -mod=readonly -buildvcs=false -tags "desktop,production,webkit2_41" -o build/bin/pwnbox .  # Linux 免 Wails CLI 构建
 # macOS：在仓库根目录执行 scripts/build-macos.sh [版本号]（.app + 内置 runtime + ad-hoc 签名）
 ```
 

@@ -258,8 +258,6 @@ func (a *App) RunUninstaller(dataDir string) error {
 	return nil
 }
 
-func (a *App) AppVersion() string { return appVersion }
-
 func handleUninstallArgs(args []string) (bool, int) { return false, 0 }
 
 // resolveUninstallTarget 决定要删除的对象：

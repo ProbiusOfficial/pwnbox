@@ -1966,17 +1966,30 @@ $('#setRaw').textContent = '未开放';
 function renderUpdate(st) {
   $('#updCurrent').textContent = st.current || '—';
   $('#updLatest').textContent = st.latest || '未知';
+  const mode = st.updateMode || (st.canAutoUpdate ? 'in-place' : 'manual');
+  const apply = $('#updApply');
+  apply.dataset.mode = mode;
   if (!st.hasUpdate) {
     $('#updSize').textContent = '—';
-    $('#updApply').hidden = true;
+    apply.hidden = true;
     $('#updHint').textContent = st.note || '已是最新版本';
     return;
   }
   $('#updSize').textContent = `${fmtBytes(st.downloadSize)}${st.patchAsset ? ' · 差分补丁' : ' · 完整程序'}`;
-  $('#updHint').textContent = st.components
-    ? `程序更新后再装 ${st.components} 个落后组件（见下方列表），镜像与虚拟机体不在程序更新里。`
-    : '只替换程序本体，镜像与虚拟机体不受影响。';
-  $('#updApply').hidden = false;
+  if (mode === 'in-place') {
+    $('#updHint').textContent = st.components
+      ? `程序更新后再装 ${st.components} 个落后组件（见下方列表），镜像与虚拟机体不在程序更新里。`
+      : '只替换程序本体，镜像与虚拟机体不受影响。';
+    apply.textContent = '下载并安装';
+    apply.hidden = false;
+  } else if (mode === 'manual') {
+    $('#updHint').textContent = st.note || '当前平台需要下载完整应用包并手动安装。';
+    apply.textContent = '下载安装包';
+    apply.hidden = false;
+  } else {
+    $('#updHint').textContent = st.note || '当前平台暂不支持应用内更新，请手动下载。';
+    apply.hidden = true;
+  }
 }
 
 async function checkUpdate(quiet) {
@@ -2130,15 +2143,18 @@ $('#updManual').addEventListener('click', () => {
 $('#updApply').addEventListener('click', async () => {
   const btn = $('#updApply');
   if (btn.disabled) return;
+  const manual = btn.dataset.mode === 'manual';
   const ok = await askConfirm({
-    title: '下载并安装更新',
-    message: '更新完成后应用会自动重启，当前终端会话会中断（容器内的文件不受影响）。',
-    okText: '开始更新',
+    title: manual ? '下载应用安装包' : '下载并安装更新',
+    message: manual
+      ? '下载并校验完成后会保存到 Downloads 或用户配置目录，请按提示手动替换。'
+      : '更新完成后应用会自动重启，当前终端会话会中断（容器内的文件不受影响）。',
+    okText: manual ? '开始下载' : '开始更新',
   });
   if (!ok) return;
 
   btn.disabled = true;
-  btn.textContent = '更新中…';
+  btn.textContent = manual ? '下载中…' : '更新中…';
   $('#updCheck').disabled = true;
   $('#updBar').hidden = false;
   $('#updFill').style.width = '0%';
@@ -2146,7 +2162,8 @@ $('#updApply').addEventListener('click', async () => {
   $('#updText').textContent = '准备…';
 
   try {
-    await api.ApplyUpdate();   // 成功会重启进程，走不到这一行
+    await api.ApplyUpdate();
+    if (manual) toast('安装包已下载并校验，请按提示手动替换', 'ok');
   } catch (err) {
     const msg = (err && err.message) || String(err);
     $('#updFill').style.width = '100%';
@@ -2155,7 +2172,7 @@ $('#updApply').addEventListener('click', async () => {
     toast(msg, 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = '下载并安装';
+    btn.textContent = manual ? '下载安装包' : '下载并安装';
     $('#updCheck').disabled = false;
   }
 });
@@ -2940,16 +2957,22 @@ const COMP_LABEL = {
 function compRow(c) {
   const meta = COMP_LABEL[c.id] || { name: c.id, note: '' };
   const stateText = { ok: '已就绪', missing: '未安装', outdated: '可升级', unknown: '未知' }[c.state] || c.state;
-  // 状态与详情重复时只留一行，避免"已就绪 / 已就绪"
-  // 状态、明细、体积全部收进副标题：右侧只留按钮，各行右边缘才能对齐
   const base = c.detail && c.detail !== stateText ? c.detail : meta.note;
   const detail = [stateText, base, c.size ? fmtBytes(c.size) : ''].filter(Boolean).join(' · ');
   const action = c.state === 'ok' ? '重装' : (c.state === 'outdated' ? '升级' : '下载');
-  return `<div class="comp-row" data-id="${esc(c.id)}" data-state="${esc(c.state)}">
+  const kind = c.action || 'download';
+  let actions = '';
+  if (kind === 'download') {
+    actions = `<button class="btn sm ghost comp-import" data-import="${esc(c.id)}" type="button" title="从本地文件安装（网不好时用）">导入</button>
+      <button class="btn sm comp-fetch" data-comp="${esc(c.id)}" type="button">${action}</button>`;
+  } else if (kind === 'system' || kind === 'bundled') {
+    const label = kind === 'system' ? '检查系统组件' : '检查随包组件';
+    actions = `<button class="btn sm comp-fetch" data-comp="${esc(c.id)}" type="button" title="${esc(c.detail || label)}">${label}</button>`;
+  }
+  return `<div class="comp-row" data-id="${esc(c.id)}" data-state="${esc(c.state)}" data-action="${esc(kind)}">
       <span class="comp-dot"></span>
       <span class="comp-name"><b>${esc(meta.name)}</b><i>${esc(detail)}</i></span>
-      <button class="btn sm ghost comp-import" data-import="${esc(c.id)}" type="button" title="从本地文件安装（网不好时用）">导入</button>
-      <button class="btn sm comp-fetch" data-comp="${esc(c.id)}" type="button">${action}</button>
+      ${actions}
     </div>`;
 }
 

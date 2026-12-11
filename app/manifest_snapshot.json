@@ -1,1528 +1,2249 @@
 {
-  "schema": 3,
-  "components": [
-    {
-      "id": "runtime",
-      "version": "1.0.1",
-      "tier": 1,
-      "required": true,
-      "asset": "pwnbox-runtime-1.0.1-win64.zip",
-      "size": 16987546,
-      "sha256": "4f6ad382d7906da9f0252ea9d2bf1de1521de38aecca26ba30a0538cf07180b5",
-      "kind": "zip",
-      "target": "install",
-      "files": [
-        {
-          "path": "runtime_windows_amd64.exe",
-          "size": 26747392,
-          "sha256": "779f15c57d4d73fc8faa66f5554ac078b382ef39850593a582f8be8233cb3594"
-        }
-      ]
-    },
-    {
-      "id": "qemu",
-      "version": "8.2.0-r1",
-      "tier": 2,
-      "required": true,
-      "asset": "pwnbox-qemu-8.2.0-r1-win64.zip",
-      "size": 65786146,
-      "sha256": "ff48d7e710ebc71d7e9eb32e476d72f27aab56b309cedfbd9388ce5d214211d6",
-      "kind": "zip",
-      "target": "data",
-      "files": [
-        {
-          "path": "qemu/bin/SDL2.dll",
-          "size": 2403231,
-          "sha256": "1c7498cde9a97322718bedbb790f42783b5dadfb3dcee8bf8b1aa2199c6a3d28"
-        },
-        {
-          "path": "qemu/bin/SDL2_image.dll",
-          "size": 134689,
-          "sha256": "3f22038ac94ede8495106bce5120cea8f027ee8161319b66a7f32c9ecd36c918"
-        },
-        {
-          "path": "qemu/bin/brlapi-0.8.dll",
-          "size": 115200,
-          "sha256": "de4dcc2ed566e5f900eac322007a55a39cc51a5e157211df5e4f366e095b965a"
-        },
-        {
-          "path": "qemu/bin/libLerc.dll",
-          "size": 761261,
-          "sha256": "4ab688c7c5c4afdfee0f519f942759137067a7876a1c1bb825ee575b0a5760b1"
-        },
-        {
-          "path": "qemu/bin/libSvtAv1Enc-3.dll",
-          "size": 7934578,
-          "sha256": "7cb4f0bdc9cfba105e0583277b00dc8024c5b22970ae7d87c04eab6bc76ff9b8"
-        },
-        {
-          "path": "qemu/bin/libaom.dll",
-          "size": 9629635,
-          "sha256": "c79fb06cc7e3cd414941de2d36cc4b80169947f9fbf75894ad13c286df624297"
-        },
-        {
-          "path": "qemu/bin/libatk-1.0-0.dll",
-          "size": 160724,
-          "sha256": "71e4fb74b2ad65b0dd759042ddcfcc3513b17c3a6d36158e704ad38e7b75b54f"
-        },
-        {
-          "path": "qemu/bin/libavif-16.dll",
-          "size": 297522,
-          "sha256": "993551b57e63f1d465b060ba3e2721393d1db583de3ab04a46cd943c6a912c0e"
-        },
-        {
-          "path": "qemu/bin/libbrotlicommon.dll",
-          "size": 143429,
-          "sha256": "276a12fc7249af3fdd604609d4a46386082f760324afbd83008f72edf304880a"
-        },
-        {
-          "path": "qemu/bin/libbrotlidec.dll",
-          "size": 60413,
-          "sha256": "368fa8da7478a441e07ff1c6ab2d20adc8e16b2dfe4dc9231c51f600e914ed92"
-        },
-        {
-          "path": "qemu/bin/libbrotlienc.dll",
-          "size": 756620,
-          "sha256": "505730ac0a25745bb822205d1e8f40205b99f2b97899a8582f393b57b1a6ae81"
-        },
-        {
-          "path": "qemu/bin/libbz2-1.dll",
-          "size": 100964,
-          "sha256": "b79cd3a7102e359ef6324e98966a67939e58ec2b651ae2847cae84a4dfa453f7"
-        },
-        {
-          "path": "qemu/bin/libcacard-0.dll",
-          "size": 103573,
-          "sha256": "7822f3beeb6c4eb7055085eab7ef18a612c9c316230f1bff05e8fe6ea8307279"
-        },
-        {
-          "path": "qemu/bin/libcairo-2.dll",
-          "size": 1247676,
-          "sha256": "d7ff0c9c2d524b6832f73d743aa36f7d00fbbdf596601862537af2ce6fd3c1fa"
-        },
-        {
-          "path": "qemu/bin/libcairo-gobject-2.dll",
-          "size": 35747,
-          "sha256": "ee69432ec3b5850877a62b8ccecac06b121e93f111c74c4628d6e49d3740f06e"
-        },
-        {
-          "path": "qemu/bin/libcapstone.dll",
-          "size": 7938727,
-          "sha256": "3b1f90527301e889ab164d60286db5837bb1028644e4151ff17cc5efa18df57f"
-        },
-        {
-          "path": "qemu/bin/libcrypto-3-x64.dll",
-          "size": 5793378,
-          "sha256": "60904c0255240c0e1fdb054375ddeeddd4b58e22bbd4197584d23dea560993c1"
-        },
-        {
-          "path": "qemu/bin/libcurl-4.dll",
-          "size": 1057900,
-          "sha256": "6c81f461ba0e141861767e19ea4934e8c91c36ff5e7983a7d5a5031f2369452f"
-        },
-        {
-          "path": "qemu/bin/libdatrie-1.dll",
-          "size": 34386,
-          "sha256": "f760aef8a31b7c3670484ca4eabab1ab8e95c14052167e191463f6371c3f0850"
-        },
-        {
-          "path": "qemu/bin/libdav1d-7.dll",
-          "size": 1842208,
-          "sha256": "df1875476b4be061511352c4a61333b63c703adac7ff2c980d2240ea986157cd"
-        },
-        {
-          "path": "qemu/bin/libdb-6.2.dll",
-          "size": 1534932,
-          "sha256": "4035b713d0b127c87a6f369950fe9fde052f042438e5a7cf53df0959a8349c90"
-        },
-        {
-          "path": "qemu/bin/libdeflate.dll",
-          "size": 99228,
-          "sha256": "d8029a5604bba71ff37f487e7a61f16e7b5c32113f941ccd43c9b4e955ee697e"
-        },
-        {
-          "path": "qemu/bin/libepoxy-0.dll",
-          "size": 1771389,
-          "sha256": "8e7d48294d79eb5b1f44cd7c2a637239d8ddcdabaedea12bf9fb7ca919d1a37a"
-        },
-        {
-          "path": "qemu/bin/libexpat-1.dll",
-          "size": 193579,
-          "sha256": "fa6b1cc24bdc46d787579493ddb50c34f8cb6c50a874ed537e2fb705bc53b3b5"
-        },
-        {
-          "path": "qemu/bin/libfdt-1.dll",
-          "size": 42009,
-          "sha256": "4f1647c82ffb262c5c28dd7f3e91a550a5ff8ec142677534b75735452447b051"
-        },
-        {
-          "path": "qemu/bin/libffi-8.dll",
-          "size": 35245,
-          "sha256": "99e4b68e06f6cd0fef759ff5137bd1ec8fa83364702e91a8feaacf60899f95a5"
-        },
-        {
-          "path": "qemu/bin/libfontconfig-1.dll",
-          "size": 345383,
-          "sha256": "a8e329886184dc33f55082d29f18a33e244c1b0377bd069d9542b66a01221724"
-        },
-        {
-          "path": "qemu/bin/libfreetype-6.dll",
-          "size": 787954,
-          "sha256": "67434ed595661d1029850d52578c3068d8d23bfdb4c73c300a446dbac7b1e151"
-        },
-        {
-          "path": "qemu/bin/libfribidi-0.dll",
-          "size": 156403,
-          "sha256": "84930fd86a3b46b62794a3bbaff21fbbaeaade5ff7cdc70be7f717ad29af87ed"
-        },
-        {
-          "path": "qemu/bin/libgcc_s_seh-1.dll",
-          "size": 150196,
-          "sha256": "2de4355648441db0230a9aba1a149fc829b094f83c14c37ea3f775356d33d8b1"
-        },
-        {
-          "path": "qemu/bin/libgdk-3-0.dll",
-          "size": 1384322,
-          "sha256": "43c108554be07c6fcefbfbb3742f272c0057df68f7323e39d0b9d90ffa8ced35"
-        },
-        {
-          "path": "qemu/bin/libgdk_pixbuf-2.0-0.dll",
-          "size": 353512,
-          "sha256": "a036964635aef7f4c084e428cadcd7aa0151c72dbde2d0b2a420350f3c124f8c"
-        },
-        {
-          "path": "qemu/bin/libgio-2.0-0.dll",
-          "size": 1861924,
-          "sha256": "c59d23f01b544e114b5d99a9a1bf2739ca75e570bc562f72badfe997a6c05298"
-        },
-        {
-          "path": "qemu/bin/libglib-2.0-0.dll",
-          "size": 1547062,
-          "sha256": "8464f89ab26f86b824dab013a59cb53eb89d5429514189fcb10a4b71ee42cd3d"
-        },
-        {
-          "path": "qemu/bin/libgmodule-2.0-0.dll",
-          "size": 26344,
-          "sha256": "3e0e2efc7861b9380062ce40a9947195f62639cb2603465e3732029bd28a334b"
-        },
-        {
-          "path": "qemu/bin/libgmp-10.dll",
-          "size": 679747,
-          "sha256": "37248cda33845e7c5c35a574e57da762dd0a8268f0270d179f30a33746809681"
-        },
-        {
-          "path": "qemu/bin/libgnutls-30.dll",
-          "size": 2196690,
-          "sha256": "ebd0e40937e03f97ee59edb72f3865c4f178ce84184fedeb31bd5aa772c23325"
-        },
-        {
-          "path": "qemu/bin/libgobject-2.0-0.dll",
-          "size": 357330,
-          "sha256": "8eda8fb20645fdd3eb457fd0de9ded44d4c04404f054810eab0b4cd23b3c0af3"
-        },
-        {
-          "path": "qemu/bin/libgraphite2.dll",
-          "size": 152538,
-          "sha256": "f927efecd958f0e54a24ae297f86cd6aed05e7fc20e5da0882050ab9ec464395"
-        },
-        {
-          "path": "qemu/bin/libgstapp-1.0-0.dll",
-          "size": 89625,
-          "sha256": "82bb0829e892cd8f051ca86835fd2c8d59f866c92ab27db04cdf7263b2a33749"
-        },
-        {
-          "path": "qemu/bin/libgstbase-1.0-0.dll",
-          "size": 538134,
-          "sha256": "3b9717aa033ce14b3868f35b2e9c6f6f1556ebabcf0a2f37b4f95d0064bbc05d"
-        },
-        {
-          "path": "qemu/bin/libgstreamer-1.0-0.dll",
-          "size": 1416591,
-          "sha256": "ee61a75b46fe92149c288cfc0ac1685c87c97f2d03804cfda97c0fb3fd198b69"
-        },
-        {
-          "path": "qemu/bin/libgtk-3-0.dll",
-          "size": 7161918,
-          "sha256": "65a38894ea2f2cf4cf16ba6085b1b81ec362ac169b0d4cf083ac460d8fd68e1e"
-        },
-        {
-          "path": "qemu/bin/libharfbuzz-0.dll",
-          "size": 1517492,
-          "sha256": "cf2772d77bb21ea6195fdff8b5e5ce7b9686c12f3e97e12f531e18e038e74ac0"
-        },
-        {
-          "path": "qemu/bin/libhogweed-6.dll",
-          "size": 284313,
-          "sha256": "cc3a8a5ecbc172aba4ad72423979ca115c1ef8e21ba3fa2afc9e5e7e5b785b8e"
-        },
-        {
-          "path": "qemu/bin/libhwy.dll",
-          "size": 86253,
-          "sha256": "fb10f94d66cb593ee9c035907baae24eb0e491b57bf6d1ca34909e76551a37df"
-        },
-        {
-          "path": "qemu/bin/libiconv-2.dll",
-          "size": 1136529,
-          "sha256": "ff31fa811f9c07cc7fdaa68c9e8bca3a7b4fdf6e0a079a58175ea58ba139c7ae"
-        },
-        {
-          "path": "qemu/bin/libidn2-0.dll",
-          "size": 246620,
-          "sha256": "250c5f755d35a56189c7d557f1ea3b2827f26ff83c563df8a6cedb0114777fc0"
-        },
-        {
-          "path": "qemu/bin/libintl-8.dll",
-          "size": 301688,
-          "sha256": "17bdd3de3329156e032949abcf3f0f9163febd0fb9299864b7eff7f31e7c15d4"
-        },
-        {
-          "path": "qemu/bin/libjack64.dll",
-          "size": 312445,
-          "sha256": "d210183c128c651127d33a74e3570dd8dbe34e0beafc724a94faa3d05e95980f"
-        },
-        {
-          "path": "qemu/bin/libjbig-0.dll",
-          "size": 62083,
-          "sha256": "275a827ba6839d47cfdbe059db1b1b403a92ff26e2b76a29362915487868bef2"
-        },
-        {
-          "path": "qemu/bin/libjpeg-8.dll",
-          "size": 927658,
-          "sha256": "c8dfc5947e06651766d8c1be0c20532bf47d9699f01b57dbc13d1441d6f75c14"
-        },
-        {
-          "path": "qemu/bin/libjxl.dll",
-          "size": 4584621,
-          "sha256": "b03d4014b1b7d17c8260ba9e2c862dd394e4970faf49ce2b5e43bb54c081c934"
-        },
-        {
-          "path": "qemu/bin/libjxl_cms.dll",
-          "size": 135884,
-          "sha256": "153787ce041efaa411c8de8db5ebf16f466e2014c154b1a8d5ab26eddbd552b6"
-        },
-        {
-          "path": "qemu/bin/liblcms2-2.dll",
-          "size": 444409,
-          "sha256": "f0baf038c96338e3a7cc75c9fcaca9d10a09c25ae8166ebcc63489fb90022a0e"
-        },
-        {
-          "path": "qemu/bin/liblz4.dll",
-          "size": 158649,
-          "sha256": "35f917274bca8f19677ba66f1b3cc3c83568c3249fc43215fc16e76439c8e856"
-        },
-        {
-          "path": "qemu/bin/liblzma-5.dll",
-          "size": 188764,
-          "sha256": "9b5d2cdcdb2bf2f89b44166ba115276b2dcd7a3349692e46f922578eaa4d6a03"
-        },
-        {
-          "path": "qemu/bin/liblzo2-2.dll",
-          "size": 140417,
-          "sha256": "740e21f9efc3ee270f0823d83722bf044ece12229de061e370ce96c042ab8c40"
-        },
-        {
-          "path": "qemu/bin/libncursesw6.dll",
-          "size": 537666,
-          "sha256": "ef780036ce634ec900a070fad3e17fdd6a1350424d82e67490be42238b37dc92"
-        },
-        {
-          "path": "qemu/bin/libnettle-8.dll",
-          "size": 345008,
-          "sha256": "0dad1e4809abe704b2cf57fc32b494b35da2ac35d1c478a78d150cd40f1a41fc"
-        },
-        {
-          "path": "qemu/bin/libnfs-14.dll",
-          "size": 326740,
-          "sha256": "dfee7a47d455c983d874a15f1596c199b7ff00ccaf80087620a4eb85a556fe41"
-        },
-        {
-          "path": "qemu/bin/libnspr4.dll",
-          "size": 323716,
-          "sha256": "e1b72b998900a4cec7814281282fc17d2696af254ed50019deeee45e79b05ba3"
-        },
-        {
-          "path": "qemu/bin/libopus-0.dll",
-          "size": 440696,
-          "sha256": "bb712990d8da3488a03c81e26f5f2438d698dd877b730325a9fd64261a2ef4c6"
-        },
-        {
-          "path": "qemu/bin/liborc-0.4-0.dll",
-          "size": 446997,
-          "sha256": "987384f641d6e5f9b43c804ac1b24f4533a6a68a54cdf211c1011df9ad07ee85"
-        },
-        {
-          "path": "qemu/bin/libp11-kit-0.dll",
-          "size": 1435446,
-          "sha256": "f59bf47c701ca691e1ebb35f66ef16d3806fd1351e0df056e09c1a2270a1a934"
-        },
-        {
-          "path": "qemu/bin/libpango-1.0-0.dll",
-          "size": 424113,
-          "sha256": "0b80ec909e3e12d520049e9859f6f1a42d50e2c432b2d4084c0d19f4927200bb"
-        },
-        {
-          "path": "qemu/bin/libpangocairo-1.0-0.dll",
-          "size": 75326,
-          "sha256": "5290fc23070e3ca42524954b00a8a23353672b6fabf52ede5587b696bd0910ed"
-        },
-        {
-          "path": "qemu/bin/libpangoft2-1.0-0.dll",
-          "size": 110523,
-          "sha256": "a36d47688ed2e2e0908b218d6ae7d2671b3833524334032d6c0a3f4b775b1d44"
-        },
-        {
-          "path": "qemu/bin/libpangowin32-1.0-0.dll",
-          "size": 112033,
-          "sha256": "e84b9a68af1fa2e75fb33c7620e37c6e3ece1e0f62e9fa38bde844cae6125c52"
-        },
-        {
-          "path": "qemu/bin/libpcre2-8-0.dll",
-          "size": 706178,
-          "sha256": "424c48000f22ee1821637d2f917d3fbc739bb946328f964e30beb410fa8808f3"
-        },
-        {
-          "path": "qemu/bin/libpixman-1-0.dll",
-          "size": 741949,
-          "sha256": "1a630030a47b673ad3c4b8f04a81e07d566b44c24d4765c2b287de83f2606477"
-        },
-        {
-          "path": "qemu/bin/libplc4.dll",
-          "size": 25295,
-          "sha256": "6d5f4ab0f6da80ba3b8ca83d8d3dffeff1cbc505327c41c8b75d6f18f7b04e6d"
-        },
-        {
-          "path": "qemu/bin/libplds4.dll",
-          "size": 21550,
-          "sha256": "3eaede6dda066df4dc6c870e17651aa2dad84d7d06524c1ccdbc0967e95d448f"
-        },
-        {
-          "path": "qemu/bin/libpng16-16.dll",
-          "size": 259156,
-          "sha256": "f675b55a4d74bcbfb589b8a98487d370066b280da017bfe2a01adc6160a85641"
-        },
-        {
-          "path": "qemu/bin/libpsl-5.dll",
-          "size": 105304,
-          "sha256": "b31fc70eda598a39b65fe2736d815518db0652d641346f75eac40c2a0499b058"
-        },
-        {
-          "path": "qemu/bin/librav1e.dll",
-          "size": 3527680,
-          "sha256": "6fe18e4a040c471dc13bcea44ecd2c6a3c040971542c6b798627e4c787056acb"
-        },
-        {
-          "path": "qemu/bin/libsasl2-3.dll",
-          "size": 141875,
-          "sha256": "ee1aae8ef597a1aaff5ea109b5daa73d53fa2d2c80d2c8b9c261bad04db155ba"
-        },
-        {
-          "path": "qemu/bin/libsharpyuv-0.dll",
-          "size": 53757,
-          "sha256": "ab0c9f61dc69b6bcdff1011e215f8d5fd6e5096aba9be3386ab87f217fbbeffe"
-        },
-        {
-          "path": "qemu/bin/libslirp-0.dll",
-          "size": 212436,
-          "sha256": "d767e86b34ea548b93c2b2dcd047589ed7bc71f96aeb8ca6d6a3e33c5e91dac5"
-        },
-        {
-          "path": "qemu/bin/libsnappy.dll",
-          "size": 55237,
-          "sha256": "a0692c93212898f29d072d611184828ccaf7add78137fbe977a8504fcc278c21"
-        },
-        {
-          "path": "qemu/bin/libspice-server-1.dll",
-          "size": 1197827,
-          "sha256": "40ee182d4b0a7293105ed8d8450dff7eb89497f5550bd4752a6be267e533d0ba"
-        },
-        {
-          "path": "qemu/bin/libssh.dll",
-          "size": 543605,
-          "sha256": "b204a0447be77e5a54d28470c984d405314e11423f7945d90baf4bc1c4ab838f"
-        },
-        {
-          "path": "qemu/bin/libssh2-1.dll",
-          "size": 268670,
-          "sha256": "2a55bb82888f73f8745a9d85e1a62f5a643bff06ce177f1357023513f2a1c2e2"
-        },
-        {
-          "path": "qemu/bin/libssl-3-x64.dll",
-          "size": 1050289,
-          "sha256": "c5d4f9950d87cd54e9864e449984b54fa5868d9f07cdafeacc36f0cf790c7667"
-        },
-        {
-          "path": "qemu/bin/libssp-0.dll",
-          "size": 43432,
-          "sha256": "cf6037efa19fd9cbd59402741e201e325bb10f44aca16c56aeff8a7c188178d1"
-        },
-        {
-          "path": "qemu/bin/libstdc++-6.dll",
-          "size": 2461848,
-          "sha256": "428d22a8a4d25e39edad36851122701b3460c2bcf628884cdd2664530d2dd634"
-        },
-        {
-          "path": "qemu/bin/libsystre-0.dll",
-          "size": 14157,
-          "sha256": "374a69dd25b4dbce9e9099ea4aa1d94deccbe1369ffc5aefb09526241c442a65"
-        },
-        {
-          "path": "qemu/bin/libtasn1-6.dll",
-          "size": 111905,
-          "sha256": "e69598aaed5f4ae9fa6f3803831665296c8677e8f0cf865840fa28b88f2c093e"
-        },
-        {
-          "path": "qemu/bin/libthai-0.dll",
-          "size": 69739,
-          "sha256": "420e08cedaf9daaabcf8f6c92349d9dadb7b5ad9e4e79d1126bb2a55a7cdbe09"
-        },
-        {
-          "path": "qemu/bin/libtiff-6.dll",
-          "size": 600981,
-          "sha256": "33b46b399327b3bcd7cefb63ca4eff7c0696cdf30de37a7ad20d946261e7cdac"
-        },
-        {
-          "path": "qemu/bin/libtre-5.dll",
-          "size": 98563,
-          "sha256": "de0696cbb569d8afd25d8504ce4f69e41555a06c43ffe51ed07eaabef4528752"
-        },
-        {
-          "path": "qemu/bin/libunistring-5.dll",
-          "size": 2226615,
-          "sha256": "70813b4aaa82f8b0999d8c2fdd4c49c6d31035f17325f5f138f39f7273449adf"
-        },
-        {
-          "path": "qemu/bin/libusb-1.0.dll",
-          "size": 229358,
-          "sha256": "eddd25df84b078158f477dfce80b26500f91ecdb5af850581d2f5d09d6f21c26"
-        },
-        {
-          "path": "qemu/bin/libusbredirparser-1.dll",
-          "size": 66480,
-          "sha256": "085806c137047cc195608509b1fa935dfcfa633877b4780e6e23fb5e3e0a86cf"
-        },
-        {
-          "path": "qemu/bin/libvirglrenderer-1.dll",
-          "size": 874680,
-          "sha256": "b5e811189b0d7f0e61c800440fc98677fb4ad48ec30dc8aef58601169346d086"
-        },
-        {
-          "path": "qemu/bin/libwebp-7.dll",
-          "size": 749724,
-          "sha256": "c6c21a10f8cfe13270832e64640b82709e1d87b956b5f15af435a6c25acd6bbf"
-        },
-        {
-          "path": "qemu/bin/libwebpdemux-2.dll",
-          "size": 25726,
-          "sha256": "10fd43e1820a03dea175e3c4a7c96ba0463d41971f4ec75dbd375d10b585446a"
-        },
-        {
-          "path": "qemu/bin/libwinpthread-1.dll",
-          "size": 64403,
-          "sha256": "3eaccc6167049ce7c080e61834cf51797a5a972002dfe8b16218e13a3fff2e62"
-        },
-        {
-          "path": "qemu/bin/libyuv.dll",
-          "size": 1004593,
-          "sha256": "f77a9f75be1e798a68982519223acd142c21c89068849f1dfc6c3aea139d7b72"
-        },
-        {
-          "path": "qemu/bin/libzstd.dll",
-          "size": 1196744,
-          "sha256": "b13d4f30b93c96823473d742dda0075f7334cba03a40c33d8a7dc282e37b1500"
-        },
-        {
-          "path": "qemu/bin/nss3.dll",
-          "size": 1398931,
-          "sha256": "7be2a3be174603bf8c2c61b190c3b1bcfd5da3f7a609c5118ba1fb43a5830e9d"
-        },
-        {
-          "path": "qemu/bin/nssutil3.dll",
-          "size": 169084,
-          "sha256": "c834bc86f51e547037d10b055c49e294c83f2a68a5a008749c82630db39c495f"
-        },
-        {
-          "path": "qemu/bin/qemu-img.exe",
-          "size": 1909384,
-          "sha256": "049b58d912881811a8cdfc94108310fbbd0e5d7fd30c8145e96150d310d83afa"
-        },
-        {
-          "path": "qemu/bin/qemu-system-x86_64.exe",
-          "size": 24884360,
-          "sha256": "57448131c0fbaed74e059ab0f12b97d6ec278c0215330e585004102859a2be71"
-        },
-        {
-          "path": "qemu/bin/zlib1.dll",
-          "size": 120814,
-          "sha256": "cb7ab3788d10940df874acd97b1821bbb5ee4a91f3eec11982bb5bf7a3c96443"
-        },
-        {
-          "path": "qemu/share/QEMU,cgthree.bin",
-          "size": 850,
-          "sha256": "a99f3a06fdac5cf5d72bd0fd24647d897302c3ff8e918add65168185f8cbdf4d"
-        },
-        {
-          "path": "qemu/share/QEMU,tcx.bin",
-          "size": 1402,
-          "sha256": "92da99a770ab24f96c33c78382940cac8b25e88cb110634c1b32aa2d8cb852e7"
-        },
-        {
-          "path": "qemu/share/ast27x0_bootrom.bin",
-          "size": 16408,
-          "sha256": "b0b71ef2909f6dd063f8a073be3e504317916b171f72c5423526efd6e5155927"
-        },
-        {
-          "path": "qemu/share/bios-256k.bin",
-          "size": 262144,
-          "sha256": "ae6f6aa973aaccc143f57aa960fb035fd9de4daee4ad0cd713322f8c259e7650"
-        },
-        {
-          "path": "qemu/share/bios-microvm.bin",
-          "size": 131072,
-          "sha256": "d226177d125aaf1b91e507738f4e9a0ade9474169b211751f78be08008cb394c"
-        },
-        {
-          "path": "qemu/share/bios.bin",
-          "size": 131072,
-          "sha256": "3dfd946d0c03ab0e022f84f10c3eb5f1dd507761f73e7d8067511ba35a10f776"
-        },
-        {
-          "path": "qemu/share/edk2-i386-code.fd",
-          "size": 3653632,
-          "sha256": "c8161f6e8464778e13795297e87f5e83cf97c8987480eea1d80742f6c98c18a9"
-        },
-        {
-          "path": "qemu/share/edk2-i386-secure-code.fd",
-          "size": 3653632,
-          "sha256": "2c5e36fc70b391532ceff5bc9b410c6e0fb29b486906e91577f5818368b0ce78"
-        },
-        {
-          "path": "qemu/share/edk2-i386-vars.fd",
-          "size": 540672,
-          "sha256": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"
-        },
-        {
-          "path": "qemu/share/edk2-licenses.txt",
-          "size": 42903,
-          "sha256": "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c"
-        },
-        {
-          "path": "qemu/share/edk2-x86_64-code.fd",
-          "size": 3653632,
-          "sha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a"
-        },
-        {
-          "path": "qemu/share/edk2-x86_64-secure-code.fd",
-          "size": 3653632,
-          "sha256": "32807682a9e5c0e2d192ecb6077941d4be8bcfa6b9cd6e60830c3a9f48c0555a"
-        },
-        {
-          "path": "qemu/share/efi-e1000.rom",
-          "size": 159232,
-          "sha256": "f37222fcdf0481bfbaf7a16d9aaf740aeb41d3d24c187801eb6e9a628cec0fc8"
-        },
-        {
-          "path": "qemu/share/efi-e1000e.rom",
-          "size": 159232,
-          "sha256": "102c20348be2d0ebe45a77b076b31848182c2f7b4364775b6bc2ece6e97b4024"
-        },
-        {
-          "path": "qemu/share/efi-eepro100.rom",
-          "size": 159232,
-          "sha256": "2b5b55ba8afae7b5ef7116606babf60e6ceaa531c345d54542857cc3fbe3912e"
-        },
-        {
-          "path": "qemu/share/efi-ne2k_pci.rom",
-          "size": 157696,
-          "sha256": "9925e0a34547118110479d8fc4e01092a0a73e0a236416e9ff862655b46751f7"
-        },
-        {
-          "path": "qemu/share/efi-pcnet.rom",
-          "size": 157696,
-          "sha256": "71c494fde94efa9871cf43868d7e3c8f4190e406d47a5102a2a21b36ded8a162"
-        },
-        {
-          "path": "qemu/share/efi-rtl8139.rom",
-          "size": 160768,
-          "sha256": "4cdd69a7f5c6ce7aec3a3f20a034dc80e1d22aa37a739c364378952d997a32c7"
-        },
-        {
-          "path": "qemu/share/efi-virtio.rom",
-          "size": 160768,
-          "sha256": "26be36901db7f8181c306cc62bd74891d8646528965a78e40cceadba5dd7c8e7"
-        },
-        {
-          "path": "qemu/share/efi-vmxnet3.rom",
-          "size": 156672,
-          "sha256": "33e833123ad9831df94b2d623a17f91e4c779e3cb799baa97058f5972676a32a"
-        },
-        {
-          "path": "qemu/share/hppa-firmware.img",
-          "size": 167644,
-          "sha256": "6d4a7dbe8c62b7574e859a86f40d93647ee32718c92031373948d6d495c2d236"
-        },
-        {
-          "path": "qemu/share/hppa-firmware64.img",
-          "size": 206104,
-          "sha256": "ba54d990a64b7cf2f8672a3e6fd6f69cc4c92228e8bf52d1b0be2e8b54303e8f"
-        },
-        {
-          "path": "qemu/share/keymaps/ar",
-          "size": 28605,
-          "sha256": "059ab719df4296edb800d399501e3823e1e6f470cc06a3a4564f4bb2dbd5c1fc"
-        },
-        {
-          "path": "qemu/share/keymaps/bepo",
-          "size": 27809,
-          "sha256": "01ccdb7e2d0b20f517e03d39cc70802ad83dfc1ed2e5d50ff9b4a4f77e37a9f8"
-        },
-        {
-          "path": "qemu/share/keymaps/cz",
-          "size": 29209,
-          "sha256": "3664b3f13e6cfff0e6d05f12000aa6610eff04f570707261ec35ca830ded6c36"
-        },
-        {
-          "path": "qemu/share/keymaps/da",
-          "size": 29230,
-          "sha256": "95ef0c168f0b25e936a7ff944da820a43af8028b515cc6709724f457e105c187"
-        },
-        {
-          "path": "qemu/share/keymaps/de",
-          "size": 29183,
-          "sha256": "cda7dc9656f007ca3e88e5bac50f20c7f61f934bcec2e87c6d61859e632ddb98"
-        },
-        {
-          "path": "qemu/share/keymaps/de-ch",
-          "size": 29214,
-          "sha256": "3260cb64fdcdf48e2b53c5d0573dc2a9410d7d3aae227ed42dda945f9ab74e06"
-        },
-        {
-          "path": "qemu/share/keymaps/en-gb",
-          "size": 29219,
-          "sha256": "e14229b7f9165bf226bf4de968fd5f6a504014a2179de08c2b2184cefe68174e"
-        },
-        {
-          "path": "qemu/share/keymaps/en-us",
-          "size": 27086,
-          "sha256": "52cf4c523e686078699ed58761c7e1443080305237a5f67a3716832570c5c8e5"
-        },
-        {
-          "path": "qemu/share/keymaps/es",
-          "size": 29203,
-          "sha256": "d9b1da8193232882705bd4a312c0923b6d91268f1e1a8eed2afbd7fc37681c06"
-        },
-        {
-          "path": "qemu/share/keymaps/et",
-          "size": 27291,
-          "sha256": "95af1e25132185e3cb271d491086ccf09cb667033afb718f1a11e974e80a838f"
-        },
-        {
-          "path": "qemu/share/keymaps/fi",
-          "size": 28604,
-          "sha256": "4c5cd5359c18635187d7af9570088a7bbd21f96d961aedbc4c9fb1e5df099281"
-        },
-        {
-          "path": "qemu/share/keymaps/fo",
-          "size": 29217,
-          "sha256": "3750b8090caea3cf6c827b97f5ecc2d1172c33d960141c50f96e61c53f682ccf"
-        },
-        {
-          "path": "qemu/share/keymaps/fr",
-          "size": 29204,
-          "sha256": "60d9baa3565b7727b4178704100bffb02cbd5b527a9dcc9f9ca76d76767b166e"
-        },
-        {
-          "path": "qemu/share/keymaps/fr-be",
-          "size": 29211,
-          "sha256": "522b5e758375e3d796fba096a46077766bd44548c8c61a4abe946e3116c1ad97"
-        },
-        {
-          "path": "qemu/share/keymaps/fr-ca",
-          "size": 27564,
-          "sha256": "9ee3fc13beec6e74f40fb6d150d7fe3b0afe4557fdf0769601e662a122a88cc0"
-        },
-        {
-          "path": "qemu/share/keymaps/fr-ch",
-          "size": 29215,
-          "sha256": "7b2ad2929f3b7b4f5d60176bd7e1852f91efbcfe2700e8df9bc9b891609a7170"
-        },
-        {
-          "path": "qemu/share/keymaps/hr",
-          "size": 29255,
-          "sha256": "e8391ed09015ce8459a98e3470daddd3a6d95c4c7e93b750098f5a321fd57482"
-        },
-        {
-          "path": "qemu/share/keymaps/hu",
-          "size": 29207,
-          "sha256": "763a938ed2fdd224b9cb8ad606d02aabc93a0e3fb7a5e5e9caafa0ec8c05d422"
-        },
-        {
-          "path": "qemu/share/keymaps/is",
-          "size": 29254,
-          "sha256": "6eb4e5bd93ca2f7a2059a31fd014444108eb684ecd97902da2492b0a0f6e3cdc"
-        },
-        {
-          "path": "qemu/share/keymaps/it",
-          "size": 29312,
-          "sha256": "12d090cdcb6af0e95a0c0330b8b7f0ac0446ab8cf7140b4f8c6c797c08e9c219"
-        },
-        {
-          "path": "qemu/share/keymaps/ja",
-          "size": 27163,
-          "sha256": "a4561aefcc2fd2f4ba01604001c9c0dc67469514ea0a665063b72e79d5d9c687"
-        },
-        {
-          "path": "qemu/share/keymaps/lt",
-          "size": 29166,
-          "sha256": "0bfc98e913451c0b9082d0317deffa03c6f0c53a1422cb4f4c1ef64dc3939d2f"
-        },
-        {
-          "path": "qemu/share/keymaps/lv",
-          "size": 28618,
-          "sha256": "be4f1e28325ae2ea927bd51e31863a327e64c0a938725fd02c2a7260660bdf77"
-        },
-        {
-          "path": "qemu/share/keymaps/mk",
-          "size": 27685,
-          "sha256": "71068ffe163ce6684b35f423e897e00c97debe0c3df555c43d26b46a79ca68e7"
-        },
-        {
-          "path": "qemu/share/keymaps/nl",
-          "size": 29268,
-          "sha256": "70cb1b41f184d61520867e639e6b69cddea4b0e2458c5502c7c40512301876c7"
-        },
-        {
-          "path": "qemu/share/keymaps/no",
-          "size": 29563,
-          "sha256": "95b3fe5258264b827ba01acc7a774bd9edbaec52c54e582a0737c33087a92514"
-        },
-        {
-          "path": "qemu/share/keymaps/pl",
-          "size": 29327,
-          "sha256": "5f3da802f81f385c58179272e48c4f8680dfdfe55383c504a6d84b3b7a8aadfb"
-        },
-        {
-          "path": "qemu/share/keymaps/pt",
-          "size": 29195,
-          "sha256": "29161e1b8b61b761c3f3bff237ca73ce4ee3316a99090890b32469824b5eed8a"
-        },
-        {
-          "path": "qemu/share/keymaps/pt-br",
-          "size": 29175,
-          "sha256": "fbb9491c0bfc4253cced9d8a20965aca98d0249c4626fe6e7d31358b24e34e8d"
-        },
-        {
-          "path": "qemu/share/keymaps/ru",
-          "size": 27704,
-          "sha256": "afa015a736cd935fc38a0df62fd6ab2f3c64b44c48b3e6d95969cbbfcdc43e91"
-        },
-        {
-          "path": "qemu/share/keymaps/sl",
-          "size": 4632,
-          "sha256": "bea8fe8ac0ca281038ac0e1788c39f090507ff0646bd4f57cc18f6873b030147"
-        },
-        {
-          "path": "qemu/share/keymaps/sv",
-          "size": 3346,
-          "sha256": "97731fbe91f254d81c005ffc232180a8dd7baeb6d699f0f0fc15e341672f96b3"
-        },
-        {
-          "path": "qemu/share/keymaps/th",
-          "size": 27829,
-          "sha256": "6dd9562a2b10c81f658ad96075fd87832777e87357620e89c7d070e4097fbbb9"
-        },
-        {
-          "path": "qemu/share/keymaps/tr",
-          "size": 29142,
-          "sha256": "f59f8cc154f0dc8b45166b524b9c1e649ba027e39381aac286663ad2227ddce8"
-        },
-        {
-          "path": "qemu/share/kvmvapic.bin",
-          "size": 9216,
-          "sha256": "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27"
-        },
-        {
-          "path": "qemu/share/linuxboot.bin",
-          "size": 1024,
-          "sha256": "1ecfb26c19da9dc00cdec0d0d738db69aeea4f1231c0c0ffc483ff69b3cda6ce"
-        },
-        {
-          "path": "qemu/share/linuxboot_dma.bin",
-          "size": 1536,
-          "sha256": "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950"
-        },
-        {
-          "path": "qemu/share/multiboot.bin",
-          "size": 1024,
-          "sha256": "13a3f9f119797b8776105f020f36572ce6a20fa2c60d3b8112818bfaefcdd348"
-        },
-        {
-          "path": "qemu/share/multiboot_dma.bin",
-          "size": 1024,
-          "sha256": "e01667420ee78a318ea44627d2dd68058d3377d024e6eb7237700afe2e86507d"
-        },
-        {
-          "path": "qemu/share/npcm7xx_bootrom.bin",
-          "size": 672,
-          "sha256": "8970dd37bd4f2a7f11042e161030f7f2e8e2bed26dce2470a6fa315caf1ba7e8"
-        },
-        {
-          "path": "qemu/share/npcm8xx_bootrom.bin",
-          "size": 672,
-          "sha256": "5b94af8d4351979ccb224a28d3b558c65ff0d6383d8ee29e42307865f142779d"
-        },
-        {
-          "path": "qemu/share/openbios-ppc",
-          "size": 677200,
-          "sha256": "d887db7ae55689612a4355d49f3eee74b492e27272fa3477edcd4e7f414aae94"
-        },
-        {
-          "path": "qemu/share/openbios-sparc32",
-          "size": 382080,
-          "sha256": "f623853eb59c276e42b1d74c020ae56904dd9cb02916cea9156daa7c42781ae7"
-        },
-        {
-          "path": "qemu/share/openbios-sparc64",
-          "size": 1593408,
-          "sha256": "377af41537b4e51f4ee76d704e97c4eb81b1e1d165275d94f103b7dc631117e8"
-        },
-        {
-          "path": "qemu/share/opensbi-riscv32-generic-fw_dynamic.bin",
-          "size": 268312,
-          "sha256": "bf3798af44effe522ae2ec801a103bf012179f170210ff8bf217dbac56c2af51"
-        },
-        {
-          "path": "qemu/share/opensbi-riscv64-generic-fw_dynamic.bin",
-          "size": 272504,
-          "sha256": "0e6f495e3313e6e2a6e7d5a5dd613a76623bc65c230b6058bb60c372331ef12c"
-        },
-        {
-          "path": "qemu/share/palcode-clipper",
-          "size": 153728,
-          "sha256": "9f8da7264c7438fe4a24a2215e81893586f5cfafcd6e5fd0059fccc31a4e8839"
-        },
-        {
-          "path": "qemu/share/pnv-pnor.bin",
-          "size": 139264,
-          "sha256": "241ac7576721f565abd8b492b8acda036c72d233e03d1f78bddbd7b1599d863f"
-        },
-        {
-          "path": "qemu/share/pvh.bin",
-          "size": 1536,
-          "sha256": "918ff03a118615c2f4611a5df2d9496aabe099b5cfaaf69e544ebf973305d59d"
-        },
-        {
-          "path": "qemu/share/pxe-e1000.rom",
-          "size": 67072,
-          "sha256": "981a728f95b7a01645645e9b753cfb764c9eb59266fa888ac58d7008fbb48c10"
-        },
-        {
-          "path": "qemu/share/pxe-eepro100.rom",
-          "size": 61440,
-          "sha256": "07b89a742e0f6d0e92dafe57b0f28c493436d0e1e07b7b77e728490c1f7b45dd"
-        },
-        {
-          "path": "qemu/share/pxe-ne2k_pci.rom",
-          "size": 61440,
-          "sha256": "bb9c0eaad36b9b4ce26c5f348bd05a832c8bf83ef38391db0ce9b51de8523ac7"
-        },
-        {
-          "path": "qemu/share/pxe-pcnet.rom",
-          "size": 61440,
-          "sha256": "92358396c05b3346c6bfd52bbf2a47978d0a8c6ddea932ee091a24faefbd489e"
-        },
-        {
-          "path": "qemu/share/pxe-rtl8139.rom",
-          "size": 61440,
-          "sha256": "d491351e37a50eb5a40e98a9f6b4d85010ee60fb9e64129d65ea10839287f138"
-        },
-        {
-          "path": "qemu/share/pxe-virtio.rom",
-          "size": 60416,
-          "sha256": "6994337fe07783a6233072e33771dc4f58260edc3269debe677a5227b264bfdc"
-        },
-        {
-          "path": "qemu/share/qboot.rom",
-          "size": 65536,
-          "sha256": "9b9dfc6c25740d6225625570d71cab6805cc9216e68c8932e343266daaeb8c4b"
-        },
-        {
-          "path": "qemu/share/qemu-nsis.bmp",
-          "size": 154542,
-          "sha256": "93f79a2b6e0f97bc7b7c75ded89a3c4c7657af37c087cf067470771e0affda9c"
-        },
-        {
-          "path": "qemu/share/qemu/QEMU,cgthree.bin",
-          "size": 850,
-          "sha256": "a99f3a06fdac5cf5d72bd0fd24647d897302c3ff8e918add65168185f8cbdf4d"
-        },
-        {
-          "path": "qemu/share/qemu/QEMU,tcx.bin",
-          "size": 1402,
-          "sha256": "92da99a770ab24f96c33c78382940cac8b25e88cb110634c1b32aa2d8cb852e7"
-        },
-        {
-          "path": "qemu/share/qemu/ast27x0_bootrom.bin",
-          "size": 16408,
-          "sha256": "b0b71ef2909f6dd063f8a073be3e504317916b171f72c5423526efd6e5155927"
-        },
-        {
-          "path": "qemu/share/qemu/bios-256k.bin",
-          "size": 262144,
-          "sha256": "ae6f6aa973aaccc143f57aa960fb035fd9de4daee4ad0cd713322f8c259e7650"
-        },
-        {
-          "path": "qemu/share/qemu/bios-microvm.bin",
-          "size": 131072,
-          "sha256": "d226177d125aaf1b91e507738f4e9a0ade9474169b211751f78be08008cb394c"
-        },
-        {
-          "path": "qemu/share/qemu/bios.bin",
-          "size": 131072,
-          "sha256": "3dfd946d0c03ab0e022f84f10c3eb5f1dd507761f73e7d8067511ba35a10f776"
-        },
-        {
-          "path": "qemu/share/qemu/edk2-i386-code.fd",
-          "size": 3653632,
-          "sha256": "c8161f6e8464778e13795297e87f5e83cf97c8987480eea1d80742f6c98c18a9"
-        },
-        {
-          "path": "qemu/share/qemu/edk2-i386-secure-code.fd",
-          "size": 3653632,
-          "sha256": "2c5e36fc70b391532ceff5bc9b410c6e0fb29b486906e91577f5818368b0ce78"
-        },
-        {
-          "path": "qemu/share/qemu/edk2-i386-vars.fd",
-          "size": 540672,
-          "sha256": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"
-        },
-        {
-          "path": "qemu/share/qemu/edk2-x86_64-code.fd",
-          "size": 3653632,
-          "sha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a"
-        },
-        {
-          "path": "qemu/share/qemu/edk2-x86_64-secure-code.fd",
-          "size": 3653632,
-          "sha256": "32807682a9e5c0e2d192ecb6077941d4be8bcfa6b9cd6e60830c3a9f48c0555a"
-        },
-        {
-          "path": "qemu/share/qemu/efi-e1000.rom",
-          "size": 159232,
-          "sha256": "f37222fcdf0481bfbaf7a16d9aaf740aeb41d3d24c187801eb6e9a628cec0fc8"
-        },
-        {
-          "path": "qemu/share/qemu/efi-e1000e.rom",
-          "size": 159232,
-          "sha256": "102c20348be2d0ebe45a77b076b31848182c2f7b4364775b6bc2ece6e97b4024"
-        },
-        {
-          "path": "qemu/share/qemu/efi-eepro100.rom",
-          "size": 159232,
-          "sha256": "2b5b55ba8afae7b5ef7116606babf60e6ceaa531c345d54542857cc3fbe3912e"
-        },
-        {
-          "path": "qemu/share/qemu/efi-ne2k_pci.rom",
-          "size": 157696,
-          "sha256": "9925e0a34547118110479d8fc4e01092a0a73e0a236416e9ff862655b46751f7"
-        },
-        {
-          "path": "qemu/share/qemu/efi-pcnet.rom",
-          "size": 157696,
-          "sha256": "71c494fde94efa9871cf43868d7e3c8f4190e406d47a5102a2a21b36ded8a162"
-        },
-        {
-          "path": "qemu/share/qemu/efi-rtl8139.rom",
-          "size": 160768,
-          "sha256": "4cdd69a7f5c6ce7aec3a3f20a034dc80e1d22aa37a739c364378952d997a32c7"
-        },
-        {
-          "path": "qemu/share/qemu/efi-virtio.rom",
-          "size": 160768,
-          "sha256": "26be36901db7f8181c306cc62bd74891d8646528965a78e40cceadba5dd7c8e7"
-        },
-        {
-          "path": "qemu/share/qemu/efi-vmxnet3.rom",
-          "size": 156672,
-          "sha256": "33e833123ad9831df94b2d623a17f91e4c779e3cb799baa97058f5972676a32a"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/ar",
-          "size": 28605,
-          "sha256": "059ab719df4296edb800d399501e3823e1e6f470cc06a3a4564f4bb2dbd5c1fc"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/bepo",
-          "size": 27809,
-          "sha256": "01ccdb7e2d0b20f517e03d39cc70802ad83dfc1ed2e5d50ff9b4a4f77e37a9f8"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/cz",
-          "size": 29209,
-          "sha256": "3664b3f13e6cfff0e6d05f12000aa6610eff04f570707261ec35ca830ded6c36"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/da",
-          "size": 29230,
-          "sha256": "95ef0c168f0b25e936a7ff944da820a43af8028b515cc6709724f457e105c187"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/de",
-          "size": 29183,
-          "sha256": "cda7dc9656f007ca3e88e5bac50f20c7f61f934bcec2e87c6d61859e632ddb98"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/de-ch",
-          "size": 29214,
-          "sha256": "3260cb64fdcdf48e2b53c5d0573dc2a9410d7d3aae227ed42dda945f9ab74e06"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/en-gb",
-          "size": 29219,
-          "sha256": "e14229b7f9165bf226bf4de968fd5f6a504014a2179de08c2b2184cefe68174e"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/en-us",
-          "size": 27086,
-          "sha256": "52cf4c523e686078699ed58761c7e1443080305237a5f67a3716832570c5c8e5"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/es",
-          "size": 29203,
-          "sha256": "d9b1da8193232882705bd4a312c0923b6d91268f1e1a8eed2afbd7fc37681c06"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/et",
-          "size": 27291,
-          "sha256": "95af1e25132185e3cb271d491086ccf09cb667033afb718f1a11e974e80a838f"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/fi",
-          "size": 28604,
-          "sha256": "4c5cd5359c18635187d7af9570088a7bbd21f96d961aedbc4c9fb1e5df099281"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/fo",
-          "size": 29217,
-          "sha256": "3750b8090caea3cf6c827b97f5ecc2d1172c33d960141c50f96e61c53f682ccf"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/fr",
-          "size": 29204,
-          "sha256": "60d9baa3565b7727b4178704100bffb02cbd5b527a9dcc9f9ca76d76767b166e"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/fr-be",
-          "size": 29211,
-          "sha256": "522b5e758375e3d796fba096a46077766bd44548c8c61a4abe946e3116c1ad97"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/fr-ca",
-          "size": 27564,
-          "sha256": "9ee3fc13beec6e74f40fb6d150d7fe3b0afe4557fdf0769601e662a122a88cc0"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/fr-ch",
-          "size": 29215,
-          "sha256": "7b2ad2929f3b7b4f5d60176bd7e1852f91efbcfe2700e8df9bc9b891609a7170"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/hr",
-          "size": 29255,
-          "sha256": "e8391ed09015ce8459a98e3470daddd3a6d95c4c7e93b750098f5a321fd57482"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/hu",
-          "size": 29207,
-          "sha256": "763a938ed2fdd224b9cb8ad606d02aabc93a0e3fb7a5e5e9caafa0ec8c05d422"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/is",
-          "size": 29254,
-          "sha256": "6eb4e5bd93ca2f7a2059a31fd014444108eb684ecd97902da2492b0a0f6e3cdc"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/it",
-          "size": 29312,
-          "sha256": "12d090cdcb6af0e95a0c0330b8b7f0ac0446ab8cf7140b4f8c6c797c08e9c219"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/ja",
-          "size": 27163,
-          "sha256": "a4561aefcc2fd2f4ba01604001c9c0dc67469514ea0a665063b72e79d5d9c687"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/lt",
-          "size": 29166,
-          "sha256": "0bfc98e913451c0b9082d0317deffa03c6f0c53a1422cb4f4c1ef64dc3939d2f"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/lv",
-          "size": 28618,
-          "sha256": "be4f1e28325ae2ea927bd51e31863a327e64c0a938725fd02c2a7260660bdf77"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/mk",
-          "size": 27685,
-          "sha256": "71068ffe163ce6684b35f423e897e00c97debe0c3df555c43d26b46a79ca68e7"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/nl",
-          "size": 29268,
-          "sha256": "70cb1b41f184d61520867e639e6b69cddea4b0e2458c5502c7c40512301876c7"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/no",
-          "size": 29563,
-          "sha256": "95b3fe5258264b827ba01acc7a774bd9edbaec52c54e582a0737c33087a92514"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/pl",
-          "size": 29327,
-          "sha256": "5f3da802f81f385c58179272e48c4f8680dfdfe55383c504a6d84b3b7a8aadfb"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/pt",
-          "size": 29195,
-          "sha256": "29161e1b8b61b761c3f3bff237ca73ce4ee3316a99090890b32469824b5eed8a"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/pt-br",
-          "size": 29175,
-          "sha256": "fbb9491c0bfc4253cced9d8a20965aca98d0249c4626fe6e7d31358b24e34e8d"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/ru",
-          "size": 27704,
-          "sha256": "afa015a736cd935fc38a0df62fd6ab2f3c64b44c48b3e6d95969cbbfcdc43e91"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/sl",
-          "size": 4632,
-          "sha256": "bea8fe8ac0ca281038ac0e1788c39f090507ff0646bd4f57cc18f6873b030147"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/sv",
-          "size": 3346,
-          "sha256": "97731fbe91f254d81c005ffc232180a8dd7baeb6d699f0f0fc15e341672f96b3"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/th",
-          "size": 27829,
-          "sha256": "6dd9562a2b10c81f658ad96075fd87832777e87357620e89c7d070e4097fbbb9"
-        },
-        {
-          "path": "qemu/share/qemu/keymaps/tr",
-          "size": 29142,
-          "sha256": "f59f8cc154f0dc8b45166b524b9c1e649ba027e39381aac286663ad2227ddce8"
-        },
-        {
-          "path": "qemu/share/qemu/kvmvapic.bin",
-          "size": 9216,
-          "sha256": "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27"
-        },
-        {
-          "path": "qemu/share/qemu/linuxboot.bin",
-          "size": 1024,
-          "sha256": "1ecfb26c19da9dc00cdec0d0d738db69aeea4f1231c0c0ffc483ff69b3cda6ce"
-        },
-        {
-          "path": "qemu/share/qemu/linuxboot_dma.bin",
-          "size": 1536,
-          "sha256": "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950"
-        },
-        {
-          "path": "qemu/share/qemu/multiboot.bin",
-          "size": 1024,
-          "sha256": "13a3f9f119797b8776105f020f36572ce6a20fa2c60d3b8112818bfaefcdd348"
-        },
-        {
-          "path": "qemu/share/qemu/multiboot_dma.bin",
-          "size": 1024,
-          "sha256": "e01667420ee78a318ea44627d2dd68058d3377d024e6eb7237700afe2e86507d"
-        },
-        {
-          "path": "qemu/share/qemu/npcm7xx_bootrom.bin",
-          "size": 672,
-          "sha256": "8970dd37bd4f2a7f11042e161030f7f2e8e2bed26dce2470a6fa315caf1ba7e8"
-        },
-        {
-          "path": "qemu/share/qemu/npcm8xx_bootrom.bin",
-          "size": 672,
-          "sha256": "5b94af8d4351979ccb224a28d3b558c65ff0d6383d8ee29e42307865f142779d"
-        },
-        {
-          "path": "qemu/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin",
-          "size": 268312,
-          "sha256": "bf3798af44effe522ae2ec801a103bf012179f170210ff8bf217dbac56c2af51"
-        },
-        {
-          "path": "qemu/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin",
-          "size": 272504,
-          "sha256": "0e6f495e3313e6e2a6e7d5a5dd613a76623bc65c230b6058bb60c372331ef12c"
-        },
-        {
-          "path": "qemu/share/qemu/pnv-pnor.bin",
-          "size": 139264,
-          "sha256": "241ac7576721f565abd8b492b8acda036c72d233e03d1f78bddbd7b1599d863f"
-        },
-        {
-          "path": "qemu/share/qemu/pvh.bin",
-          "size": 1536,
-          "sha256": "918ff03a118615c2f4611a5df2d9496aabe099b5cfaaf69e544ebf973305d59d"
-        },
-        {
-          "path": "qemu/share/qemu/pxe-e1000.rom",
-          "size": 67072,
-          "sha256": "981a728f95b7a01645645e9b753cfb764c9eb59266fa888ac58d7008fbb48c10"
-        },
-        {
-          "path": "qemu/share/qemu/pxe-eepro100.rom",
-          "size": 61440,
-          "sha256": "07b89a742e0f6d0e92dafe57b0f28c493436d0e1e07b7b77e728490c1f7b45dd"
-        },
-        {
-          "path": "qemu/share/qemu/pxe-ne2k_pci.rom",
-          "size": 61440,
-          "sha256": "bb9c0eaad36b9b4ce26c5f348bd05a832c8bf83ef38391db0ce9b51de8523ac7"
-        },
-        {
-          "path": "qemu/share/qemu/pxe-pcnet.rom",
-          "size": 61440,
-          "sha256": "92358396c05b3346c6bfd52bbf2a47978d0a8c6ddea932ee091a24faefbd489e"
-        },
-        {
-          "path": "qemu/share/qemu/pxe-rtl8139.rom",
-          "size": 61440,
-          "sha256": "d491351e37a50eb5a40e98a9f6b4d85010ee60fb9e64129d65ea10839287f138"
-        },
-        {
-          "path": "qemu/share/qemu/pxe-virtio.rom",
-          "size": 60416,
-          "sha256": "6994337fe07783a6233072e33771dc4f58260edc3269debe677a5227b264bfdc"
-        },
-        {
-          "path": "qemu/share/qemu/qboot.rom",
-          "size": 65536,
-          "sha256": "9b9dfc6c25740d6225625570d71cab6805cc9216e68c8932e343266daaeb8c4b"
-        },
-        {
-          "path": "qemu/share/qemu/skiboot.lid",
-          "size": 2592960,
-          "sha256": "bad55219becfc1198a3dfc0cb33aa9e27eb97c0f447f499031044f920d708a7e"
-        },
-        {
-          "path": "qemu/share/qemu/slof.bin",
-          "size": 996184,
-          "sha256": "d465db808aa6a760000e065adf957b504dd0ddfc129beb56e73ab34ff0841425"
-        },
-        {
-          "path": "qemu/share/qemu/u-boot-sam460-20100605.bin",
-          "size": 524288,
-          "sha256": "be88ed96a6f50d5ba8ad7bf019f48e7f73acee95402d90d0dac3775d9c7a8d03"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-ati.bin",
-          "size": 39424,
-          "sha256": "f033484968c31c066c0e9fbc77127e0d41211496c7559f57076c9344885665b0"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-bochs-display.bin",
-          "size": 28672,
-          "sha256": "da07e26661279edb7935284a99f8ddfa77dbf04ddb939e4a8c7bc7e36e40cdc7"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-cirrus.bin",
-          "size": 39424,
-          "sha256": "10ecbac600620eb589f0c6d98f3f32a073d745c8a7f390b1704155d46a6b59d7"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-qxl.bin",
-          "size": 39424,
-          "sha256": "33f6e0775ff725026e6f7eba21c8a0ad816ecfe238c4923fa26e8eeaa2aa0b04"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-ramfb.bin",
-          "size": 28672,
-          "sha256": "24f6b98b2c263f3f562b1180df23e949f7dd27f194fa26aeba27f36bbf6265c6"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-stdvga.bin",
-          "size": 39424,
-          "sha256": "e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-virtio.bin",
-          "size": 39424,
-          "sha256": "02853140c262001ecb7245b151ffe47a0f0c79767a6fb2a9eb60f5f1938c5cee"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios-vmware.bin",
-          "size": 39424,
-          "sha256": "00bfccc4e09b832a98a727c0fa5bceaaad0556e38b7718f5a6579189abbe627b"
-        },
-        {
-          "path": "qemu/share/qemu/vgabios.bin",
-          "size": 38912,
-          "sha256": "a7ea86bb06a58ff969fd0942e73b8eae00cb58e4c90bccbd900f6a3a01f54fbb"
-        },
-        {
-          "path": "qemu/share/qemu/vof-nvram.bin",
-          "size": 16384,
-          "sha256": "cf97201f9403212ab75287bf209bfb7710cb5f253e8fe80723cf43760a9e8a12"
-        },
-        {
-          "path": "qemu/share/qemu/vof.bin",
-          "size": 3456,
-          "sha256": "8c88070f252075111468e7b2a8043209e7798c3fb136326227390ea50f168f13"
-        },
-        {
-          "path": "qemu/share/qemu_vga.ndrv",
-          "size": 18752,
-          "sha256": "d8697354bde8a7ac9e6fe3a5fbca03698de623e95433a59c248e8e09b882c6b8"
-        },
-        {
-          "path": "qemu/share/s390-ccw.img",
-          "size": 87824,
-          "sha256": "c9932372c029cf2eb1c13a91ae029a8aa59d15d7aff093f58077375d8932f729"
-        },
-        {
-          "path": "qemu/share/skiboot.lid",
-          "size": 2592960,
-          "sha256": "bad55219becfc1198a3dfc0cb33aa9e27eb97c0f447f499031044f920d708a7e"
-        },
-        {
-          "path": "qemu/share/slof.bin",
-          "size": 996184,
-          "sha256": "d465db808aa6a760000e065adf957b504dd0ddfc129beb56e73ab34ff0841425"
-        },
-        {
-          "path": "qemu/share/trace-events-all",
-          "size": 533991,
-          "sha256": "e5f5e265f03f569bd2c73a12efb075a66c4b9931d2a3633385e20f3d4b5fb35b"
-        },
-        {
-          "path": "qemu/share/u-boot-sam460-20100605.bin",
-          "size": 524288,
-          "sha256": "be88ed96a6f50d5ba8ad7bf019f48e7f73acee95402d90d0dac3775d9c7a8d03"
-        },
-        {
-          "path": "qemu/share/u-boot.e500",
-          "size": 421720,
-          "sha256": "f0250e391566bca7b5e643c43b761ab9629a0b82427792a772e80c8b97836425"
-        },
-        {
-          "path": "qemu/share/vgabios-ati.bin",
-          "size": 39424,
-          "sha256": "f033484968c31c066c0e9fbc77127e0d41211496c7559f57076c9344885665b0"
-        },
-        {
-          "path": "qemu/share/vgabios-bochs-display.bin",
-          "size": 28672,
-          "sha256": "da07e26661279edb7935284a99f8ddfa77dbf04ddb939e4a8c7bc7e36e40cdc7"
-        },
-        {
-          "path": "qemu/share/vgabios-cirrus.bin",
-          "size": 39424,
-          "sha256": "10ecbac600620eb589f0c6d98f3f32a073d745c8a7f390b1704155d46a6b59d7"
-        },
-        {
-          "path": "qemu/share/vgabios-qxl.bin",
-          "size": 39424,
-          "sha256": "33f6e0775ff725026e6f7eba21c8a0ad816ecfe238c4923fa26e8eeaa2aa0b04"
-        },
-        {
-          "path": "qemu/share/vgabios-ramfb.bin",
-          "size": 28672,
-          "sha256": "24f6b98b2c263f3f562b1180df23e949f7dd27f194fa26aeba27f36bbf6265c6"
-        },
-        {
-          "path": "qemu/share/vgabios-stdvga.bin",
-          "size": 39424,
-          "sha256": "e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472"
-        },
-        {
-          "path": "qemu/share/vgabios-virtio.bin",
-          "size": 39424,
-          "sha256": "02853140c262001ecb7245b151ffe47a0f0c79767a6fb2a9eb60f5f1938c5cee"
-        },
-        {
-          "path": "qemu/share/vgabios-vmware.bin",
-          "size": 39424,
-          "sha256": "00bfccc4e09b832a98a727c0fa5bceaaad0556e38b7718f5a6579189abbe627b"
-        },
-        {
-          "path": "qemu/share/vgabios.bin",
-          "size": 38912,
-          "sha256": "a7ea86bb06a58ff969fd0942e73b8eae00cb58e4c90bccbd900f6a3a01f54fbb"
-        },
-        {
-          "path": "qemu/share/vof-nvram.bin",
-          "size": 16384,
-          "sha256": "cf97201f9403212ab75287bf209bfb7710cb5f253e8fe80723cf43760a9e8a12"
-        },
-        {
-          "path": "qemu/share/vof.bin",
-          "size": 3456,
-          "sha256": "8c88070f252075111468e7b2a8043209e7798c3fb136326227390ea50f168f13"
-        }
-      ]
-    },
-    {
-      "id": "kernel",
-      "version": "6.12-lts-r1",
-      "tier": 2,
-      "required": true,
-      "asset": "pwnbox-kernel-6.12-lts-r1.zip",
-      "size": 57189881,
-      "sha256": "294ed89f9bed9bbf018cf5be2ac8ef2181da60653c5beb7ec3e1599e9740378e",
-      "kind": "zip",
-      "target": "data",
-      "files": [
-        {
-          "path": "initramfs/initramfs-6.12-lts-amd64.img",
-          "size": 45793630,
-          "sha256": "11a6ede070cf01a34ae2668cd71e784af361c9ba0c7a4bd125203cc1139b16f3"
-        },
-        {
-          "path": "initramfs/initramfs-6.12-lts-amd64.img.build-version",
-          "size": 2276,
-          "sha256": "d1e64eec6c436eabf3e7c728ab9969232e54af2643ee5c0cc00e1527d16c2eaa"
-        },
-        {
-          "path": "kernels/current",
-          "size": 8,
-          "sha256": "b092c5328181eb42e382c1edf2426c5ce2b03d5048545536f5365f7af0488a05"
-        },
-        {
-          "path": "kernels/vmlinuz-6.12-lts-amd64",
-          "size": 11797504,
-          "sha256": "0e37077ba33e7aa2bcbebc824f904db43f7bdc78652bb2ce3d9a966fde3e3bee"
-        },
-        {
-          "path": "kernels/vmlinuz-6.12-lts.info",
-          "size": 15,
-          "sha256": "d15ba165928354bc1c871a8aeec79ef78fea364173eda4d152df12b212127f23"
-        }
-      ]
-    },
-    {
-      "id": "image",
-      "version": "ubuntu24-r3",
-      "tier": 3,
-      "required": false,
-      "asset": "pwnbox-pwn-ubuntu24.oci.tar",
-      "size": 572067840,
-      "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502",
-      "kind": "file",
-      "target": "data/incoming",
-      "source": "C:/Users/admin/Desktop/pwnbox/out/stage/assets/pwnbox-pwn-ubuntu24.oci.tar",
-      "files": [
-        {
-          "path": "pwnbox-pwn-ubuntu24.oci.tar",
+  "channels": {
+    "windows-amd64": {
+      "components": [
+        {
+          "asset": "pwnbox-runtime-1.0.2-win64.zip",
+          "files": [
+            {
+              "path": "runtime_windows_amd64.exe",
+              "sha256": "9caf9150023313c3261009a14433f40d42b840b72b09b4a42f3a4d52a0bed3ce",
+              "size": 28738048
+            }
+          ],
+          "id": "runtime",
+          "kind": "zip",
+          "platforms": [
+            "windows-amd64"
+          ],
+          "required": true,
+          "sha256": "b1d02979fd0fd71b8202b218599779cf8dddc2ff89c2e5a410a6c2ef22a3c35e",
+          "size": 18342322,
+          "target": "install",
+          "tier": 1,
+          "version": "1.0.2"
+        },
+        {
+          "asset": "pwnbox-qemu-8.2.0-r2-win64.zip",
+          "files": [
+            {
+              "path": "qemu/bin/SDL2.dll",
+              "sha256": "1c7498cde9a97322718bedbb790f42783b5dadfb3dcee8bf8b1aa2199c6a3d28",
+              "size": 2403231
+            },
+            {
+              "path": "qemu/bin/SDL2_image.dll",
+              "sha256": "3f22038ac94ede8495106bce5120cea8f027ee8161319b66a7f32c9ecd36c918",
+              "size": 134689
+            },
+            {
+              "path": "qemu/bin/brlapi-0.8.dll",
+              "sha256": "de4dcc2ed566e5f900eac322007a55a39cc51a5e157211df5e4f366e095b965a",
+              "size": 115200
+            },
+            {
+              "path": "qemu/bin/libLerc.dll",
+              "sha256": "4ab688c7c5c4afdfee0f519f942759137067a7876a1c1bb825ee575b0a5760b1",
+              "size": 761261
+            },
+            {
+              "path": "qemu/bin/libSvtAv1Enc-3.dll",
+              "sha256": "7cb4f0bdc9cfba105e0583277b00dc8024c5b22970ae7d87c04eab6bc76ff9b8",
+              "size": 7934578
+            },
+            {
+              "path": "qemu/bin/libaom.dll",
+              "sha256": "c79fb06cc7e3cd414941de2d36cc4b80169947f9fbf75894ad13c286df624297",
+              "size": 9629635
+            },
+            {
+              "path": "qemu/bin/libatk-1.0-0.dll",
+              "sha256": "71e4fb74b2ad65b0dd759042ddcfcc3513b17c3a6d36158e704ad38e7b75b54f",
+              "size": 160724
+            },
+            {
+              "path": "qemu/bin/libavif-16.dll",
+              "sha256": "993551b57e63f1d465b060ba3e2721393d1db583de3ab04a46cd943c6a912c0e",
+              "size": 297522
+            },
+            {
+              "path": "qemu/bin/libbrotlicommon.dll",
+              "sha256": "276a12fc7249af3fdd604609d4a46386082f760324afbd83008f72edf304880a",
+              "size": 143429
+            },
+            {
+              "path": "qemu/bin/libbrotlidec.dll",
+              "sha256": "368fa8da7478a441e07ff1c6ab2d20adc8e16b2dfe4dc9231c51f600e914ed92",
+              "size": 60413
+            },
+            {
+              "path": "qemu/bin/libbrotlienc.dll",
+              "sha256": "505730ac0a25745bb822205d1e8f40205b99f2b97899a8582f393b57b1a6ae81",
+              "size": 756620
+            },
+            {
+              "path": "qemu/bin/libbz2-1.dll",
+              "sha256": "b79cd3a7102e359ef6324e98966a67939e58ec2b651ae2847cae84a4dfa453f7",
+              "size": 100964
+            },
+            {
+              "path": "qemu/bin/libcacard-0.dll",
+              "sha256": "7822f3beeb6c4eb7055085eab7ef18a612c9c316230f1bff05e8fe6ea8307279",
+              "size": 103573
+            },
+            {
+              "path": "qemu/bin/libcairo-2.dll",
+              "sha256": "d7ff0c9c2d524b6832f73d743aa36f7d00fbbdf596601862537af2ce6fd3c1fa",
+              "size": 1247676
+            },
+            {
+              "path": "qemu/bin/libcairo-gobject-2.dll",
+              "sha256": "ee69432ec3b5850877a62b8ccecac06b121e93f111c74c4628d6e49d3740f06e",
+              "size": 35747
+            },
+            {
+              "path": "qemu/bin/libcapstone.dll",
+              "sha256": "3b1f90527301e889ab164d60286db5837bb1028644e4151ff17cc5efa18df57f",
+              "size": 7938727
+            },
+            {
+              "path": "qemu/bin/libcrypto-3-x64.dll",
+              "sha256": "60904c0255240c0e1fdb054375ddeeddd4b58e22bbd4197584d23dea560993c1",
+              "size": 5793378
+            },
+            {
+              "path": "qemu/bin/libcurl-4.dll",
+              "sha256": "6c81f461ba0e141861767e19ea4934e8c91c36ff5e7983a7d5a5031f2369452f",
+              "size": 1057900
+            },
+            {
+              "path": "qemu/bin/libdatrie-1.dll",
+              "sha256": "f760aef8a31b7c3670484ca4eabab1ab8e95c14052167e191463f6371c3f0850",
+              "size": 34386
+            },
+            {
+              "path": "qemu/bin/libdav1d-7.dll",
+              "sha256": "df1875476b4be061511352c4a61333b63c703adac7ff2c980d2240ea986157cd",
+              "size": 1842208
+            },
+            {
+              "path": "qemu/bin/libdb-6.2.dll",
+              "sha256": "4035b713d0b127c87a6f369950fe9fde052f042438e5a7cf53df0959a8349c90",
+              "size": 1534932
+            },
+            {
+              "path": "qemu/bin/libdeflate.dll",
+              "sha256": "d8029a5604bba71ff37f487e7a61f16e7b5c32113f941ccd43c9b4e955ee697e",
+              "size": 99228
+            },
+            {
+              "path": "qemu/bin/libepoxy-0.dll",
+              "sha256": "8e7d48294d79eb5b1f44cd7c2a637239d8ddcdabaedea12bf9fb7ca919d1a37a",
+              "size": 1771389
+            },
+            {
+              "path": "qemu/bin/libexpat-1.dll",
+              "sha256": "fa6b1cc24bdc46d787579493ddb50c34f8cb6c50a874ed537e2fb705bc53b3b5",
+              "size": 193579
+            },
+            {
+              "path": "qemu/bin/libfdt-1.dll",
+              "sha256": "4f1647c82ffb262c5c28dd7f3e91a550a5ff8ec142677534b75735452447b051",
+              "size": 42009
+            },
+            {
+              "path": "qemu/bin/libffi-8.dll",
+              "sha256": "99e4b68e06f6cd0fef759ff5137bd1ec8fa83364702e91a8feaacf60899f95a5",
+              "size": 35245
+            },
+            {
+              "path": "qemu/bin/libfontconfig-1.dll",
+              "sha256": "a8e329886184dc33f55082d29f18a33e244c1b0377bd069d9542b66a01221724",
+              "size": 345383
+            },
+            {
+              "path": "qemu/bin/libfreetype-6.dll",
+              "sha256": "67434ed595661d1029850d52578c3068d8d23bfdb4c73c300a446dbac7b1e151",
+              "size": 787954
+            },
+            {
+              "path": "qemu/bin/libfribidi-0.dll",
+              "sha256": "84930fd86a3b46b62794a3bbaff21fbbaeaade5ff7cdc70be7f717ad29af87ed",
+              "size": 156403
+            },
+            {
+              "path": "qemu/bin/libgcc_s_seh-1.dll",
+              "sha256": "2de4355648441db0230a9aba1a149fc829b094f83c14c37ea3f775356d33d8b1",
+              "size": 150196
+            },
+            {
+              "path": "qemu/bin/libgdk-3-0.dll",
+              "sha256": "43c108554be07c6fcefbfbb3742f272c0057df68f7323e39d0b9d90ffa8ced35",
+              "size": 1384322
+            },
+            {
+              "path": "qemu/bin/libgdk_pixbuf-2.0-0.dll",
+              "sha256": "a036964635aef7f4c084e428cadcd7aa0151c72dbde2d0b2a420350f3c124f8c",
+              "size": 353512
+            },
+            {
+              "path": "qemu/bin/libgio-2.0-0.dll",
+              "sha256": "c59d23f01b544e114b5d99a9a1bf2739ca75e570bc562f72badfe997a6c05298",
+              "size": 1861924
+            },
+            {
+              "path": "qemu/bin/libglib-2.0-0.dll",
+              "sha256": "8464f89ab26f86b824dab013a59cb53eb89d5429514189fcb10a4b71ee42cd3d",
+              "size": 1547062
+            },
+            {
+              "path": "qemu/bin/libgmodule-2.0-0.dll",
+              "sha256": "3e0e2efc7861b9380062ce40a9947195f62639cb2603465e3732029bd28a334b",
+              "size": 26344
+            },
+            {
+              "path": "qemu/bin/libgmp-10.dll",
+              "sha256": "37248cda33845e7c5c35a574e57da762dd0a8268f0270d179f30a33746809681",
+              "size": 679747
+            },
+            {
+              "path": "qemu/bin/libgnutls-30.dll",
+              "sha256": "ebd0e40937e03f97ee59edb72f3865c4f178ce84184fedeb31bd5aa772c23325",
+              "size": 2196690
+            },
+            {
+              "path": "qemu/bin/libgobject-2.0-0.dll",
+              "sha256": "8eda8fb20645fdd3eb457fd0de9ded44d4c04404f054810eab0b4cd23b3c0af3",
+              "size": 357330
+            },
+            {
+              "path": "qemu/bin/libgraphite2.dll",
+              "sha256": "f927efecd958f0e54a24ae297f86cd6aed05e7fc20e5da0882050ab9ec464395",
+              "size": 152538
+            },
+            {
+              "path": "qemu/bin/libgstapp-1.0-0.dll",
+              "sha256": "82bb0829e892cd8f051ca86835fd2c8d59f866c92ab27db04cdf7263b2a33749",
+              "size": 89625
+            },
+            {
+              "path": "qemu/bin/libgstbase-1.0-0.dll",
+              "sha256": "3b9717aa033ce14b3868f35b2e9c6f6f1556ebabcf0a2f37b4f95d0064bbc05d",
+              "size": 538134
+            },
+            {
+              "path": "qemu/bin/libgstreamer-1.0-0.dll",
+              "sha256": "ee61a75b46fe92149c288cfc0ac1685c87c97f2d03804cfda97c0fb3fd198b69",
+              "size": 1416591
+            },
+            {
+              "path": "qemu/bin/libgtk-3-0.dll",
+              "sha256": "65a38894ea2f2cf4cf16ba6085b1b81ec362ac169b0d4cf083ac460d8fd68e1e",
+              "size": 7161918
+            },
+            {
+              "path": "qemu/bin/libharfbuzz-0.dll",
+              "sha256": "cf2772d77bb21ea6195fdff8b5e5ce7b9686c12f3e97e12f531e18e038e74ac0",
+              "size": 1517492
+            },
+            {
+              "path": "qemu/bin/libhogweed-6.dll",
+              "sha256": "cc3a8a5ecbc172aba4ad72423979ca115c1ef8e21ba3fa2afc9e5e7e5b785b8e",
+              "size": 284313
+            },
+            {
+              "path": "qemu/bin/libhwy.dll",
+              "sha256": "fb10f94d66cb593ee9c035907baae24eb0e491b57bf6d1ca34909e76551a37df",
+              "size": 86253
+            },
+            {
+              "path": "qemu/bin/libiconv-2.dll",
+              "sha256": "ff31fa811f9c07cc7fdaa68c9e8bca3a7b4fdf6e0a079a58175ea58ba139c7ae",
+              "size": 1136529
+            },
+            {
+              "path": "qemu/bin/libidn2-0.dll",
+              "sha256": "250c5f755d35a56189c7d557f1ea3b2827f26ff83c563df8a6cedb0114777fc0",
+              "size": 246620
+            },
+            {
+              "path": "qemu/bin/libintl-8.dll",
+              "sha256": "17bdd3de3329156e032949abcf3f0f9163febd0fb9299864b7eff7f31e7c15d4",
+              "size": 301688
+            },
+            {
+              "path": "qemu/bin/libjack64.dll",
+              "sha256": "d210183c128c651127d33a74e3570dd8dbe34e0beafc724a94faa3d05e95980f",
+              "size": 312445
+            },
+            {
+              "path": "qemu/bin/libjbig-0.dll",
+              "sha256": "275a827ba6839d47cfdbe059db1b1b403a92ff26e2b76a29362915487868bef2",
+              "size": 62083
+            },
+            {
+              "path": "qemu/bin/libjpeg-8.dll",
+              "sha256": "c8dfc5947e06651766d8c1be0c20532bf47d9699f01b57dbc13d1441d6f75c14",
+              "size": 927658
+            },
+            {
+              "path": "qemu/bin/libjxl.dll",
+              "sha256": "b03d4014b1b7d17c8260ba9e2c862dd394e4970faf49ce2b5e43bb54c081c934",
+              "size": 4584621
+            },
+            {
+              "path": "qemu/bin/libjxl_cms.dll",
+              "sha256": "153787ce041efaa411c8de8db5ebf16f466e2014c154b1a8d5ab26eddbd552b6",
+              "size": 135884
+            },
+            {
+              "path": "qemu/bin/liblcms2-2.dll",
+              "sha256": "f0baf038c96338e3a7cc75c9fcaca9d10a09c25ae8166ebcc63489fb90022a0e",
+              "size": 444409
+            },
+            {
+              "path": "qemu/bin/liblz4.dll",
+              "sha256": "35f917274bca8f19677ba66f1b3cc3c83568c3249fc43215fc16e76439c8e856",
+              "size": 158649
+            },
+            {
+              "path": "qemu/bin/liblzma-5.dll",
+              "sha256": "9b5d2cdcdb2bf2f89b44166ba115276b2dcd7a3349692e46f922578eaa4d6a03",
+              "size": 188764
+            },
+            {
+              "path": "qemu/bin/liblzo2-2.dll",
+              "sha256": "740e21f9efc3ee270f0823d83722bf044ece12229de061e370ce96c042ab8c40",
+              "size": 140417
+            },
+            {
+              "path": "qemu/bin/libncursesw6.dll",
+              "sha256": "ef780036ce634ec900a070fad3e17fdd6a1350424d82e67490be42238b37dc92",
+              "size": 537666
+            },
+            {
+              "path": "qemu/bin/libnettle-8.dll",
+              "sha256": "0dad1e4809abe704b2cf57fc32b494b35da2ac35d1c478a78d150cd40f1a41fc",
+              "size": 345008
+            },
+            {
+              "path": "qemu/bin/libnfs-14.dll",
+              "sha256": "dfee7a47d455c983d874a15f1596c199b7ff00ccaf80087620a4eb85a556fe41",
+              "size": 326740
+            },
+            {
+              "path": "qemu/bin/libnspr4.dll",
+              "sha256": "e1b72b998900a4cec7814281282fc17d2696af254ed50019deeee45e79b05ba3",
+              "size": 323716
+            },
+            {
+              "path": "qemu/bin/libopus-0.dll",
+              "sha256": "bb712990d8da3488a03c81e26f5f2438d698dd877b730325a9fd64261a2ef4c6",
+              "size": 440696
+            },
+            {
+              "path": "qemu/bin/liborc-0.4-0.dll",
+              "sha256": "987384f641d6e5f9b43c804ac1b24f4533a6a68a54cdf211c1011df9ad07ee85",
+              "size": 446997
+            },
+            {
+              "path": "qemu/bin/libp11-kit-0.dll",
+              "sha256": "f59bf47c701ca691e1ebb35f66ef16d3806fd1351e0df056e09c1a2270a1a934",
+              "size": 1435446
+            },
+            {
+              "path": "qemu/bin/libpango-1.0-0.dll",
+              "sha256": "0b80ec909e3e12d520049e9859f6f1a42d50e2c432b2d4084c0d19f4927200bb",
+              "size": 424113
+            },
+            {
+              "path": "qemu/bin/libpangocairo-1.0-0.dll",
+              "sha256": "5290fc23070e3ca42524954b00a8a23353672b6fabf52ede5587b696bd0910ed",
+              "size": 75326
+            },
+            {
+              "path": "qemu/bin/libpangoft2-1.0-0.dll",
+              "sha256": "a36d47688ed2e2e0908b218d6ae7d2671b3833524334032d6c0a3f4b775b1d44",
+              "size": 110523
+            },
+            {
+              "path": "qemu/bin/libpangowin32-1.0-0.dll",
+              "sha256": "e84b9a68af1fa2e75fb33c7620e37c6e3ece1e0f62e9fa38bde844cae6125c52",
+              "size": 112033
+            },
+            {
+              "path": "qemu/bin/libpcre2-8-0.dll",
+              "sha256": "424c48000f22ee1821637d2f917d3fbc739bb946328f964e30beb410fa8808f3",
+              "size": 706178
+            },
+            {
+              "path": "qemu/bin/libpixman-1-0.dll",
+              "sha256": "1a630030a47b673ad3c4b8f04a81e07d566b44c24d4765c2b287de83f2606477",
+              "size": 741949
+            },
+            {
+              "path": "qemu/bin/libplc4.dll",
+              "sha256": "6d5f4ab0f6da80ba3b8ca83d8d3dffeff1cbc505327c41c8b75d6f18f7b04e6d",
+              "size": 25295
+            },
+            {
+              "path": "qemu/bin/libplds4.dll",
+              "sha256": "3eaede6dda066df4dc6c870e17651aa2dad84d7d06524c1ccdbc0967e95d448f",
+              "size": 21550
+            },
+            {
+              "path": "qemu/bin/libpng16-16.dll",
+              "sha256": "f675b55a4d74bcbfb589b8a98487d370066b280da017bfe2a01adc6160a85641",
+              "size": 259156
+            },
+            {
+              "path": "qemu/bin/libpsl-5.dll",
+              "sha256": "b31fc70eda598a39b65fe2736d815518db0652d641346f75eac40c2a0499b058",
+              "size": 105304
+            },
+            {
+              "path": "qemu/bin/librav1e.dll",
+              "sha256": "6fe18e4a040c471dc13bcea44ecd2c6a3c040971542c6b798627e4c787056acb",
+              "size": 3527680
+            },
+            {
+              "path": "qemu/bin/libsasl2-3.dll",
+              "sha256": "ee1aae8ef597a1aaff5ea109b5daa73d53fa2d2c80d2c8b9c261bad04db155ba",
+              "size": 141875
+            },
+            {
+              "path": "qemu/bin/libsharpyuv-0.dll",
+              "sha256": "ab0c9f61dc69b6bcdff1011e215f8d5fd6e5096aba9be3386ab87f217fbbeffe",
+              "size": 53757
+            },
+            {
+              "path": "qemu/bin/libslirp-0.dll",
+              "sha256": "d767e86b34ea548b93c2b2dcd047589ed7bc71f96aeb8ca6d6a3e33c5e91dac5",
+              "size": 212436
+            },
+            {
+              "path": "qemu/bin/libsnappy.dll",
+              "sha256": "a0692c93212898f29d072d611184828ccaf7add78137fbe977a8504fcc278c21",
+              "size": 55237
+            },
+            {
+              "path": "qemu/bin/libspice-server-1.dll",
+              "sha256": "40ee182d4b0a7293105ed8d8450dff7eb89497f5550bd4752a6be267e533d0ba",
+              "size": 1197827
+            },
+            {
+              "path": "qemu/bin/libssh.dll",
+              "sha256": "b204a0447be77e5a54d28470c984d405314e11423f7945d90baf4bc1c4ab838f",
+              "size": 543605
+            },
+            {
+              "path": "qemu/bin/libssh2-1.dll",
+              "sha256": "2a55bb82888f73f8745a9d85e1a62f5a643bff06ce177f1357023513f2a1c2e2",
+              "size": 268670
+            },
+            {
+              "path": "qemu/bin/libssl-3-x64.dll",
+              "sha256": "c5d4f9950d87cd54e9864e449984b54fa5868d9f07cdafeacc36f0cf790c7667",
+              "size": 1050289
+            },
+            {
+              "path": "qemu/bin/libssp-0.dll",
+              "sha256": "cf6037efa19fd9cbd59402741e201e325bb10f44aca16c56aeff8a7c188178d1",
+              "size": 43432
+            },
+            {
+              "path": "qemu/bin/libstdc++-6.dll",
+              "sha256": "428d22a8a4d25e39edad36851122701b3460c2bcf628884cdd2664530d2dd634",
+              "size": 2461848
+            },
+            {
+              "path": "qemu/bin/libsystre-0.dll",
+              "sha256": "374a69dd25b4dbce9e9099ea4aa1d94deccbe1369ffc5aefb09526241c442a65",
+              "size": 14157
+            },
+            {
+              "path": "qemu/bin/libtasn1-6.dll",
+              "sha256": "e69598aaed5f4ae9fa6f3803831665296c8677e8f0cf865840fa28b88f2c093e",
+              "size": 111905
+            },
+            {
+              "path": "qemu/bin/libthai-0.dll",
+              "sha256": "420e08cedaf9daaabcf8f6c92349d9dadb7b5ad9e4e79d1126bb2a55a7cdbe09",
+              "size": 69739
+            },
+            {
+              "path": "qemu/bin/libtiff-6.dll",
+              "sha256": "33b46b399327b3bcd7cefb63ca4eff7c0696cdf30de37a7ad20d946261e7cdac",
+              "size": 600981
+            },
+            {
+              "path": "qemu/bin/libtre-5.dll",
+              "sha256": "de0696cbb569d8afd25d8504ce4f69e41555a06c43ffe51ed07eaabef4528752",
+              "size": 98563
+            },
+            {
+              "path": "qemu/bin/libunistring-5.dll",
+              "sha256": "70813b4aaa82f8b0999d8c2fdd4c49c6d31035f17325f5f138f39f7273449adf",
+              "size": 2226615
+            },
+            {
+              "path": "qemu/bin/libusb-1.0.dll",
+              "sha256": "eddd25df84b078158f477dfce80b26500f91ecdb5af850581d2f5d09d6f21c26",
+              "size": 229358
+            },
+            {
+              "path": "qemu/bin/libusbredirparser-1.dll",
+              "sha256": "085806c137047cc195608509b1fa935dfcfa633877b4780e6e23fb5e3e0a86cf",
+              "size": 66480
+            },
+            {
+              "path": "qemu/bin/libvirglrenderer-1.dll",
+              "sha256": "b5e811189b0d7f0e61c800440fc98677fb4ad48ec30dc8aef58601169346d086",
+              "size": 874680
+            },
+            {
+              "path": "qemu/bin/libwebp-7.dll",
+              "sha256": "c6c21a10f8cfe13270832e64640b82709e1d87b956b5f15af435a6c25acd6bbf",
+              "size": 749724
+            },
+            {
+              "path": "qemu/bin/libwebpdemux-2.dll",
+              "sha256": "10fd43e1820a03dea175e3c4a7c96ba0463d41971f4ec75dbd375d10b585446a",
+              "size": 25726
+            },
+            {
+              "path": "qemu/bin/libwinpthread-1.dll",
+              "sha256": "3eaccc6167049ce7c080e61834cf51797a5a972002dfe8b16218e13a3fff2e62",
+              "size": 64403
+            },
+            {
+              "path": "qemu/bin/libyuv.dll",
+              "sha256": "f77a9f75be1e798a68982519223acd142c21c89068849f1dfc6c3aea139d7b72",
+              "size": 1004593
+            },
+            {
+              "path": "qemu/bin/libzstd.dll",
+              "sha256": "b13d4f30b93c96823473d742dda0075f7334cba03a40c33d8a7dc282e37b1500",
+              "size": 1196744
+            },
+            {
+              "path": "qemu/bin/nss3.dll",
+              "sha256": "7be2a3be174603bf8c2c61b190c3b1bcfd5da3f7a609c5118ba1fb43a5830e9d",
+              "size": 1398931
+            },
+            {
+              "path": "qemu/bin/nssutil3.dll",
+              "sha256": "c834bc86f51e547037d10b055c49e294c83f2a68a5a008749c82630db39c495f",
+              "size": 169084
+            },
+            {
+              "path": "qemu/bin/qemu-img.exe",
+              "sha256": "049b58d912881811a8cdfc94108310fbbd0e5d7fd30c8145e96150d310d83afa",
+              "size": 1909384
+            },
+            {
+              "path": "qemu/bin/qemu-system-x86_64.exe",
+              "sha256": "57448131c0fbaed74e059ab0f12b97d6ec278c0215330e585004102859a2be71",
+              "size": 24884360
+            },
+            {
+              "path": "qemu/bin/zlib1.dll",
+              "sha256": "cb7ab3788d10940df874acd97b1821bbb5ee4a91f3eec11982bb5bf7a3c96443",
+              "size": 120814
+            },
+            {
+              "path": "qemu/share/QEMU,cgthree.bin",
+              "sha256": "a99f3a06fdac5cf5d72bd0fd24647d897302c3ff8e918add65168185f8cbdf4d",
+              "size": 850
+            },
+            {
+              "path": "qemu/share/QEMU,tcx.bin",
+              "sha256": "92da99a770ab24f96c33c78382940cac8b25e88cb110634c1b32aa2d8cb852e7",
+              "size": 1402
+            },
+            {
+              "path": "qemu/share/ast27x0_bootrom.bin",
+              "sha256": "b0b71ef2909f6dd063f8a073be3e504317916b171f72c5423526efd6e5155927",
+              "size": 16408
+            },
+            {
+              "path": "qemu/share/bios-256k.bin",
+              "sha256": "ae6f6aa973aaccc143f57aa960fb035fd9de4daee4ad0cd713322f8c259e7650",
+              "size": 262144
+            },
+            {
+              "path": "qemu/share/bios-microvm.bin",
+              "sha256": "d226177d125aaf1b91e507738f4e9a0ade9474169b211751f78be08008cb394c",
+              "size": 131072
+            },
+            {
+              "path": "qemu/share/bios.bin",
+              "sha256": "3dfd946d0c03ab0e022f84f10c3eb5f1dd507761f73e7d8067511ba35a10f776",
+              "size": 131072
+            },
+            {
+              "path": "qemu/share/edk2-i386-code.fd",
+              "sha256": "c8161f6e8464778e13795297e87f5e83cf97c8987480eea1d80742f6c98c18a9",
+              "size": 3653632
+            },
+            {
+              "path": "qemu/share/edk2-i386-secure-code.fd",
+              "sha256": "2c5e36fc70b391532ceff5bc9b410c6e0fb29b486906e91577f5818368b0ce78",
+              "size": 3653632
+            },
+            {
+              "path": "qemu/share/edk2-i386-vars.fd",
+              "sha256": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
+              "size": 540672
+            },
+            {
+              "path": "qemu/share/edk2-licenses.txt",
+              "sha256": "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c",
+              "size": 42903
+            },
+            {
+              "path": "qemu/share/edk2-x86_64-code.fd",
+              "sha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a",
+              "size": 3653632
+            },
+            {
+              "path": "qemu/share/edk2-x86_64-secure-code.fd",
+              "sha256": "32807682a9e5c0e2d192ecb6077941d4be8bcfa6b9cd6e60830c3a9f48c0555a",
+              "size": 3653632
+            },
+            {
+              "path": "qemu/share/efi-e1000.rom",
+              "sha256": "f37222fcdf0481bfbaf7a16d9aaf740aeb41d3d24c187801eb6e9a628cec0fc8",
+              "size": 159232
+            },
+            {
+              "path": "qemu/share/efi-e1000e.rom",
+              "sha256": "102c20348be2d0ebe45a77b076b31848182c2f7b4364775b6bc2ece6e97b4024",
+              "size": 159232
+            },
+            {
+              "path": "qemu/share/efi-eepro100.rom",
+              "sha256": "2b5b55ba8afae7b5ef7116606babf60e6ceaa531c345d54542857cc3fbe3912e",
+              "size": 159232
+            },
+            {
+              "path": "qemu/share/efi-ne2k_pci.rom",
+              "sha256": "9925e0a34547118110479d8fc4e01092a0a73e0a236416e9ff862655b46751f7",
+              "size": 157696
+            },
+            {
+              "path": "qemu/share/efi-pcnet.rom",
+              "sha256": "71c494fde94efa9871cf43868d7e3c8f4190e406d47a5102a2a21b36ded8a162",
+              "size": 157696
+            },
+            {
+              "path": "qemu/share/efi-rtl8139.rom",
+              "sha256": "4cdd69a7f5c6ce7aec3a3f20a034dc80e1d22aa37a739c364378952d997a32c7",
+              "size": 160768
+            },
+            {
+              "path": "qemu/share/efi-virtio.rom",
+              "sha256": "26be36901db7f8181c306cc62bd74891d8646528965a78e40cceadba5dd7c8e7",
+              "size": 160768
+            },
+            {
+              "path": "qemu/share/efi-vmxnet3.rom",
+              "sha256": "33e833123ad9831df94b2d623a17f91e4c779e3cb799baa97058f5972676a32a",
+              "size": 156672
+            },
+            {
+              "path": "qemu/share/hppa-firmware.img",
+              "sha256": "6d4a7dbe8c62b7574e859a86f40d93647ee32718c92031373948d6d495c2d236",
+              "size": 167644
+            },
+            {
+              "path": "qemu/share/hppa-firmware64.img",
+              "sha256": "ba54d990a64b7cf2f8672a3e6fd6f69cc4c92228e8bf52d1b0be2e8b54303e8f",
+              "size": 206104
+            },
+            {
+              "path": "qemu/share/keymaps/ar",
+              "sha256": "059ab719df4296edb800d399501e3823e1e6f470cc06a3a4564f4bb2dbd5c1fc",
+              "size": 28605
+            },
+            {
+              "path": "qemu/share/keymaps/bepo",
+              "sha256": "01ccdb7e2d0b20f517e03d39cc70802ad83dfc1ed2e5d50ff9b4a4f77e37a9f8",
+              "size": 27809
+            },
+            {
+              "path": "qemu/share/keymaps/cz",
+              "sha256": "3664b3f13e6cfff0e6d05f12000aa6610eff04f570707261ec35ca830ded6c36",
+              "size": 29209
+            },
+            {
+              "path": "qemu/share/keymaps/da",
+              "sha256": "95ef0c168f0b25e936a7ff944da820a43af8028b515cc6709724f457e105c187",
+              "size": 29230
+            },
+            {
+              "path": "qemu/share/keymaps/de",
+              "sha256": "cda7dc9656f007ca3e88e5bac50f20c7f61f934bcec2e87c6d61859e632ddb98",
+              "size": 29183
+            },
+            {
+              "path": "qemu/share/keymaps/de-ch",
+              "sha256": "3260cb64fdcdf48e2b53c5d0573dc2a9410d7d3aae227ed42dda945f9ab74e06",
+              "size": 29214
+            },
+            {
+              "path": "qemu/share/keymaps/en-gb",
+              "sha256": "e14229b7f9165bf226bf4de968fd5f6a504014a2179de08c2b2184cefe68174e",
+              "size": 29219
+            },
+            {
+              "path": "qemu/share/keymaps/en-us",
+              "sha256": "52cf4c523e686078699ed58761c7e1443080305237a5f67a3716832570c5c8e5",
+              "size": 27086
+            },
+            {
+              "path": "qemu/share/keymaps/es",
+              "sha256": "d9b1da8193232882705bd4a312c0923b6d91268f1e1a8eed2afbd7fc37681c06",
+              "size": 29203
+            },
+            {
+              "path": "qemu/share/keymaps/et",
+              "sha256": "95af1e25132185e3cb271d491086ccf09cb667033afb718f1a11e974e80a838f",
+              "size": 27291
+            },
+            {
+              "path": "qemu/share/keymaps/fi",
+              "sha256": "4c5cd5359c18635187d7af9570088a7bbd21f96d961aedbc4c9fb1e5df099281",
+              "size": 28604
+            },
+            {
+              "path": "qemu/share/keymaps/fo",
+              "sha256": "3750b8090caea3cf6c827b97f5ecc2d1172c33d960141c50f96e61c53f682ccf",
+              "size": 29217
+            },
+            {
+              "path": "qemu/share/keymaps/fr",
+              "sha256": "60d9baa3565b7727b4178704100bffb02cbd5b527a9dcc9f9ca76d76767b166e",
+              "size": 29204
+            },
+            {
+              "path": "qemu/share/keymaps/fr-be",
+              "sha256": "522b5e758375e3d796fba096a46077766bd44548c8c61a4abe946e3116c1ad97",
+              "size": 29211
+            },
+            {
+              "path": "qemu/share/keymaps/fr-ca",
+              "sha256": "9ee3fc13beec6e74f40fb6d150d7fe3b0afe4557fdf0769601e662a122a88cc0",
+              "size": 27564
+            },
+            {
+              "path": "qemu/share/keymaps/fr-ch",
+              "sha256": "7b2ad2929f3b7b4f5d60176bd7e1852f91efbcfe2700e8df9bc9b891609a7170",
+              "size": 29215
+            },
+            {
+              "path": "qemu/share/keymaps/hr",
+              "sha256": "e8391ed09015ce8459a98e3470daddd3a6d95c4c7e93b750098f5a321fd57482",
+              "size": 29255
+            },
+            {
+              "path": "qemu/share/keymaps/hu",
+              "sha256": "763a938ed2fdd224b9cb8ad606d02aabc93a0e3fb7a5e5e9caafa0ec8c05d422",
+              "size": 29207
+            },
+            {
+              "path": "qemu/share/keymaps/is",
+              "sha256": "6eb4e5bd93ca2f7a2059a31fd014444108eb684ecd97902da2492b0a0f6e3cdc",
+              "size": 29254
+            },
+            {
+              "path": "qemu/share/keymaps/it",
+              "sha256": "12d090cdcb6af0e95a0c0330b8b7f0ac0446ab8cf7140b4f8c6c797c08e9c219",
+              "size": 29312
+            },
+            {
+              "path": "qemu/share/keymaps/ja",
+              "sha256": "a4561aefcc2fd2f4ba01604001c9c0dc67469514ea0a665063b72e79d5d9c687",
+              "size": 27163
+            },
+            {
+              "path": "qemu/share/keymaps/lt",
+              "sha256": "0bfc98e913451c0b9082d0317deffa03c6f0c53a1422cb4f4c1ef64dc3939d2f",
+              "size": 29166
+            },
+            {
+              "path": "qemu/share/keymaps/lv",
+              "sha256": "be4f1e28325ae2ea927bd51e31863a327e64c0a938725fd02c2a7260660bdf77",
+              "size": 28618
+            },
+            {
+              "path": "qemu/share/keymaps/mk",
+              "sha256": "71068ffe163ce6684b35f423e897e00c97debe0c3df555c43d26b46a79ca68e7",
+              "size": 27685
+            },
+            {
+              "path": "qemu/share/keymaps/nl",
+              "sha256": "70cb1b41f184d61520867e639e6b69cddea4b0e2458c5502c7c40512301876c7",
+              "size": 29268
+            },
+            {
+              "path": "qemu/share/keymaps/no",
+              "sha256": "95b3fe5258264b827ba01acc7a774bd9edbaec52c54e582a0737c33087a92514",
+              "size": 29563
+            },
+            {
+              "path": "qemu/share/keymaps/pl",
+              "sha256": "5f3da802f81f385c58179272e48c4f8680dfdfe55383c504a6d84b3b7a8aadfb",
+              "size": 29327
+            },
+            {
+              "path": "qemu/share/keymaps/pt",
+              "sha256": "29161e1b8b61b761c3f3bff237ca73ce4ee3316a99090890b32469824b5eed8a",
+              "size": 29195
+            },
+            {
+              "path": "qemu/share/keymaps/pt-br",
+              "sha256": "fbb9491c0bfc4253cced9d8a20965aca98d0249c4626fe6e7d31358b24e34e8d",
+              "size": 29175
+            },
+            {
+              "path": "qemu/share/keymaps/ru",
+              "sha256": "afa015a736cd935fc38a0df62fd6ab2f3c64b44c48b3e6d95969cbbfcdc43e91",
+              "size": 27704
+            },
+            {
+              "path": "qemu/share/keymaps/sl",
+              "sha256": "bea8fe8ac0ca281038ac0e1788c39f090507ff0646bd4f57cc18f6873b030147",
+              "size": 4632
+            },
+            {
+              "path": "qemu/share/keymaps/sv",
+              "sha256": "97731fbe91f254d81c005ffc232180a8dd7baeb6d699f0f0fc15e341672f96b3",
+              "size": 3346
+            },
+            {
+              "path": "qemu/share/keymaps/th",
+              "sha256": "6dd9562a2b10c81f658ad96075fd87832777e87357620e89c7d070e4097fbbb9",
+              "size": 27829
+            },
+            {
+              "path": "qemu/share/keymaps/tr",
+              "sha256": "f59f8cc154f0dc8b45166b524b9c1e649ba027e39381aac286663ad2227ddce8",
+              "size": 29142
+            },
+            {
+              "path": "qemu/share/kvmvapic.bin",
+              "sha256": "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27",
+              "size": 9216
+            },
+            {
+              "path": "qemu/share/linuxboot.bin",
+              "sha256": "1ecfb26c19da9dc00cdec0d0d738db69aeea4f1231c0c0ffc483ff69b3cda6ce",
+              "size": 1024
+            },
+            {
+              "path": "qemu/share/linuxboot_dma.bin",
+              "sha256": "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950",
+              "size": 1536
+            },
+            {
+              "path": "qemu/share/multiboot.bin",
+              "sha256": "13a3f9f119797b8776105f020f36572ce6a20fa2c60d3b8112818bfaefcdd348",
+              "size": 1024
+            },
+            {
+              "path": "qemu/share/multiboot_dma.bin",
+              "sha256": "e01667420ee78a318ea44627d2dd68058d3377d024e6eb7237700afe2e86507d",
+              "size": 1024
+            },
+            {
+              "path": "qemu/share/npcm7xx_bootrom.bin",
+              "sha256": "8970dd37bd4f2a7f11042e161030f7f2e8e2bed26dce2470a6fa315caf1ba7e8",
+              "size": 672
+            },
+            {
+              "path": "qemu/share/npcm8xx_bootrom.bin",
+              "sha256": "5b94af8d4351979ccb224a28d3b558c65ff0d6383d8ee29e42307865f142779d",
+              "size": 672
+            },
+            {
+              "path": "qemu/share/openbios-ppc",
+              "sha256": "d887db7ae55689612a4355d49f3eee74b492e27272fa3477edcd4e7f414aae94",
+              "size": 677200
+            },
+            {
+              "path": "qemu/share/openbios-sparc32",
+              "sha256": "f623853eb59c276e42b1d74c020ae56904dd9cb02916cea9156daa7c42781ae7",
+              "size": 382080
+            },
+            {
+              "path": "qemu/share/openbios-sparc64",
+              "sha256": "377af41537b4e51f4ee76d704e97c4eb81b1e1d165275d94f103b7dc631117e8",
+              "size": 1593408
+            },
+            {
+              "path": "qemu/share/opensbi-riscv32-generic-fw_dynamic.bin",
+              "sha256": "bf3798af44effe522ae2ec801a103bf012179f170210ff8bf217dbac56c2af51",
+              "size": 268312
+            },
+            {
+              "path": "qemu/share/opensbi-riscv64-generic-fw_dynamic.bin",
+              "sha256": "0e6f495e3313e6e2a6e7d5a5dd613a76623bc65c230b6058bb60c372331ef12c",
+              "size": 272504
+            },
+            {
+              "path": "qemu/share/palcode-clipper",
+              "sha256": "9f8da7264c7438fe4a24a2215e81893586f5cfafcd6e5fd0059fccc31a4e8839",
+              "size": 153728
+            },
+            {
+              "path": "qemu/share/pnv-pnor.bin",
+              "sha256": "241ac7576721f565abd8b492b8acda036c72d233e03d1f78bddbd7b1599d863f",
+              "size": 139264
+            },
+            {
+              "path": "qemu/share/pvh.bin",
+              "sha256": "918ff03a118615c2f4611a5df2d9496aabe099b5cfaaf69e544ebf973305d59d",
+              "size": 1536
+            },
+            {
+              "path": "qemu/share/pxe-e1000.rom",
+              "sha256": "981a728f95b7a01645645e9b753cfb764c9eb59266fa888ac58d7008fbb48c10",
+              "size": 67072
+            },
+            {
+              "path": "qemu/share/pxe-eepro100.rom",
+              "sha256": "07b89a742e0f6d0e92dafe57b0f28c493436d0e1e07b7b77e728490c1f7b45dd",
+              "size": 61440
+            },
+            {
+              "path": "qemu/share/pxe-ne2k_pci.rom",
+              "sha256": "bb9c0eaad36b9b4ce26c5f348bd05a832c8bf83ef38391db0ce9b51de8523ac7",
+              "size": 61440
+            },
+            {
+              "path": "qemu/share/pxe-pcnet.rom",
+              "sha256": "92358396c05b3346c6bfd52bbf2a47978d0a8c6ddea932ee091a24faefbd489e",
+              "size": 61440
+            },
+            {
+              "path": "qemu/share/pxe-rtl8139.rom",
+              "sha256": "d491351e37a50eb5a40e98a9f6b4d85010ee60fb9e64129d65ea10839287f138",
+              "size": 61440
+            },
+            {
+              "path": "qemu/share/pxe-virtio.rom",
+              "sha256": "6994337fe07783a6233072e33771dc4f58260edc3269debe677a5227b264bfdc",
+              "size": 60416
+            },
+            {
+              "path": "qemu/share/qboot.rom",
+              "sha256": "9b9dfc6c25740d6225625570d71cab6805cc9216e68c8932e343266daaeb8c4b",
+              "size": 65536
+            },
+            {
+              "path": "qemu/share/qemu-nsis.bmp",
+              "sha256": "93f79a2b6e0f97bc7b7c75ded89a3c4c7657af37c087cf067470771e0affda9c",
+              "size": 154542
+            },
+            {
+              "path": "qemu/share/qemu_vga.ndrv",
+              "sha256": "d8697354bde8a7ac9e6fe3a5fbca03698de623e95433a59c248e8e09b882c6b8",
+              "size": 18752
+            },
+            {
+              "path": "qemu/share/s390-ccw.img",
+              "sha256": "c9932372c029cf2eb1c13a91ae029a8aa59d15d7aff093f58077375d8932f729",
+              "size": 87824
+            },
+            {
+              "path": "qemu/share/skiboot.lid",
+              "sha256": "bad55219becfc1198a3dfc0cb33aa9e27eb97c0f447f499031044f920d708a7e",
+              "size": 2592960
+            },
+            {
+              "path": "qemu/share/slof.bin",
+              "sha256": "d465db808aa6a760000e065adf957b504dd0ddfc129beb56e73ab34ff0841425",
+              "size": 996184
+            },
+            {
+              "path": "qemu/share/trace-events-all",
+              "sha256": "e5f5e265f03f569bd2c73a12efb075a66c4b9931d2a3633385e20f3d4b5fb35b",
+              "size": 533991
+            },
+            {
+              "path": "qemu/share/u-boot-sam460-20100605.bin",
+              "sha256": "be88ed96a6f50d5ba8ad7bf019f48e7f73acee95402d90d0dac3775d9c7a8d03",
+              "size": 524288
+            },
+            {
+              "path": "qemu/share/u-boot.e500",
+              "sha256": "f0250e391566bca7b5e643c43b761ab9629a0b82427792a772e80c8b97836425",
+              "size": 421720
+            },
+            {
+              "path": "qemu/share/vgabios-ati.bin",
+              "sha256": "f033484968c31c066c0e9fbc77127e0d41211496c7559f57076c9344885665b0",
+              "size": 39424
+            },
+            {
+              "path": "qemu/share/vgabios-bochs-display.bin",
+              "sha256": "da07e26661279edb7935284a99f8ddfa77dbf04ddb939e4a8c7bc7e36e40cdc7",
+              "size": 28672
+            },
+            {
+              "path": "qemu/share/vgabios-cirrus.bin",
+              "sha256": "10ecbac600620eb589f0c6d98f3f32a073d745c8a7f390b1704155d46a6b59d7",
+              "size": 39424
+            },
+            {
+              "path": "qemu/share/vgabios-qxl.bin",
+              "sha256": "33f6e0775ff725026e6f7eba21c8a0ad816ecfe238c4923fa26e8eeaa2aa0b04",
+              "size": 39424
+            },
+            {
+              "path": "qemu/share/vgabios-ramfb.bin",
+              "sha256": "24f6b98b2c263f3f562b1180df23e949f7dd27f194fa26aeba27f36bbf6265c6",
+              "size": 28672
+            },
+            {
+              "path": "qemu/share/vgabios-stdvga.bin",
+              "sha256": "e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472",
+              "size": 39424
+            },
+            {
+              "path": "qemu/share/vgabios-virtio.bin",
+              "sha256": "02853140c262001ecb7245b151ffe47a0f0c79767a6fb2a9eb60f5f1938c5cee",
+              "size": 39424
+            },
+            {
+              "path": "qemu/share/vgabios-vmware.bin",
+              "sha256": "00bfccc4e09b832a98a727c0fa5bceaaad0556e38b7718f5a6579189abbe627b",
+              "size": 39424
+            },
+            {
+              "path": "qemu/share/vgabios.bin",
+              "sha256": "a7ea86bb06a58ff969fd0942e73b8eae00cb58e4c90bccbd900f6a3a01f54fbb",
+              "size": 38912
+            },
+            {
+              "path": "qemu/share/vof-nvram.bin",
+              "sha256": "cf97201f9403212ab75287bf209bfb7710cb5f253e8fe80723cf43760a9e8a12",
+              "size": 16384
+            },
+            {
+              "path": "qemu/share/vof.bin",
+              "sha256": "8c88070f252075111468e7b2a8043209e7798c3fb136326227390ea50f168f13",
+              "size": 3456
+            }
+          ],
+          "id": "qemu",
+          "kind": "zip",
+          "platforms": [
+            "windows-amd64"
+          ],
+          "required": true,
+          "sha256": "f28c322f6e95d9cc95db9f028a9be77c93f8807af8783fe4817861597dc2a5ca",
+          "size": 55014359,
+          "target": "data",
+          "tier": 2,
+          "version": "8.2.0-r2"
+        },
+        {
+          "asset": "pwnbox-kernel-6.12-lts-r1.zip",
+          "files": [
+            {
+              "path": "initramfs/initramfs-6.12-lts-amd64.img",
+              "sha256": "11a6ede070cf01a34ae2668cd71e784af361c9ba0c7a4bd125203cc1139b16f3",
+              "size": 45793630
+            },
+            {
+              "path": "initramfs/initramfs-6.12-lts-amd64.img.build-version",
+              "sha256": "d1e64eec6c436eabf3e7c728ab9969232e54af2643ee5c0cc00e1527d16c2eaa",
+              "size": 2276
+            },
+            {
+              "path": "kernels/current",
+              "sha256": "b092c5328181eb42e382c1edf2426c5ce2b03d5048545536f5365f7af0488a05",
+              "size": 8
+            },
+            {
+              "path": "kernels/vmlinuz-6.12-lts-amd64",
+              "sha256": "0e37077ba33e7aa2bcbebc824f904db43f7bdc78652bb2ce3d9a966fde3e3bee",
+              "size": 11797504
+            },
+            {
+              "path": "kernels/vmlinuz-6.12-lts.info",
+              "sha256": "d15ba165928354bc1c871a8aeec79ef78fea364173eda4d152df12b212127f23",
+              "size": 15
+            }
+          ],
+          "id": "kernel",
+          "kind": "zip",
+          "platforms": [
+            "windows-amd64",
+            "windows-arm64",
+            "darwin-amd64",
+            "darwin-arm64",
+            "linux-amd64",
+            "linux-arm64"
+          ],
+          "required": true,
+          "sha256": "6d0136db9c0eeada6034689eb3afa586af82f30829cc5afd0e6aa8eda8b14d0f",
+          "size": 57189881,
+          "target": "data",
+          "tier": 2,
+          "version": "6.12-lts-r1"
+        },
+        {
+          "asset": "pwnbox-pwn-ubuntu24.oci.tar",
+          "files": [
+            {
+              "path": "pwnbox-pwn-ubuntu24.oci.tar",
+              "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502",
+              "size": 572067840
+            }
+          ],
+          "id": "image",
+          "kind": "file",
+          "platforms": [
+            "windows-amd64",
+            "windows-arm64",
+            "darwin-amd64",
+            "darwin-arm64",
+            "linux-amd64",
+            "linux-arm64"
+          ],
+          "required": false,
+          "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502",
           "size": 572067840,
-          "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502"
+          "target": "data/incoming",
+          "tier": 3,
+          "version": "ubuntu24-r3"
         }
       ]
     }
-  ]
+  },
+  "components": [
+    {
+      "asset": "pwnbox-runtime-1.0.2-win64.zip",
+      "files": [
+        {
+          "path": "runtime_windows_amd64.exe",
+          "sha256": "9caf9150023313c3261009a14433f40d42b840b72b09b4a42f3a4d52a0bed3ce",
+          "size": 28738048
+        }
+      ],
+      "id": "runtime",
+      "kind": "zip",
+      "platforms": [
+        "windows-amd64"
+      ],
+      "required": true,
+      "sha256": "b1d02979fd0fd71b8202b218599779cf8dddc2ff89c2e5a410a6c2ef22a3c35e",
+      "size": 18342322,
+      "target": "install",
+      "tier": 1,
+      "version": "1.0.2"
+    },
+    {
+      "asset": "pwnbox-qemu-8.2.0-r2-win64.zip",
+      "files": [
+        {
+          "path": "qemu/bin/SDL2.dll",
+          "sha256": "1c7498cde9a97322718bedbb790f42783b5dadfb3dcee8bf8b1aa2199c6a3d28",
+          "size": 2403231
+        },
+        {
+          "path": "qemu/bin/SDL2_image.dll",
+          "sha256": "3f22038ac94ede8495106bce5120cea8f027ee8161319b66a7f32c9ecd36c918",
+          "size": 134689
+        },
+        {
+          "path": "qemu/bin/brlapi-0.8.dll",
+          "sha256": "de4dcc2ed566e5f900eac322007a55a39cc51a5e157211df5e4f366e095b965a",
+          "size": 115200
+        },
+        {
+          "path": "qemu/bin/libLerc.dll",
+          "sha256": "4ab688c7c5c4afdfee0f519f942759137067a7876a1c1bb825ee575b0a5760b1",
+          "size": 761261
+        },
+        {
+          "path": "qemu/bin/libSvtAv1Enc-3.dll",
+          "sha256": "7cb4f0bdc9cfba105e0583277b00dc8024c5b22970ae7d87c04eab6bc76ff9b8",
+          "size": 7934578
+        },
+        {
+          "path": "qemu/bin/libaom.dll",
+          "sha256": "c79fb06cc7e3cd414941de2d36cc4b80169947f9fbf75894ad13c286df624297",
+          "size": 9629635
+        },
+        {
+          "path": "qemu/bin/libatk-1.0-0.dll",
+          "sha256": "71e4fb74b2ad65b0dd759042ddcfcc3513b17c3a6d36158e704ad38e7b75b54f",
+          "size": 160724
+        },
+        {
+          "path": "qemu/bin/libavif-16.dll",
+          "sha256": "993551b57e63f1d465b060ba3e2721393d1db583de3ab04a46cd943c6a912c0e",
+          "size": 297522
+        },
+        {
+          "path": "qemu/bin/libbrotlicommon.dll",
+          "sha256": "276a12fc7249af3fdd604609d4a46386082f760324afbd83008f72edf304880a",
+          "size": 143429
+        },
+        {
+          "path": "qemu/bin/libbrotlidec.dll",
+          "sha256": "368fa8da7478a441e07ff1c6ab2d20adc8e16b2dfe4dc9231c51f600e914ed92",
+          "size": 60413
+        },
+        {
+          "path": "qemu/bin/libbrotlienc.dll",
+          "sha256": "505730ac0a25745bb822205d1e8f40205b99f2b97899a8582f393b57b1a6ae81",
+          "size": 756620
+        },
+        {
+          "path": "qemu/bin/libbz2-1.dll",
+          "sha256": "b79cd3a7102e359ef6324e98966a67939e58ec2b651ae2847cae84a4dfa453f7",
+          "size": 100964
+        },
+        {
+          "path": "qemu/bin/libcacard-0.dll",
+          "sha256": "7822f3beeb6c4eb7055085eab7ef18a612c9c316230f1bff05e8fe6ea8307279",
+          "size": 103573
+        },
+        {
+          "path": "qemu/bin/libcairo-2.dll",
+          "sha256": "d7ff0c9c2d524b6832f73d743aa36f7d00fbbdf596601862537af2ce6fd3c1fa",
+          "size": 1247676
+        },
+        {
+          "path": "qemu/bin/libcairo-gobject-2.dll",
+          "sha256": "ee69432ec3b5850877a62b8ccecac06b121e93f111c74c4628d6e49d3740f06e",
+          "size": 35747
+        },
+        {
+          "path": "qemu/bin/libcapstone.dll",
+          "sha256": "3b1f90527301e889ab164d60286db5837bb1028644e4151ff17cc5efa18df57f",
+          "size": 7938727
+        },
+        {
+          "path": "qemu/bin/libcrypto-3-x64.dll",
+          "sha256": "60904c0255240c0e1fdb054375ddeeddd4b58e22bbd4197584d23dea560993c1",
+          "size": 5793378
+        },
+        {
+          "path": "qemu/bin/libcurl-4.dll",
+          "sha256": "6c81f461ba0e141861767e19ea4934e8c91c36ff5e7983a7d5a5031f2369452f",
+          "size": 1057900
+        },
+        {
+          "path": "qemu/bin/libdatrie-1.dll",
+          "sha256": "f760aef8a31b7c3670484ca4eabab1ab8e95c14052167e191463f6371c3f0850",
+          "size": 34386
+        },
+        {
+          "path": "qemu/bin/libdav1d-7.dll",
+          "sha256": "df1875476b4be061511352c4a61333b63c703adac7ff2c980d2240ea986157cd",
+          "size": 1842208
+        },
+        {
+          "path": "qemu/bin/libdb-6.2.dll",
+          "sha256": "4035b713d0b127c87a6f369950fe9fde052f042438e5a7cf53df0959a8349c90",
+          "size": 1534932
+        },
+        {
+          "path": "qemu/bin/libdeflate.dll",
+          "sha256": "d8029a5604bba71ff37f487e7a61f16e7b5c32113f941ccd43c9b4e955ee697e",
+          "size": 99228
+        },
+        {
+          "path": "qemu/bin/libepoxy-0.dll",
+          "sha256": "8e7d48294d79eb5b1f44cd7c2a637239d8ddcdabaedea12bf9fb7ca919d1a37a",
+          "size": 1771389
+        },
+        {
+          "path": "qemu/bin/libexpat-1.dll",
+          "sha256": "fa6b1cc24bdc46d787579493ddb50c34f8cb6c50a874ed537e2fb705bc53b3b5",
+          "size": 193579
+        },
+        {
+          "path": "qemu/bin/libfdt-1.dll",
+          "sha256": "4f1647c82ffb262c5c28dd7f3e91a550a5ff8ec142677534b75735452447b051",
+          "size": 42009
+        },
+        {
+          "path": "qemu/bin/libffi-8.dll",
+          "sha256": "99e4b68e06f6cd0fef759ff5137bd1ec8fa83364702e91a8feaacf60899f95a5",
+          "size": 35245
+        },
+        {
+          "path": "qemu/bin/libfontconfig-1.dll",
+          "sha256": "a8e329886184dc33f55082d29f18a33e244c1b0377bd069d9542b66a01221724",
+          "size": 345383
+        },
+        {
+          "path": "qemu/bin/libfreetype-6.dll",
+          "sha256": "67434ed595661d1029850d52578c3068d8d23bfdb4c73c300a446dbac7b1e151",
+          "size": 787954
+        },
+        {
+          "path": "qemu/bin/libfribidi-0.dll",
+          "sha256": "84930fd86a3b46b62794a3bbaff21fbbaeaade5ff7cdc70be7f717ad29af87ed",
+          "size": 156403
+        },
+        {
+          "path": "qemu/bin/libgcc_s_seh-1.dll",
+          "sha256": "2de4355648441db0230a9aba1a149fc829b094f83c14c37ea3f775356d33d8b1",
+          "size": 150196
+        },
+        {
+          "path": "qemu/bin/libgdk-3-0.dll",
+          "sha256": "43c108554be07c6fcefbfbb3742f272c0057df68f7323e39d0b9d90ffa8ced35",
+          "size": 1384322
+        },
+        {
+          "path": "qemu/bin/libgdk_pixbuf-2.0-0.dll",
+          "sha256": "a036964635aef7f4c084e428cadcd7aa0151c72dbde2d0b2a420350f3c124f8c",
+          "size": 353512
+        },
+        {
+          "path": "qemu/bin/libgio-2.0-0.dll",
+          "sha256": "c59d23f01b544e114b5d99a9a1bf2739ca75e570bc562f72badfe997a6c05298",
+          "size": 1861924
+        },
+        {
+          "path": "qemu/bin/libglib-2.0-0.dll",
+          "sha256": "8464f89ab26f86b824dab013a59cb53eb89d5429514189fcb10a4b71ee42cd3d",
+          "size": 1547062
+        },
+        {
+          "path": "qemu/bin/libgmodule-2.0-0.dll",
+          "sha256": "3e0e2efc7861b9380062ce40a9947195f62639cb2603465e3732029bd28a334b",
+          "size": 26344
+        },
+        {
+          "path": "qemu/bin/libgmp-10.dll",
+          "sha256": "37248cda33845e7c5c35a574e57da762dd0a8268f0270d179f30a33746809681",
+          "size": 679747
+        },
+        {
+          "path": "qemu/bin/libgnutls-30.dll",
+          "sha256": "ebd0e40937e03f97ee59edb72f3865c4f178ce84184fedeb31bd5aa772c23325",
+          "size": 2196690
+        },
+        {
+          "path": "qemu/bin/libgobject-2.0-0.dll",
+          "sha256": "8eda8fb20645fdd3eb457fd0de9ded44d4c04404f054810eab0b4cd23b3c0af3",
+          "size": 357330
+        },
+        {
+          "path": "qemu/bin/libgraphite2.dll",
+          "sha256": "f927efecd958f0e54a24ae297f86cd6aed05e7fc20e5da0882050ab9ec464395",
+          "size": 152538
+        },
+        {
+          "path": "qemu/bin/libgstapp-1.0-0.dll",
+          "sha256": "82bb0829e892cd8f051ca86835fd2c8d59f866c92ab27db04cdf7263b2a33749",
+          "size": 89625
+        },
+        {
+          "path": "qemu/bin/libgstbase-1.0-0.dll",
+          "sha256": "3b9717aa033ce14b3868f35b2e9c6f6f1556ebabcf0a2f37b4f95d0064bbc05d",
+          "size": 538134
+        },
+        {
+          "path": "qemu/bin/libgstreamer-1.0-0.dll",
+          "sha256": "ee61a75b46fe92149c288cfc0ac1685c87c97f2d03804cfda97c0fb3fd198b69",
+          "size": 1416591
+        },
+        {
+          "path": "qemu/bin/libgtk-3-0.dll",
+          "sha256": "65a38894ea2f2cf4cf16ba6085b1b81ec362ac169b0d4cf083ac460d8fd68e1e",
+          "size": 7161918
+        },
+        {
+          "path": "qemu/bin/libharfbuzz-0.dll",
+          "sha256": "cf2772d77bb21ea6195fdff8b5e5ce7b9686c12f3e97e12f531e18e038e74ac0",
+          "size": 1517492
+        },
+        {
+          "path": "qemu/bin/libhogweed-6.dll",
+          "sha256": "cc3a8a5ecbc172aba4ad72423979ca115c1ef8e21ba3fa2afc9e5e7e5b785b8e",
+          "size": 284313
+        },
+        {
+          "path": "qemu/bin/libhwy.dll",
+          "sha256": "fb10f94d66cb593ee9c035907baae24eb0e491b57bf6d1ca34909e76551a37df",
+          "size": 86253
+        },
+        {
+          "path": "qemu/bin/libiconv-2.dll",
+          "sha256": "ff31fa811f9c07cc7fdaa68c9e8bca3a7b4fdf6e0a079a58175ea58ba139c7ae",
+          "size": 1136529
+        },
+        {
+          "path": "qemu/bin/libidn2-0.dll",
+          "sha256": "250c5f755d35a56189c7d557f1ea3b2827f26ff83c563df8a6cedb0114777fc0",
+          "size": 246620
+        },
+        {
+          "path": "qemu/bin/libintl-8.dll",
+          "sha256": "17bdd3de3329156e032949abcf3f0f9163febd0fb9299864b7eff7f31e7c15d4",
+          "size": 301688
+        },
+        {
+          "path": "qemu/bin/libjack64.dll",
+          "sha256": "d210183c128c651127d33a74e3570dd8dbe34e0beafc724a94faa3d05e95980f",
+          "size": 312445
+        },
+        {
+          "path": "qemu/bin/libjbig-0.dll",
+          "sha256": "275a827ba6839d47cfdbe059db1b1b403a92ff26e2b76a29362915487868bef2",
+          "size": 62083
+        },
+        {
+          "path": "qemu/bin/libjpeg-8.dll",
+          "sha256": "c8dfc5947e06651766d8c1be0c20532bf47d9699f01b57dbc13d1441d6f75c14",
+          "size": 927658
+        },
+        {
+          "path": "qemu/bin/libjxl.dll",
+          "sha256": "b03d4014b1b7d17c8260ba9e2c862dd394e4970faf49ce2b5e43bb54c081c934",
+          "size": 4584621
+        },
+        {
+          "path": "qemu/bin/libjxl_cms.dll",
+          "sha256": "153787ce041efaa411c8de8db5ebf16f466e2014c154b1a8d5ab26eddbd552b6",
+          "size": 135884
+        },
+        {
+          "path": "qemu/bin/liblcms2-2.dll",
+          "sha256": "f0baf038c96338e3a7cc75c9fcaca9d10a09c25ae8166ebcc63489fb90022a0e",
+          "size": 444409
+        },
+        {
+          "path": "qemu/bin/liblz4.dll",
+          "sha256": "35f917274bca8f19677ba66f1b3cc3c83568c3249fc43215fc16e76439c8e856",
+          "size": 158649
+        },
+        {
+          "path": "qemu/bin/liblzma-5.dll",
+          "sha256": "9b5d2cdcdb2bf2f89b44166ba115276b2dcd7a3349692e46f922578eaa4d6a03",
+          "size": 188764
+        },
+        {
+          "path": "qemu/bin/liblzo2-2.dll",
+          "sha256": "740e21f9efc3ee270f0823d83722bf044ece12229de061e370ce96c042ab8c40",
+          "size": 140417
+        },
+        {
+          "path": "qemu/bin/libncursesw6.dll",
+          "sha256": "ef780036ce634ec900a070fad3e17fdd6a1350424d82e67490be42238b37dc92",
+          "size": 537666
+        },
+        {
+          "path": "qemu/bin/libnettle-8.dll",
+          "sha256": "0dad1e4809abe704b2cf57fc32b494b35da2ac35d1c478a78d150cd40f1a41fc",
+          "size": 345008
+        },
+        {
+          "path": "qemu/bin/libnfs-14.dll",
+          "sha256": "dfee7a47d455c983d874a15f1596c199b7ff00ccaf80087620a4eb85a556fe41",
+          "size": 326740
+        },
+        {
+          "path": "qemu/bin/libnspr4.dll",
+          "sha256": "e1b72b998900a4cec7814281282fc17d2696af254ed50019deeee45e79b05ba3",
+          "size": 323716
+        },
+        {
+          "path": "qemu/bin/libopus-0.dll",
+          "sha256": "bb712990d8da3488a03c81e26f5f2438d698dd877b730325a9fd64261a2ef4c6",
+          "size": 440696
+        },
+        {
+          "path": "qemu/bin/liborc-0.4-0.dll",
+          "sha256": "987384f641d6e5f9b43c804ac1b24f4533a6a68a54cdf211c1011df9ad07ee85",
+          "size": 446997
+        },
+        {
+          "path": "qemu/bin/libp11-kit-0.dll",
+          "sha256": "f59bf47c701ca691e1ebb35f66ef16d3806fd1351e0df056e09c1a2270a1a934",
+          "size": 1435446
+        },
+        {
+          "path": "qemu/bin/libpango-1.0-0.dll",
+          "sha256": "0b80ec909e3e12d520049e9859f6f1a42d50e2c432b2d4084c0d19f4927200bb",
+          "size": 424113
+        },
+        {
+          "path": "qemu/bin/libpangocairo-1.0-0.dll",
+          "sha256": "5290fc23070e3ca42524954b00a8a23353672b6fabf52ede5587b696bd0910ed",
+          "size": 75326
+        },
+        {
+          "path": "qemu/bin/libpangoft2-1.0-0.dll",
+          "sha256": "a36d47688ed2e2e0908b218d6ae7d2671b3833524334032d6c0a3f4b775b1d44",
+          "size": 110523
+        },
+        {
+          "path": "qemu/bin/libpangowin32-1.0-0.dll",
+          "sha256": "e84b9a68af1fa2e75fb33c7620e37c6e3ece1e0f62e9fa38bde844cae6125c52",
+          "size": 112033
+        },
+        {
+          "path": "qemu/bin/libpcre2-8-0.dll",
+          "sha256": "424c48000f22ee1821637d2f917d3fbc739bb946328f964e30beb410fa8808f3",
+          "size": 706178
+        },
+        {
+          "path": "qemu/bin/libpixman-1-0.dll",
+          "sha256": "1a630030a47b673ad3c4b8f04a81e07d566b44c24d4765c2b287de83f2606477",
+          "size": 741949
+        },
+        {
+          "path": "qemu/bin/libplc4.dll",
+          "sha256": "6d5f4ab0f6da80ba3b8ca83d8d3dffeff1cbc505327c41c8b75d6f18f7b04e6d",
+          "size": 25295
+        },
+        {
+          "path": "qemu/bin/libplds4.dll",
+          "sha256": "3eaede6dda066df4dc6c870e17651aa2dad84d7d06524c1ccdbc0967e95d448f",
+          "size": 21550
+        },
+        {
+          "path": "qemu/bin/libpng16-16.dll",
+          "sha256": "f675b55a4d74bcbfb589b8a98487d370066b280da017bfe2a01adc6160a85641",
+          "size": 259156
+        },
+        {
+          "path": "qemu/bin/libpsl-5.dll",
+          "sha256": "b31fc70eda598a39b65fe2736d815518db0652d641346f75eac40c2a0499b058",
+          "size": 105304
+        },
+        {
+          "path": "qemu/bin/librav1e.dll",
+          "sha256": "6fe18e4a040c471dc13bcea44ecd2c6a3c040971542c6b798627e4c787056acb",
+          "size": 3527680
+        },
+        {
+          "path": "qemu/bin/libsasl2-3.dll",
+          "sha256": "ee1aae8ef597a1aaff5ea109b5daa73d53fa2d2c80d2c8b9c261bad04db155ba",
+          "size": 141875
+        },
+        {
+          "path": "qemu/bin/libsharpyuv-0.dll",
+          "sha256": "ab0c9f61dc69b6bcdff1011e215f8d5fd6e5096aba9be3386ab87f217fbbeffe",
+          "size": 53757
+        },
+        {
+          "path": "qemu/bin/libslirp-0.dll",
+          "sha256": "d767e86b34ea548b93c2b2dcd047589ed7bc71f96aeb8ca6d6a3e33c5e91dac5",
+          "size": 212436
+        },
+        {
+          "path": "qemu/bin/libsnappy.dll",
+          "sha256": "a0692c93212898f29d072d611184828ccaf7add78137fbe977a8504fcc278c21",
+          "size": 55237
+        },
+        {
+          "path": "qemu/bin/libspice-server-1.dll",
+          "sha256": "40ee182d4b0a7293105ed8d8450dff7eb89497f5550bd4752a6be267e533d0ba",
+          "size": 1197827
+        },
+        {
+          "path": "qemu/bin/libssh.dll",
+          "sha256": "b204a0447be77e5a54d28470c984d405314e11423f7945d90baf4bc1c4ab838f",
+          "size": 543605
+        },
+        {
+          "path": "qemu/bin/libssh2-1.dll",
+          "sha256": "2a55bb82888f73f8745a9d85e1a62f5a643bff06ce177f1357023513f2a1c2e2",
+          "size": 268670
+        },
+        {
+          "path": "qemu/bin/libssl-3-x64.dll",
+          "sha256": "c5d4f9950d87cd54e9864e449984b54fa5868d9f07cdafeacc36f0cf790c7667",
+          "size": 1050289
+        },
+        {
+          "path": "qemu/bin/libssp-0.dll",
+          "sha256": "cf6037efa19fd9cbd59402741e201e325bb10f44aca16c56aeff8a7c188178d1",
+          "size": 43432
+        },
+        {
+          "path": "qemu/bin/libstdc++-6.dll",
+          "sha256": "428d22a8a4d25e39edad36851122701b3460c2bcf628884cdd2664530d2dd634",
+          "size": 2461848
+        },
+        {
+          "path": "qemu/bin/libsystre-0.dll",
+          "sha256": "374a69dd25b4dbce9e9099ea4aa1d94deccbe1369ffc5aefb09526241c442a65",
+          "size": 14157
+        },
+        {
+          "path": "qemu/bin/libtasn1-6.dll",
+          "sha256": "e69598aaed5f4ae9fa6f3803831665296c8677e8f0cf865840fa28b88f2c093e",
+          "size": 111905
+        },
+        {
+          "path": "qemu/bin/libthai-0.dll",
+          "sha256": "420e08cedaf9daaabcf8f6c92349d9dadb7b5ad9e4e79d1126bb2a55a7cdbe09",
+          "size": 69739
+        },
+        {
+          "path": "qemu/bin/libtiff-6.dll",
+          "sha256": "33b46b399327b3bcd7cefb63ca4eff7c0696cdf30de37a7ad20d946261e7cdac",
+          "size": 600981
+        },
+        {
+          "path": "qemu/bin/libtre-5.dll",
+          "sha256": "de0696cbb569d8afd25d8504ce4f69e41555a06c43ffe51ed07eaabef4528752",
+          "size": 98563
+        },
+        {
+          "path": "qemu/bin/libunistring-5.dll",
+          "sha256": "70813b4aaa82f8b0999d8c2fdd4c49c6d31035f17325f5f138f39f7273449adf",
+          "size": 2226615
+        },
+        {
+          "path": "qemu/bin/libusb-1.0.dll",
+          "sha256": "eddd25df84b078158f477dfce80b26500f91ecdb5af850581d2f5d09d6f21c26",
+          "size": 229358
+        },
+        {
+          "path": "qemu/bin/libusbredirparser-1.dll",
+          "sha256": "085806c137047cc195608509b1fa935dfcfa633877b4780e6e23fb5e3e0a86cf",
+          "size": 66480
+        },
+        {
+          "path": "qemu/bin/libvirglrenderer-1.dll",
+          "sha256": "b5e811189b0d7f0e61c800440fc98677fb4ad48ec30dc8aef58601169346d086",
+          "size": 874680
+        },
+        {
+          "path": "qemu/bin/libwebp-7.dll",
+          "sha256": "c6c21a10f8cfe13270832e64640b82709e1d87b956b5f15af435a6c25acd6bbf",
+          "size": 749724
+        },
+        {
+          "path": "qemu/bin/libwebpdemux-2.dll",
+          "sha256": "10fd43e1820a03dea175e3c4a7c96ba0463d41971f4ec75dbd375d10b585446a",
+          "size": 25726
+        },
+        {
+          "path": "qemu/bin/libwinpthread-1.dll",
+          "sha256": "3eaccc6167049ce7c080e61834cf51797a5a972002dfe8b16218e13a3fff2e62",
+          "size": 64403
+        },
+        {
+          "path": "qemu/bin/libyuv.dll",
+          "sha256": "f77a9f75be1e798a68982519223acd142c21c89068849f1dfc6c3aea139d7b72",
+          "size": 1004593
+        },
+        {
+          "path": "qemu/bin/libzstd.dll",
+          "sha256": "b13d4f30b93c96823473d742dda0075f7334cba03a40c33d8a7dc282e37b1500",
+          "size": 1196744
+        },
+        {
+          "path": "qemu/bin/nss3.dll",
+          "sha256": "7be2a3be174603bf8c2c61b190c3b1bcfd5da3f7a609c5118ba1fb43a5830e9d",
+          "size": 1398931
+        },
+        {
+          "path": "qemu/bin/nssutil3.dll",
+          "sha256": "c834bc86f51e547037d10b055c49e294c83f2a68a5a008749c82630db39c495f",
+          "size": 169084
+        },
+        {
+          "path": "qemu/bin/qemu-img.exe",
+          "sha256": "049b58d912881811a8cdfc94108310fbbd0e5d7fd30c8145e96150d310d83afa",
+          "size": 1909384
+        },
+        {
+          "path": "qemu/bin/qemu-system-x86_64.exe",
+          "sha256": "57448131c0fbaed74e059ab0f12b97d6ec278c0215330e585004102859a2be71",
+          "size": 24884360
+        },
+        {
+          "path": "qemu/bin/zlib1.dll",
+          "sha256": "cb7ab3788d10940df874acd97b1821bbb5ee4a91f3eec11982bb5bf7a3c96443",
+          "size": 120814
+        },
+        {
+          "path": "qemu/share/QEMU,cgthree.bin",
+          "sha256": "a99f3a06fdac5cf5d72bd0fd24647d897302c3ff8e918add65168185f8cbdf4d",
+          "size": 850
+        },
+        {
+          "path": "qemu/share/QEMU,tcx.bin",
+          "sha256": "92da99a770ab24f96c33c78382940cac8b25e88cb110634c1b32aa2d8cb852e7",
+          "size": 1402
+        },
+        {
+          "path": "qemu/share/ast27x0_bootrom.bin",
+          "sha256": "b0b71ef2909f6dd063f8a073be3e504317916b171f72c5423526efd6e5155927",
+          "size": 16408
+        },
+        {
+          "path": "qemu/share/bios-256k.bin",
+          "sha256": "ae6f6aa973aaccc143f57aa960fb035fd9de4daee4ad0cd713322f8c259e7650",
+          "size": 262144
+        },
+        {
+          "path": "qemu/share/bios-microvm.bin",
+          "sha256": "d226177d125aaf1b91e507738f4e9a0ade9474169b211751f78be08008cb394c",
+          "size": 131072
+        },
+        {
+          "path": "qemu/share/bios.bin",
+          "sha256": "3dfd946d0c03ab0e022f84f10c3eb5f1dd507761f73e7d8067511ba35a10f776",
+          "size": 131072
+        },
+        {
+          "path": "qemu/share/edk2-i386-code.fd",
+          "sha256": "c8161f6e8464778e13795297e87f5e83cf97c8987480eea1d80742f6c98c18a9",
+          "size": 3653632
+        },
+        {
+          "path": "qemu/share/edk2-i386-secure-code.fd",
+          "sha256": "2c5e36fc70b391532ceff5bc9b410c6e0fb29b486906e91577f5818368b0ce78",
+          "size": 3653632
+        },
+        {
+          "path": "qemu/share/edk2-i386-vars.fd",
+          "sha256": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
+          "size": 540672
+        },
+        {
+          "path": "qemu/share/edk2-licenses.txt",
+          "sha256": "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c",
+          "size": 42903
+        },
+        {
+          "path": "qemu/share/edk2-x86_64-code.fd",
+          "sha256": "33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a",
+          "size": 3653632
+        },
+        {
+          "path": "qemu/share/edk2-x86_64-secure-code.fd",
+          "sha256": "32807682a9e5c0e2d192ecb6077941d4be8bcfa6b9cd6e60830c3a9f48c0555a",
+          "size": 3653632
+        },
+        {
+          "path": "qemu/share/efi-e1000.rom",
+          "sha256": "f37222fcdf0481bfbaf7a16d9aaf740aeb41d3d24c187801eb6e9a628cec0fc8",
+          "size": 159232
+        },
+        {
+          "path": "qemu/share/efi-e1000e.rom",
+          "sha256": "102c20348be2d0ebe45a77b076b31848182c2f7b4364775b6bc2ece6e97b4024",
+          "size": 159232
+        },
+        {
+          "path": "qemu/share/efi-eepro100.rom",
+          "sha256": "2b5b55ba8afae7b5ef7116606babf60e6ceaa531c345d54542857cc3fbe3912e",
+          "size": 159232
+        },
+        {
+          "path": "qemu/share/efi-ne2k_pci.rom",
+          "sha256": "9925e0a34547118110479d8fc4e01092a0a73e0a236416e9ff862655b46751f7",
+          "size": 157696
+        },
+        {
+          "path": "qemu/share/efi-pcnet.rom",
+          "sha256": "71c494fde94efa9871cf43868d7e3c8f4190e406d47a5102a2a21b36ded8a162",
+          "size": 157696
+        },
+        {
+          "path": "qemu/share/efi-rtl8139.rom",
+          "sha256": "4cdd69a7f5c6ce7aec3a3f20a034dc80e1d22aa37a739c364378952d997a32c7",
+          "size": 160768
+        },
+        {
+          "path": "qemu/share/efi-virtio.rom",
+          "sha256": "26be36901db7f8181c306cc62bd74891d8646528965a78e40cceadba5dd7c8e7",
+          "size": 160768
+        },
+        {
+          "path": "qemu/share/efi-vmxnet3.rom",
+          "sha256": "33e833123ad9831df94b2d623a17f91e4c779e3cb799baa97058f5972676a32a",
+          "size": 156672
+        },
+        {
+          "path": "qemu/share/hppa-firmware.img",
+          "sha256": "6d4a7dbe8c62b7574e859a86f40d93647ee32718c92031373948d6d495c2d236",
+          "size": 167644
+        },
+        {
+          "path": "qemu/share/hppa-firmware64.img",
+          "sha256": "ba54d990a64b7cf2f8672a3e6fd6f69cc4c92228e8bf52d1b0be2e8b54303e8f",
+          "size": 206104
+        },
+        {
+          "path": "qemu/share/keymaps/ar",
+          "sha256": "059ab719df4296edb800d399501e3823e1e6f470cc06a3a4564f4bb2dbd5c1fc",
+          "size": 28605
+        },
+        {
+          "path": "qemu/share/keymaps/bepo",
+          "sha256": "01ccdb7e2d0b20f517e03d39cc70802ad83dfc1ed2e5d50ff9b4a4f77e37a9f8",
+          "size": 27809
+        },
+        {
+          "path": "qemu/share/keymaps/cz",
+          "sha256": "3664b3f13e6cfff0e6d05f12000aa6610eff04f570707261ec35ca830ded6c36",
+          "size": 29209
+        },
+        {
+          "path": "qemu/share/keymaps/da",
+          "sha256": "95ef0c168f0b25e936a7ff944da820a43af8028b515cc6709724f457e105c187",
+          "size": 29230
+        },
+        {
+          "path": "qemu/share/keymaps/de",
+          "sha256": "cda7dc9656f007ca3e88e5bac50f20c7f61f934bcec2e87c6d61859e632ddb98",
+          "size": 29183
+        },
+        {
+          "path": "qemu/share/keymaps/de-ch",
+          "sha256": "3260cb64fdcdf48e2b53c5d0573dc2a9410d7d3aae227ed42dda945f9ab74e06",
+          "size": 29214
+        },
+        {
+          "path": "qemu/share/keymaps/en-gb",
+          "sha256": "e14229b7f9165bf226bf4de968fd5f6a504014a2179de08c2b2184cefe68174e",
+          "size": 29219
+        },
+        {
+          "path": "qemu/share/keymaps/en-us",
+          "sha256": "52cf4c523e686078699ed58761c7e1443080305237a5f67a3716832570c5c8e5",
+          "size": 27086
+        },
+        {
+          "path": "qemu/share/keymaps/es",
+          "sha256": "d9b1da8193232882705bd4a312c0923b6d91268f1e1a8eed2afbd7fc37681c06",
+          "size": 29203
+        },
+        {
+          "path": "qemu/share/keymaps/et",
+          "sha256": "95af1e25132185e3cb271d491086ccf09cb667033afb718f1a11e974e80a838f",
+          "size": 27291
+        },
+        {
+          "path": "qemu/share/keymaps/fi",
+          "sha256": "4c5cd5359c18635187d7af9570088a7bbd21f96d961aedbc4c9fb1e5df099281",
+          "size": 28604
+        },
+        {
+          "path": "qemu/share/keymaps/fo",
+          "sha256": "3750b8090caea3cf6c827b97f5ecc2d1172c33d960141c50f96e61c53f682ccf",
+          "size": 29217
+        },
+        {
+          "path": "qemu/share/keymaps/fr",
+          "sha256": "60d9baa3565b7727b4178704100bffb02cbd5b527a9dcc9f9ca76d76767b166e",
+          "size": 29204
+        },
+        {
+          "path": "qemu/share/keymaps/fr-be",
+          "sha256": "522b5e758375e3d796fba096a46077766bd44548c8c61a4abe946e3116c1ad97",
+          "size": 29211
+        },
+        {
+          "path": "qemu/share/keymaps/fr-ca",
+          "sha256": "9ee3fc13beec6e74f40fb6d150d7fe3b0afe4557fdf0769601e662a122a88cc0",
+          "size": 27564
+        },
+        {
+          "path": "qemu/share/keymaps/fr-ch",
+          "sha256": "7b2ad2929f3b7b4f5d60176bd7e1852f91efbcfe2700e8df9bc9b891609a7170",
+          "size": 29215
+        },
+        {
+          "path": "qemu/share/keymaps/hr",
+          "sha256": "e8391ed09015ce8459a98e3470daddd3a6d95c4c7e93b750098f5a321fd57482",
+          "size": 29255
+        },
+        {
+          "path": "qemu/share/keymaps/hu",
+          "sha256": "763a938ed2fdd224b9cb8ad606d02aabc93a0e3fb7a5e5e9caafa0ec8c05d422",
+          "size": 29207
+        },
+        {
+          "path": "qemu/share/keymaps/is",
+          "sha256": "6eb4e5bd93ca2f7a2059a31fd014444108eb684ecd97902da2492b0a0f6e3cdc",
+          "size": 29254
+        },
+        {
+          "path": "qemu/share/keymaps/it",
+          "sha256": "12d090cdcb6af0e95a0c0330b8b7f0ac0446ab8cf7140b4f8c6c797c08e9c219",
+          "size": 29312
+        },
+        {
+          "path": "qemu/share/keymaps/ja",
+          "sha256": "a4561aefcc2fd2f4ba01604001c9c0dc67469514ea0a665063b72e79d5d9c687",
+          "size": 27163
+        },
+        {
+          "path": "qemu/share/keymaps/lt",
+          "sha256": "0bfc98e913451c0b9082d0317deffa03c6f0c53a1422cb4f4c1ef64dc3939d2f",
+          "size": 29166
+        },
+        {
+          "path": "qemu/share/keymaps/lv",
+          "sha256": "be4f1e28325ae2ea927bd51e31863a327e64c0a938725fd02c2a7260660bdf77",
+          "size": 28618
+        },
+        {
+          "path": "qemu/share/keymaps/mk",
+          "sha256": "71068ffe163ce6684b35f423e897e00c97debe0c3df555c43d26b46a79ca68e7",
+          "size": 27685
+        },
+        {
+          "path": "qemu/share/keymaps/nl",
+          "sha256": "70cb1b41f184d61520867e639e6b69cddea4b0e2458c5502c7c40512301876c7",
+          "size": 29268
+        },
+        {
+          "path": "qemu/share/keymaps/no",
+          "sha256": "95b3fe5258264b827ba01acc7a774bd9edbaec52c54e582a0737c33087a92514",
+          "size": 29563
+        },
+        {
+          "path": "qemu/share/keymaps/pl",
+          "sha256": "5f3da802f81f385c58179272e48c4f8680dfdfe55383c504a6d84b3b7a8aadfb",
+          "size": 29327
+        },
+        {
+          "path": "qemu/share/keymaps/pt",
+          "sha256": "29161e1b8b61b761c3f3bff237ca73ce4ee3316a99090890b32469824b5eed8a",
+          "size": 29195
+        },
+        {
+          "path": "qemu/share/keymaps/pt-br",
+          "sha256": "fbb9491c0bfc4253cced9d8a20965aca98d0249c4626fe6e7d31358b24e34e8d",
+          "size": 29175
+        },
+        {
+          "path": "qemu/share/keymaps/ru",
+          "sha256": "afa015a736cd935fc38a0df62fd6ab2f3c64b44c48b3e6d95969cbbfcdc43e91",
+          "size": 27704
+        },
+        {
+          "path": "qemu/share/keymaps/sl",
+          "sha256": "bea8fe8ac0ca281038ac0e1788c39f090507ff0646bd4f57cc18f6873b030147",
+          "size": 4632
+        },
+        {
+          "path": "qemu/share/keymaps/sv",
+          "sha256": "97731fbe91f254d81c005ffc232180a8dd7baeb6d699f0f0fc15e341672f96b3",
+          "size": 3346
+        },
+        {
+          "path": "qemu/share/keymaps/th",
+          "sha256": "6dd9562a2b10c81f658ad96075fd87832777e87357620e89c7d070e4097fbbb9",
+          "size": 27829
+        },
+        {
+          "path": "qemu/share/keymaps/tr",
+          "sha256": "f59f8cc154f0dc8b45166b524b9c1e649ba027e39381aac286663ad2227ddce8",
+          "size": 29142
+        },
+        {
+          "path": "qemu/share/kvmvapic.bin",
+          "sha256": "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27",
+          "size": 9216
+        },
+        {
+          "path": "qemu/share/linuxboot.bin",
+          "sha256": "1ecfb26c19da9dc00cdec0d0d738db69aeea4f1231c0c0ffc483ff69b3cda6ce",
+          "size": 1024
+        },
+        {
+          "path": "qemu/share/linuxboot_dma.bin",
+          "sha256": "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950",
+          "size": 1536
+        },
+        {
+          "path": "qemu/share/multiboot.bin",
+          "sha256": "13a3f9f119797b8776105f020f36572ce6a20fa2c60d3b8112818bfaefcdd348",
+          "size": 1024
+        },
+        {
+          "path": "qemu/share/multiboot_dma.bin",
+          "sha256": "e01667420ee78a318ea44627d2dd68058d3377d024e6eb7237700afe2e86507d",
+          "size": 1024
+        },
+        {
+          "path": "qemu/share/npcm7xx_bootrom.bin",
+          "sha256": "8970dd37bd4f2a7f11042e161030f7f2e8e2bed26dce2470a6fa315caf1ba7e8",
+          "size": 672
+        },
+        {
+          "path": "qemu/share/npcm8xx_bootrom.bin",
+          "sha256": "5b94af8d4351979ccb224a28d3b558c65ff0d6383d8ee29e42307865f142779d",
+          "size": 672
+        },
+        {
+          "path": "qemu/share/openbios-ppc",
+          "sha256": "d887db7ae55689612a4355d49f3eee74b492e27272fa3477edcd4e7f414aae94",
+          "size": 677200
+        },
+        {
+          "path": "qemu/share/openbios-sparc32",
+          "sha256": "f623853eb59c276e42b1d74c020ae56904dd9cb02916cea9156daa7c42781ae7",
+          "size": 382080
+        },
+        {
+          "path": "qemu/share/openbios-sparc64",
+          "sha256": "377af41537b4e51f4ee76d704e97c4eb81b1e1d165275d94f103b7dc631117e8",
+          "size": 1593408
+        },
+        {
+          "path": "qemu/share/opensbi-riscv32-generic-fw_dynamic.bin",
+          "sha256": "bf3798af44effe522ae2ec801a103bf012179f170210ff8bf217dbac56c2af51",
+          "size": 268312
+        },
+        {
+          "path": "qemu/share/opensbi-riscv64-generic-fw_dynamic.bin",
+          "sha256": "0e6f495e3313e6e2a6e7d5a5dd613a76623bc65c230b6058bb60c372331ef12c",
+          "size": 272504
+        },
+        {
+          "path": "qemu/share/palcode-clipper",
+          "sha256": "9f8da7264c7438fe4a24a2215e81893586f5cfafcd6e5fd0059fccc31a4e8839",
+          "size": 153728
+        },
+        {
+          "path": "qemu/share/pnv-pnor.bin",
+          "sha256": "241ac7576721f565abd8b492b8acda036c72d233e03d1f78bddbd7b1599d863f",
+          "size": 139264
+        },
+        {
+          "path": "qemu/share/pvh.bin",
+          "sha256": "918ff03a118615c2f4611a5df2d9496aabe099b5cfaaf69e544ebf973305d59d",
+          "size": 1536
+        },
+        {
+          "path": "qemu/share/pxe-e1000.rom",
+          "sha256": "981a728f95b7a01645645e9b753cfb764c9eb59266fa888ac58d7008fbb48c10",
+          "size": 67072
+        },
+        {
+          "path": "qemu/share/pxe-eepro100.rom",
+          "sha256": "07b89a742e0f6d0e92dafe57b0f28c493436d0e1e07b7b77e728490c1f7b45dd",
+          "size": 61440
+        },
+        {
+          "path": "qemu/share/pxe-ne2k_pci.rom",
+          "sha256": "bb9c0eaad36b9b4ce26c5f348bd05a832c8bf83ef38391db0ce9b51de8523ac7",
+          "size": 61440
+        },
+        {
+          "path": "qemu/share/pxe-pcnet.rom",
+          "sha256": "92358396c05b3346c6bfd52bbf2a47978d0a8c6ddea932ee091a24faefbd489e",
+          "size": 61440
+        },
+        {
+          "path": "qemu/share/pxe-rtl8139.rom",
+          "sha256": "d491351e37a50eb5a40e98a9f6b4d85010ee60fb9e64129d65ea10839287f138",
+          "size": 61440
+        },
+        {
+          "path": "qemu/share/pxe-virtio.rom",
+          "sha256": "6994337fe07783a6233072e33771dc4f58260edc3269debe677a5227b264bfdc",
+          "size": 60416
+        },
+        {
+          "path": "qemu/share/qboot.rom",
+          "sha256": "9b9dfc6c25740d6225625570d71cab6805cc9216e68c8932e343266daaeb8c4b",
+          "size": 65536
+        },
+        {
+          "path": "qemu/share/qemu-nsis.bmp",
+          "sha256": "93f79a2b6e0f97bc7b7c75ded89a3c4c7657af37c087cf067470771e0affda9c",
+          "size": 154542
+        },
+        {
+          "path": "qemu/share/qemu_vga.ndrv",
+          "sha256": "d8697354bde8a7ac9e6fe3a5fbca03698de623e95433a59c248e8e09b882c6b8",
+          "size": 18752
+        },
+        {
+          "path": "qemu/share/s390-ccw.img",
+          "sha256": "c9932372c029cf2eb1c13a91ae029a8aa59d15d7aff093f58077375d8932f729",
+          "size": 87824
+        },
+        {
+          "path": "qemu/share/skiboot.lid",
+          "sha256": "bad55219becfc1198a3dfc0cb33aa9e27eb97c0f447f499031044f920d708a7e",
+          "size": 2592960
+        },
+        {
+          "path": "qemu/share/slof.bin",
+          "sha256": "d465db808aa6a760000e065adf957b504dd0ddfc129beb56e73ab34ff0841425",
+          "size": 996184
+        },
+        {
+          "path": "qemu/share/trace-events-all",
+          "sha256": "e5f5e265f03f569bd2c73a12efb075a66c4b9931d2a3633385e20f3d4b5fb35b",
+          "size": 533991
+        },
+        {
+          "path": "qemu/share/u-boot-sam460-20100605.bin",
+          "sha256": "be88ed96a6f50d5ba8ad7bf019f48e7f73acee95402d90d0dac3775d9c7a8d03",
+          "size": 524288
+        },
+        {
+          "path": "qemu/share/u-boot.e500",
+          "sha256": "f0250e391566bca7b5e643c43b761ab9629a0b82427792a772e80c8b97836425",
+          "size": 421720
+        },
+        {
+          "path": "qemu/share/vgabios-ati.bin",
+          "sha256": "f033484968c31c066c0e9fbc77127e0d41211496c7559f57076c9344885665b0",
+          "size": 39424
+        },
+        {
+          "path": "qemu/share/vgabios-bochs-display.bin",
+          "sha256": "da07e26661279edb7935284a99f8ddfa77dbf04ddb939e4a8c7bc7e36e40cdc7",
+          "size": 28672
+        },
+        {
+          "path": "qemu/share/vgabios-cirrus.bin",
+          "sha256": "10ecbac600620eb589f0c6d98f3f32a073d745c8a7f390b1704155d46a6b59d7",
+          "size": 39424
+        },
+        {
+          "path": "qemu/share/vgabios-qxl.bin",
+          "sha256": "33f6e0775ff725026e6f7eba21c8a0ad816ecfe238c4923fa26e8eeaa2aa0b04",
+          "size": 39424
+        },
+        {
+          "path": "qemu/share/vgabios-ramfb.bin",
+          "sha256": "24f6b98b2c263f3f562b1180df23e949f7dd27f194fa26aeba27f36bbf6265c6",
+          "size": 28672
+        },
+        {
+          "path": "qemu/share/vgabios-stdvga.bin",
+          "sha256": "e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472",
+          "size": 39424
+        },
+        {
+          "path": "qemu/share/vgabios-virtio.bin",
+          "sha256": "02853140c262001ecb7245b151ffe47a0f0c79767a6fb2a9eb60f5f1938c5cee",
+          "size": 39424
+        },
+        {
+          "path": "qemu/share/vgabios-vmware.bin",
+          "sha256": "00bfccc4e09b832a98a727c0fa5bceaaad0556e38b7718f5a6579189abbe627b",
+          "size": 39424
+        },
+        {
+          "path": "qemu/share/vgabios.bin",
+          "sha256": "a7ea86bb06a58ff969fd0942e73b8eae00cb58e4c90bccbd900f6a3a01f54fbb",
+          "size": 38912
+        },
+        {
+          "path": "qemu/share/vof-nvram.bin",
+          "sha256": "cf97201f9403212ab75287bf209bfb7710cb5f253e8fe80723cf43760a9e8a12",
+          "size": 16384
+        },
+        {
+          "path": "qemu/share/vof.bin",
+          "sha256": "8c88070f252075111468e7b2a8043209e7798c3fb136326227390ea50f168f13",
+          "size": 3456
+        }
+      ],
+      "id": "qemu",
+      "kind": "zip",
+      "platforms": [
+        "windows-amd64"
+      ],
+      "required": true,
+      "sha256": "f28c322f6e95d9cc95db9f028a9be77c93f8807af8783fe4817861597dc2a5ca",
+      "size": 55014359,
+      "target": "data",
+      "tier": 2,
+      "version": "8.2.0-r2"
+    },
+    {
+      "asset": "pwnbox-kernel-6.12-lts-r1.zip",
+      "files": [
+        {
+          "path": "initramfs/initramfs-6.12-lts-amd64.img",
+          "sha256": "11a6ede070cf01a34ae2668cd71e784af361c9ba0c7a4bd125203cc1139b16f3",
+          "size": 45793630
+        },
+        {
+          "path": "initramfs/initramfs-6.12-lts-amd64.img.build-version",
+          "sha256": "d1e64eec6c436eabf3e7c728ab9969232e54af2643ee5c0cc00e1527d16c2eaa",
+          "size": 2276
+        },
+        {
+          "path": "kernels/current",
+          "sha256": "b092c5328181eb42e382c1edf2426c5ce2b03d5048545536f5365f7af0488a05",
+          "size": 8
+        },
+        {
+          "path": "kernels/vmlinuz-6.12-lts-amd64",
+          "sha256": "0e37077ba33e7aa2bcbebc824f904db43f7bdc78652bb2ce3d9a966fde3e3bee",
+          "size": 11797504
+        },
+        {
+          "path": "kernels/vmlinuz-6.12-lts.info",
+          "sha256": "d15ba165928354bc1c871a8aeec79ef78fea364173eda4d152df12b212127f23",
+          "size": 15
+        }
+      ],
+      "id": "kernel",
+      "kind": "zip",
+      "platforms": [
+        "windows-amd64",
+        "windows-arm64",
+        "darwin-amd64",
+        "darwin-arm64",
+        "linux-amd64",
+        "linux-arm64"
+      ],
+      "required": true,
+      "sha256": "6d0136db9c0eeada6034689eb3afa586af82f30829cc5afd0e6aa8eda8b14d0f",
+      "size": 57189881,
+      "target": "data",
+      "tier": 2,
+      "version": "6.12-lts-r1"
+    },
+    {
+      "asset": "pwnbox-pwn-ubuntu24.oci.tar",
+      "files": [
+        {
+          "path": "pwnbox-pwn-ubuntu24.oci.tar",
+          "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502",
+          "size": 572067840
+        }
+      ],
+      "id": "image",
+      "kind": "file",
+      "platforms": [
+        "windows-amd64",
+        "windows-arm64",
+        "darwin-amd64",
+        "darwin-arm64",
+        "linux-amd64",
+        "linux-arm64"
+      ],
+      "required": false,
+      "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502",
+      "size": 572067840,
+      "target": "data/incoming",
+      "tier": 3,
+      "version": "ubuntu24-r3"
+    }
+  ],
+  "schema": 4
 }

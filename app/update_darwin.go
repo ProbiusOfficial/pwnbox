@@ -60,18 +60,35 @@ func preserveDarwinUpdate(next string) (string, error) {
 	}
 
 	name := fmt.Sprintf("pwnbox-update-%s", time.Now().Format("20060102-150405"))
+	if ext := updateArtifactExtension(filepath.Base(next)); ext != "" {
+		name += ext
+	}
 	var lastErr error
 	for _, parent := range dirs {
 		if err := os.MkdirAll(parent, 0o755); err != nil {
 			lastErr = err
 			continue
 		}
-		dst := filepath.Join(parent, name)
-		if err := copyFile(next, dst, 0o755); err != nil {
-			lastErr = err
-			continue
+		ext := updateArtifactExtension(filepath.Base(next))
+		for i := 0; ; i++ {
+			candidateName := name
+			if i > 0 {
+				candidateName = fmt.Sprintf("%s-%d%s", strings.TrimSuffix(name, ext), i, ext)
+			}
+			dst := filepath.Join(parent, candidateName)
+			if _, err := os.Stat(dst); err == nil {
+				continue
+			}
+			mode := os.FileMode(0o755)
+			if ext != "" {
+				mode = 0o644
+			}
+			if err := copyFile(next, dst, mode); err != nil {
+				lastErr = err
+				break
+			}
+			return dst, nil
 		}
-		return dst, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("没有可用的用户目录")

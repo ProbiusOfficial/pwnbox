@@ -45,19 +45,22 @@ type ManifestFile struct {
 	Sha256 string `json:"sha256"`
 }
 
-type ManifestPatch struct {
-	From   string `json:"from"`
-	Asset  string `json:"asset"`
-	Size   int64  `json:"size"`
-	Sha256 string `json:"sha256"`
+type ManifestApp struct {
+	Version    string          `json:"version"`
+	Asset      string          `json:"asset"`
+	Size       int64           `json:"size"`
+	Sha256     string          `json:"sha256"`
+	Patches    []ManifestPatch `json:"patches"`
+	Format     string          `json:"format,omitempty"`
+	UpdateMode string          `json:"updateMode,omitempty"`
 }
 
-type ManifestApp struct {
-	Version string          `json:"version"`
-	Asset   string          `json:"asset"`
-	Size    int64           `json:"size"`
-	Sha256  string          `json:"sha256"`
-	Patches []ManifestPatch `json:"patches"`
+type ManifestPatch struct {
+	From      string   `json:"from"`
+	Asset     string   `json:"asset"`
+	Size      int64    `json:"size"`
+	Sha256    string   `json:"sha256"`
+	Platforms []string `json:"platforms,omitempty"`
 }
 
 type ManifestComponent struct {
@@ -69,8 +72,20 @@ type ManifestComponent struct {
 	Size     int64          `json:"size"`
 	Sha256   string         `json:"sha256"`
 	Kind     string         `json:"kind"`   // zip | file
-	Target   string         `json:"target"` // install | data
+	Target   string         `json:"target"` // install | data | data/incoming
 	Files    []ManifestFile `json:"files"`
+
+	// schema 4 只使用 platforms 表达主机平台，例如 windows-amd64、darwin-*。
+	Platforms   []string `json:"platforms,omitempty"`
+	Bundled     bool     `json:"bundled,omitempty"`
+	Provider    string   `json:"provider,omitempty"`
+	InstallHint string   `json:"installHint,omitempty"`
+
+	// schema 3 过渡字段；schema 4 不使用它们。
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
+
+	manifestSchema int
 }
 
 type ManifestV3 struct {
@@ -78,15 +93,473 @@ type ManifestV3 struct {
 	Generated  string              `json:"generated"`
 	App        ManifestApp         `json:"app"`
 	Components []ManifestComponent `json:"components"`
+	// Channels 保留每个 channel 的原始 JSON。App/Components 是当前进程的
+	// 选中视图，不能把视图重新编码后当作联网缓存，否则 channel 扩展字段会丢失。
+	Channels map[string]json.RawMessage `json:"channels,omitempty"`
+
+	rawJSON    []byte
+	channelKey string
 }
 
+// manifestChannelKey is deliberately strict: channel names are canonical
+// GOOS-GOARCH pairs, not human-friendly aliases.
+func manifestChannelKey(goos, goarch string) string {
+	goos = strings.TrimSpace(goos)
+	goarch = strings.TrimSpace(goarch)
+	if goos == "" || goarch == "" {
+		return ""
+	}
+	return goos + "-" + goarch
+}
+
+func markManifestComponents(m *ManifestV3) {
+	if m == nil {
+		return
+	}
+	for i := range m.Components {
+		m.Components[i].manifestSchema = m.Schema
+	}
+}
+
+func manifestComponentsForPlatform(components []ManifestComponent, schema int, goos, goarch string) []ManifestComponent {
+	result := make([]ManifestComponent, 0, len(components))
+	for i := range components {
+		component := components[i]
+		component.manifestSchema = schema
+		if _, ok := componentPlatformScoreForSchema(&component, goos, goarch, schema); ok {
+			result = append(result, component)
+		}
+	}
+	return result
+}
+
+func decodeManifestChannel(raw json.RawMessage) (ManifestApp, []ManifestComponent, error) {
+	var channel struct {
+		App        ManifestApp         `json:"app"`
+		Components []ManifestComponent `json:"components"`
+	}
+	if err := json.Unmarshal(raw, &channel); err != nil {
+		return ManifestApp{}, nil, err
+	}
+	return channel.App, channel.Components, nil
+}
+
+// UnmarshalJSON selects exactly one schema 4 channel while retaining the
+// original document for cache writes. Schema 3 keeps its historical top-level
+// Windows behavior.
+func (m *ManifestV3) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Schema     int                        `json:"schema"`
+		Generated  string                     `json:"generated"`
+		App        ManifestApp                `json:"app"`
+		Components []ManifestComponent        `json:"components"`
+		Channels   map[string]json.RawMessage `json:"channels"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	*m = ManifestV3{
+		Schema:     raw.Schema,
+		Generated:  raw.Generated,
+		App:        raw.App,
+		Components: raw.Components,
+		Channels:   raw.Channels,
+		rawJSON:    append([]byte(nil), data...),
+	}
+	if raw.Schema < 4 {
+		markManifestComponents(m)
+		return nil
+	}
+
+	key := manifestChannelKey(goruntime.GOOS, goruntime.GOARCH)
+	if channelRaw, ok := raw.Channels[key]; ok {
+		app, components, err := decodeManifestChannel(channelRaw)
+		if err != nil {
+			return fmt.Errorf("channel %s 损坏: %w", key, err)
+		}
+		m.App, m.Components, m.channelKey = app, components, key
+	} else if key == "windows-amd64" {
+		// The top-level mirror is the only permitted schema 4 fallback.
+		m.channelKey = key
+	} else {
+		// A missing channel may only use top-level nodes that explicitly list the
+		// current host in platforms (for example shared guest kernel/image assets).
+		m.App = ManifestApp{}
+		m.Components = manifestComponentsForPlatform(raw.Components, raw.Schema, goruntime.GOOS, goruntime.GOARCH)
+		m.channelKey = ""
+	}
+	markManifestComponents(m)
+	return nil
+}
+
+// MarshalJSON returns the original document whenever this value came from
+// JSON. This preserves unknown fields inside channels during cache round trips.
+func (m ManifestV3) MarshalJSON() ([]byte, error) {
+	if len(m.rawJSON) > 0 {
+		return append([]byte(nil), m.rawJSON...), nil
+	}
+	type manifestAlias ManifestV3
+	return json.Marshal(manifestAlias(m))
+}
+
+func manifestCacheBytes(m ManifestV3) ([]byte, error) {
+	if len(m.rawJSON) > 0 {
+		return append([]byte(nil), m.rawJSON...), nil
+	}
+	return json.Marshal(m)
+}
+
+// component 返回当前主机平台最匹配的组件变体。旧 schema 3 清单没有
+// 平台字段时，runtime/qemu 仍按历史上的 Windows/amd64 资产解释。
 func (m *ManifestV3) component(id string) *ManifestComponent {
+	goos, goarch := currentComponentPlatform()
+	return m.componentForPlatform(id, goos, goarch)
+}
+
+// componentForPlatform 在同一 ID 有多个变体时选择匹配度最高的一个。
+// 选择顺序稳定：精确 os+arch > 单维匹配 > 通配，分数相同保留清单顺序。
+func (m *ManifestV3) componentForPlatform(id, goos, goarch string) *ManifestComponent {
+	if m == nil {
+		return nil
+	}
+	var best *ManifestComponent
+	bestScore := -1
+	for i := range m.Components {
+		c := &m.Components[i]
+		if c.ID != id {
+			continue
+		}
+		c.manifestSchema = m.Schema
+		score, ok := componentPlatformScoreForSchema(c, goos, goarch, m.Schema)
+		if ok && score > bestScore {
+			best, bestScore = c, score
+		}
+	}
+	return best
+}
+
+// componentAny 用于需要向用户解释“清单有该组件，但当前平台没有变体”的
+// 错误路径；它不绕过 componentForPlatform 的平台选择。
+func (m *ManifestV3) componentAny(id string) *ManifestComponent {
+	if m == nil {
+		return nil
+	}
 	for i := range m.Components {
 		if m.Components[i].ID == id {
 			return &m.Components[i]
 		}
 	}
 	return nil
+}
+
+func (m *ManifestV3) componentForUse(id string) *ManifestComponent {
+	if c := m.component(id); c != nil {
+		return c
+	}
+	if m != nil && m.Schema >= 4 {
+		return nil
+	}
+	return m.componentAny(id)
+}
+
+func (m *ManifestV3) componentForOperation(id string) (*ManifestComponent, error) {
+	if c := m.component(id); c != nil {
+		return c, nil
+	}
+	if m != nil {
+		if any := m.componentAny(id); any != nil {
+			any.manifestSchema = m.Schema
+			return nil, componentOperationPlatformError(any)
+		}
+	}
+	return nil, fmt.Errorf("清单里没有组件 %s", id)
+}
+
+// componentsForStatus 为每个 ID 保留一个当前平台变体，避免多平台清单
+// 在界面上出现重复行。schema 3 没有匹配变体时保留首项以解释旧清单；
+// schema 4 不把其它 channel 的组件当作当前平台组件。
+func (m *ManifestV3) componentsForStatus() []*ManifestComponent {
+	if m == nil {
+		return nil
+	}
+	goos, goarch := currentComponentPlatform()
+	seen := make(map[string]bool, len(m.Components))
+	out := make([]*ManifestComponent, 0, len(m.Components))
+	for i := range m.Components {
+		id := m.Components[i].ID
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		c := m.componentForPlatform(id, goos, goarch)
+		if c == nil && m.Schema < 4 {
+			c = m.componentAny(id)
+		}
+		if c != nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// ---------- 平台与架构 ----------
+
+type componentPlatformConstraint struct {
+	os   string
+	arch string
+}
+
+func currentComponentPlatform() (string, string) {
+	return goruntime.GOOS, goruntime.GOARCH
+}
+
+func componentDimensionMatches(constraint, value string) bool {
+	return constraint == "" || constraint == "*" || constraint == value
+}
+
+func parseStrictComponentPlatform(value string) (componentPlatformConstraint, bool) {
+	value = strings.TrimSpace(value)
+	if value == "*" {
+		return componentPlatformConstraint{os: "*", arch: "*"}, true
+	}
+	parts := strings.Split(value, "-")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return componentPlatformConstraint{}, false
+	}
+	if parts[0] != "*" && parts[0] != "windows" && parts[0] != "darwin" && parts[0] != "linux" {
+		return componentPlatformConstraint{}, false
+	}
+	if parts[1] != "*" {
+		switch parts[1] {
+		case "amd64", "arm64", "386", "arm", "ppc64", "ppc64le", "riscv64", "s390x":
+		default:
+			return componentPlatformConstraint{}, false
+		}
+	}
+	return componentPlatformConstraint{os: parts[0], arch: parts[1]}, true
+}
+
+func componentConstraintScore(constraint componentPlatformConstraint, goos, goarch string) (int, bool) {
+	if !componentDimensionMatches(constraint.os, goos) || !componentDimensionMatches(constraint.arch, goarch) {
+		return -1, false
+	}
+	score := 0
+	if constraint.os != "" && constraint.os != "*" {
+		score += 2
+	}
+	if constraint.arch != "" && constraint.arch != "*" {
+		score += 2
+	}
+	return score, true
+}
+
+func strictComponentPlatformScore(c *ManifestComponent, goos, goarch string) (int, bool) {
+	if c == nil || len(c.Platforms) == 0 {
+		return -1, false
+	}
+	best := -1
+	for _, raw := range c.Platforms {
+		constraint, ok := parseStrictComponentPlatform(raw)
+		if !ok {
+			continue
+		}
+		if score, ok := componentConstraintScore(constraint, strings.TrimSpace(goos), strings.TrimSpace(goarch)); ok && score > best {
+			best = score
+		}
+	}
+	if best < 0 {
+		return -1, false
+	}
+	return best + 10, true
+}
+
+func componentPlatformScoreForSchema(c *ManifestComponent, goos, goarch string, schema int) (int, bool) {
+	if schema >= 4 {
+		return strictComponentPlatformScore(c, goos, goarch)
+	}
+	return componentPlatformScore(c, goos, goarch)
+}
+
+func componentPlatformScore(c *ManifestComponent, goos, goarch string) (int, bool) {
+	if c == nil {
+		return -1, false
+	}
+	if c.manifestSchema >= 4 {
+		return strictComponentPlatformScore(c, goos, goarch)
+	}
+	goos, goarch = strings.TrimSpace(goos), strings.TrimSpace(goarch)
+	if c.Platforms != nil {
+		return strictComponentPlatformScore(c, goos, goarch)
+	}
+	if c.OS != "" || c.Arch != "" {
+		constraint := componentPlatformConstraint{os: normalizeGOOS(c.OS), arch: normalizeGOARCH(c.Arch)}
+		if score, ok := componentConstraintScore(constraint, normalizeGOOS(goos), normalizeGOARCH(goarch)); ok {
+			return score + 10, true
+		}
+		return -1, false
+	}
+	// schema 3 的历史清单没有平台字段：kernel/image 是共享客户机资产，
+	// 其它组件只保留 Windows/amd64 发布形态。
+	if componentIsLegacyShared(c) || componentUsesExternalProvider(c) {
+		return 0, true
+	}
+	if goos == "windows" && goarch == "amd64" {
+		return 0, true
+	}
+	return -1, false
+}
+
+func componentHasExplicitPlatform(c *ManifestComponent) bool {
+	return c != nil && (c.manifestSchema >= 4 || c.Platforms != nil || c.OS != "" || c.Arch != "")
+}
+
+func componentIsLegacyShared(c *ManifestComponent) bool {
+	return c != nil && c.manifestSchema < 4 && !componentHasExplicitPlatform(c) && (c.ID == "kernel" || c.ID == "image")
+}
+
+func componentProvider(c *ManifestComponent) string {
+	if c == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(c.Provider))
+}
+
+func componentUsesExternalProvider(c *ManifestComponent) bool {
+	return c != nil && (c.Bundled || componentProvider(c) == "system")
+}
+
+func componentAction(c *ManifestComponent) string {
+	if c == nil {
+		return "unavailable"
+	}
+	if c.Bundled {
+		return "bundled"
+	}
+	if componentProvider(c) == "system" {
+		return "system"
+	}
+	if strings.TrimSpace(c.Asset) != "" {
+		return "download"
+	}
+	return "unavailable"
+}
+
+func componentExternalMissingDetail(c *ManifestComponent) string {
+	if c != nil && c.Bundled {
+		return "随应用包提供，但在当前安装中未找到"
+	}
+	if hint := componentInstallHint(c); hint != "" {
+		return "由系统提供：" + hint
+	}
+	return "由系统提供，请先安装后重试"
+}
+
+func componentMatchesPlatform(c *ManifestComponent, goos, goarch string) bool {
+	_, ok := componentPlatformScore(c, goos, goarch)
+	return ok
+}
+
+func componentMatchesCurrentPlatform(c *ManifestComponent) bool {
+	goos, goarch := currentComponentPlatform()
+	return componentMatchesPlatform(c, goos, goarch)
+}
+
+func componentPlatformDescription(c *ManifestComponent) string {
+	if c == nil {
+		return "未知平台"
+	}
+	if len(c.Platforms) > 0 {
+		return strings.Join(c.Platforms, ", ")
+	}
+	if c.OS != "" || c.Arch != "" {
+		return strings.TrimSpace(c.OS + "-" + c.Arch)
+	}
+	if componentIsLegacyShared(c) {
+		return "共享客户机资产"
+	}
+	if c.manifestSchema < 4 && c.Platforms == nil {
+		return "Windows/amd64（旧清单）"
+	}
+	return "未声明平台"
+}
+
+func componentPlatformError(c *ManifestComponent) error {
+	if c == nil {
+		return errors.New("组件清单为空")
+	}
+	goos, goarch := currentComponentPlatform()
+	return fmt.Errorf("组件 %s 不支持当前平台/架构 %s/%s（清单支持 %s）",
+		c.ID, goos, goarch, componentPlatformDescription(c))
+}
+
+func componentOperationPlatformError(c *ManifestComponent) error {
+	if c != nil && goruntime.GOOS != "windows" && !componentHasExplicitPlatform(c) {
+		switch c.ID {
+		case "runtime":
+			return fmt.Errorf("当前清单仅提供 Windows/amd64 运行时，当前平台请准备 %s", runtimeFileName())
+		case "qemu":
+			return errors.New("当前清单仅提供 Windows/amd64 QEMU，当前平台请通过系统包管理器安装 QEMU")
+		}
+	}
+	err := componentPlatformError(c)
+	if hint := componentInstallHint(c); hint != "" {
+		return fmt.Errorf("%w；%s", err, hint)
+	}
+	return err
+}
+
+func componentInstallHint(c *ManifestComponent) string {
+	if c == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.InstallHint)
+}
+
+func componentExternallyAvailable(c *ManifestComponent) bool {
+	if c == nil {
+		return false
+	}
+	switch c.ID {
+	case "runtime":
+		_, err := runtimePath()
+		return err == nil
+	case "qemu":
+		exe, _ := os.Executable()
+		return findQEMUBinary(exe) != ""
+	default:
+		return false
+	}
+}
+
+// componentPackageMatchesCurrent 允许旧清单导入本机命名的 runtime/QEMU，
+// 但不会把带 .exe/.dll 的 Windows 包当成 Unix 包。
+func componentPackageMatchesCurrent(c *ManifestComponent) bool {
+	if c == nil {
+		return false
+	}
+	if componentMatchesCurrentPlatform(c) || componentIsLegacyShared(c) {
+		return true
+	}
+	if componentHasExplicitPlatform(c) {
+		return false
+	}
+	if c.ID == "runtime" {
+		for _, f := range c.Files {
+			if filepath.Base(filepath.FromSlash(f.Path)) == runtimeFileName() {
+				return true
+			}
+		}
+	}
+	if c.ID == "qemu" && !isWindowsOnlyAsset(c.Asset) {
+		for _, f := range c.Files {
+			base := strings.ToLower(filepath.Base(filepath.FromSlash(f.Path)))
+			if strings.HasPrefix(base, "qemu-system-") && !isWindowsOnlyAsset(f.Path) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func manifestCachePath() string {
@@ -116,15 +589,15 @@ func (a *App) ComponentsError() string {
 }
 
 // loadManifest 按「联网 → 上次缓存 → 内置快照」逐级降级，
-// 保证断网、没网、企业代理全都挡不住组件列表。
-// 任何一级拿到的清单只要没有组件，都按“这一级失败”处理，继续往下一级走 ——
-// 绝不把空清单当成成功，否则界面就只剩一句「没有可用清单」。
+// 保证断网、没网、企业代理全都挡不住组件列表。schema 3 的空组件清单
+// 视为失败；schema 4 缺少当前 channel 时保留该清单，让调用方明确处理
+// “当前平台未发布”，不再回落到其它平台。
 func loadManifest() (*ManifestV3, error) {
 	var reasons []string
 
 	if !offlineMode() {
 		if m, err := downloadManifest(); err == nil {
-			if raw, jerr := json.MarshalIndent(m, "", "  "); jerr == nil {
+			if raw, jerr := manifestCacheBytes(*m); jerr == nil {
 				_ = os.MkdirAll(filepath.Dir(manifestCachePath()), 0o755)
 				_ = os.WriteFile(manifestCachePath(), raw, 0o644)
 			}
@@ -170,9 +643,19 @@ func logAppError(msg string) {
 	_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05") + " " + msg + "\n")
 }
 
+func manifestUsable(m *ManifestV3) bool {
+	if m == nil || m.Schema < 3 {
+		return false
+	}
+	if m.Schema >= 4 {
+		return len(m.Channels) > 0
+	}
+	return len(m.Components) > 0
+}
+
 func parseEmbeddedManifest() (*ManifestV3, error) {
 	var m ManifestV3
-	if err := json.Unmarshal(embeddedManifest, &m); err != nil || len(m.Components) == 0 {
+	if err := json.Unmarshal(embeddedManifest, &m); err != nil || !manifestUsable(&m) {
 		return nil, errors.New("内置组件清单损坏，请重新下载程序")
 	}
 	return &m, nil
@@ -190,8 +673,7 @@ func readCachedManifest() (*ManifestV3, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("缓存清单损坏: %w", err)
 	}
-	// 只认 schema 3 且真的有组件：空清单不能当成“读取成功”
-	if m.Schema < 3 || len(m.Components) == 0 {
+	if !manifestUsable(&m) {
 		return nil, fmt.Errorf("缓存清单不完整（schema=%d，组件 %d 个）", m.Schema, len(m.Components))
 	}
 	return &m, nil
@@ -250,6 +732,7 @@ type ComponentStatus struct {
 	Detail    string `json:"detail"`
 	Tier      int    `json:"tier"`
 	Required  bool   `json:"required"`
+	Action    string `json:"action"` // download | bundled | system | unavailable
 }
 
 // componentRoots 返回组件落地的两个根目录；测试里可替换成临时目录。
@@ -265,13 +748,34 @@ func componentBaseDir(target string) string {
 	return data
 }
 
-// isWindowsOnlyAsset 判断资产是不是 Windows 专用。
-//
-// 这是过渡判据：清单还没有平台字段之前，只能按命名约定挡一下。等 manifest schema 4
-// 落地后改为读 components[].platforms（见 docs/release-multiplatform-plan.md）。
+func componentSingleFileBaseDir(comp *ManifestComponent) string {
+	_, data := componentRoots()
+	if comp != nil && (comp.ID == "image" || comp.Target == "data/incoming") {
+		return filepath.Join(data, "incoming")
+	}
+	if comp == nil {
+		return ""
+	}
+	return componentBaseDir(comp.Target)
+}
+
+// isWindowsOnlyAsset 只用于 schema 3 旧清单的包内容兜底。
+// schema 4 的平台归属由 channel 与 platforms 决定，不依赖资产名。
 func isWindowsOnlyAsset(asset string) bool {
 	lower := strings.ToLower(strings.TrimSpace(asset))
-	return strings.Contains(lower, "win64") || strings.Contains(lower, "win32") || strings.HasSuffix(lower, ".exe")
+	return strings.Contains(lower, "win64") || strings.Contains(lower, "win32") ||
+		strings.HasSuffix(lower, ".exe") || strings.HasSuffix(lower, ".dll") ||
+		strings.HasSuffix(lower, ".sys") || strings.HasSuffix(lower, ".com")
+}
+
+func isRuntimeArtifactName(name string) bool {
+	name = strings.ToLower(filepath.Base(filepath.FromSlash(strings.TrimSpace(name))))
+	for _, goos := range []string{"windows", "darwin", "linux", "freebsd"} {
+		if strings.HasPrefix(name, "runtime_"+goos+"_") {
+			return true
+		}
+	}
+	return false
 }
 
 func runtimeManifestFile(files []ManifestFile) *ManifestFile {
@@ -303,6 +807,147 @@ func localComponentDiff(path string, files []ManifestFile) bool {
 	return true
 }
 
+func manifestRelativePathOK(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsRune(raw, '\x00') {
+		return false
+	}
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(raw, "/") || strings.Contains(raw, "://") {
+		return false
+	}
+	// Windows 的盘符路径与 ADS（file:stream）在 Unix 测试主机上也要拒绝，
+	// 否则换到 Windows 运行时会被解释成盘外路径或备用数据流。
+	if strings.ContainsRune(raw, ':') {
+		return false
+	}
+	if filepath.VolumeName(filepath.FromSlash(raw)) != "" {
+		return false
+	}
+	clean := filepath.Clean(filepath.FromSlash(raw))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) || filepath.IsAbs(clean) {
+		return false
+	}
+	return true
+}
+
+func validateManifestComponentPaths(comp *ManifestComponent) error {
+	if comp == nil {
+		return errors.New("组件清单为空")
+	}
+	switch comp.Target {
+	case "", "install", "data", "data/incoming":
+	default:
+		return fmt.Errorf("组件 %s 的 target 非法：%s", comp.ID, comp.Target)
+	}
+	seen := make(map[string]bool, len(comp.Files))
+	for _, f := range comp.Files {
+		if !manifestRelativePathOK(f.Path) {
+			return fmt.Errorf("组件 %s 的文件路径非法：%s", comp.ID, f.Path)
+		}
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.ReplaceAll(f.Path, "\\", "/"))))
+		if goruntime.GOOS == "windows" {
+			clean = strings.ToLower(clean)
+		}
+		if seen[clean] {
+			return fmt.Errorf("组件 %s 重复声明文件路径：%s", comp.ID, f.Path)
+		}
+		seen[clean] = true
+	}
+	return nil
+}
+
+func validateZipArchivePaths(zipPath string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	seen := make(map[string]bool, len(zr.File))
+	for _, f := range zr.File {
+		name := strings.TrimSuffix(f.Name, "/")
+		if name == "" || !manifestRelativePathOK(name) {
+			return fmt.Errorf("压缩包条目路径非法：%s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		key := filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.ReplaceAll(name, "\\", "/"))))
+		if goruntime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if seen[key] {
+			return fmt.Errorf("压缩包包含重复条目路径：%s", f.Name)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+func validateArchivePlatform(comp *ManifestComponent, zipPath string) error {
+	if comp == nil || comp.manifestSchema >= 4 || goruntime.GOOS == "windows" || (comp.ID != "runtime" && comp.ID != "qemu") {
+		return nil
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := strings.ToLower(strings.ReplaceAll(f.Name, "\\", "/"))
+		base := filepath.Base(name)
+		wrongRuntime := comp.ID == "runtime" && strings.HasPrefix(base, "runtime_") &&
+			base != strings.ToLower(runtimeFileName())
+		wrongWindowsFile := isWindowsOnlyAsset(name)
+		wrongQEMU := comp.ID == "qemu" && strings.Contains(base, "qemu-system-aarch64") && desktopVMArch != "arm64"
+		if wrongRuntime || wrongWindowsFile || wrongQEMU {
+			return fmt.Errorf("组件 %s 的离线包包含不适用于当前平台/架构（可能是 Windows 包）的文件：%s", comp.ID, f.Name)
+		}
+	}
+	return nil
+}
+
+func validateStagedComponentPlatform(comp *ManifestComponent, staging string) error {
+	if comp == nil || comp.manifestSchema >= 4 || goruntime.GOOS == "windows" || (comp.ID != "runtime" && comp.ID != "qemu") {
+		return nil
+	}
+	for _, root := range componentBundleRoots(comp) {
+		base := safeJoin(staging, root)
+		if base == "" {
+			continue
+		}
+		if _, err := os.Lstat(base); err != nil {
+			continue
+		}
+		err := filepath.Walk(base, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil || info == nil || info.IsDir() {
+				return walkErr
+			}
+			rel, err := filepath.Rel(staging, path)
+			if err != nil {
+				return err
+			}
+			name := strings.ToLower(filepath.ToSlash(rel))
+			baseName := strings.ToLower(filepath.Base(path))
+			wrongRuntime := comp.ID == "runtime" && strings.HasPrefix(baseName, "runtime_") &&
+				baseName != strings.ToLower(runtimeFileName())
+			wrongWindowsFile := isWindowsOnlyAsset(name)
+			wrongQEMU := comp.ID == "qemu" && strings.Contains(baseName, "qemu-system-aarch64") && desktopVMArch != "arm64"
+			if wrongRuntime || wrongWindowsFile || wrongQEMU {
+				return fmt.Errorf("组件 %s 的离线包包含不适用于当前平台/架构（可能是 Windows 包）的文件：%s", comp.ID, rel)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // checkComponentFiles 检查组件文件是否齐备。
 //
 // 判定「装没装」只看文件在不在；尺寸/哈希不同记为 diff（仅用于提示），不据此判成未安装。
@@ -313,14 +958,41 @@ func localComponentDiff(path string, files []ManifestFile) bool {
 // 非 Windows 平台不随包分发 runtime / qemu：改用「本机能不能找到可用实例」判定
 // （系统包管理器装的 QEMU、本地编译的 runtime），而不是去核对 Windows 资产的文件清单。
 func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why string) {
+	if comp == nil {
+		return false, false, "组件清单为空"
+	}
+	if err := validateManifestComponentPaths(comp); err != nil {
+		return false, false, err.Error()
+	}
+	if componentHasExplicitPlatform(comp) && !componentMatchesCurrentPlatform(comp) {
+		return false, false, componentPlatformError(comp).Error()
+	}
 	base := componentBaseDir(comp.Target)
+	if base == "" {
+		return false, false, "无法定位组件目录"
+	}
 	if comp.ID == "image" {
+		if !componentMatchesCurrentPlatform(comp) && !componentIsLegacyShared(comp) {
+			return false, false, componentPlatformError(comp).Error()
+		}
 		// 不再写死 pwnbox/pwn/ubuntu24.json：镜像 tag 升版本时那一行会让「已导入」变成「缺失」，
 		// 用户每次启动都被要求重新导入 545MB。
 		if p := imageManifestPathIn(base); p != "" {
 			return true, false, ""
 		}
 		return false, false, "镜像未导入"
+	}
+	if comp.Kind == "file" {
+		base = componentSingleFileBaseDir(comp)
+		if base == "" {
+			return false, false, "无法定位组件目录"
+		}
+	}
+	if componentUsesExternalProvider(comp) {
+		if componentExternallyAvailable(comp) {
+			return true, false, ""
+		}
+		return false, false, componentExternalMissingDetail(comp)
 	}
 	if goruntime.GOOS != "windows" {
 		switch comp.ID {
@@ -340,11 +1012,20 @@ func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why strin
 			}
 			return false, false, "未找到 " + qemuBinaryName() + "（请用系统包管理器安装 QEMU）"
 		case "kernel":
+			if !componentMatchesCurrentPlatform(comp) && !componentIsLegacyShared(comp) {
+				return false, false, componentPlatformError(comp).Error()
+			}
 			if note := assetProblemForArch(base, desktopVMArch); note != "" {
 				return false, false, note
 			}
 			return true, false, ""
 		}
+	}
+	if !componentMatchesCurrentPlatform(comp) && !componentIsLegacyShared(comp) {
+		return false, false, componentPlatformError(comp).Error()
+	}
+	if len(comp.Files) == 0 {
+		return false, false, "清单缺少文件信息"
 	}
 	for _, f := range comp.Files {
 		p := safeJoin(base, f.Path)
@@ -379,7 +1060,7 @@ func runtimeDiffNote(path string) string {
 	if err != nil {
 		return ""
 	}
-	c := m.component("runtime")
+	c := m.componentForUse("runtime")
 	if c == nil {
 		return ""
 	}
@@ -406,7 +1087,7 @@ func (a *App) ComponentsStatus() []ComponentStatus {
 	}
 	// 更新检查用的清单可以只有 app 节点；但“列组件”没有组件就等于失败，
 	// 这时改用手上的内置快照（而不是把空列表丢给界面）。
-	if len(m.Components) == 0 {
+	if len(m.Components) == 0 && m.Schema < 4 {
 		emb, eerr := parseEmbeddedManifest()
 		if eerr != nil {
 			setManifestErr("清单里没有组件，内置快照也不可用：" + eerr.Error())
@@ -416,18 +1097,31 @@ func (a *App) ComponentsStatus() []ComponentStatus {
 		m = emb
 	}
 	state := loadComponentState()
-	out := make([]ComponentStatus, 0, len(m.Components))
-	for i := range m.Components {
-		c := &m.Components[i]
+	components := m.componentsForStatus()
+	out := make([]ComponentStatus, 0, len(components))
+	for _, c := range components {
 		st := ComponentStatus{
 			ID: c.ID, Version: c.Version, Size: c.Size,
-			Tier: c.Tier, Required: c.Required, State: "missing",
+			Tier: c.Tier, Required: c.Required, State: "missing", Action: componentAction(c),
 		}
 		rec, hasRec := state.Components[c.ID]
 		if hasRec {
 			st.Installed = rec.Version
 		}
 		present, diff, why := checkComponentFiles(c)
+		platformOK := componentMatchesCurrentPlatform(c)
+		if !platformOK && !componentIsLegacyShared(c) && c.ID != "runtime" && c.ID != "qemu" {
+			// 变体存在但当前平台不适用的组件仍然显示一行，避免界面
+			// 静默丢掉必需插件；同名文件碰巧存在也不能算当前变体就绪。
+			present, diff = false, false
+			why = componentPlatformError(c).Error()
+		}
+		if !platformOK && (c.ID == "runtime" || c.ID == "qemu") && !present {
+			why = componentPlatformError(c).Error()
+			if hint := componentInstallHint(c); hint != "" {
+				why += "；" + hint
+			}
+		}
 		note := ""
 		if diff {
 			note = "文件与官方包不同（本地构建或重新打包），可用但建议重装"
@@ -487,25 +1181,46 @@ func (a *App) FetchComponent(id string) error {
 	if err != nil {
 		return err
 	}
-	comp := m.component(id)
-	if comp == nil {
-		return fmt.Errorf("清单里没有组件 %s", id)
+	comp, err := m.componentForOperation(id)
+	if err != nil {
+		return err
 	}
-	if goruntime.GOOS != "windows" && isWindowsOnlyAsset(comp.Asset) {
-		switch id {
-		case "runtime":
-			return fmt.Errorf("当前发布包仅提供 Windows 运行时，当前平台请从源码编译 %s", runtimeFileName())
-		case "qemu":
-			return errors.New("当前发布包仅提供 Windows QEMU，当前平台请通过系统包管理器安装 QEMU")
-		default:
-			return fmt.Errorf("组件 %s 仅提供 Windows 安装包", id)
+	platformOK := componentMatchesCurrentPlatform(comp)
+	if !platformOK && !componentIsLegacyShared(comp) && !componentPackageMatchesCurrent(comp) {
+		return componentOperationPlatformError(comp)
+	}
+	if !platformOK && goruntime.GOOS != "windows" && isWindowsOnlyAsset(comp.Asset) && !componentIsLegacyShared(comp) {
+		return componentOperationPlatformError(comp)
+	}
+	if componentUsesExternalProvider(comp) {
+		if componentExternallyAvailable(comp) {
+			return nil
 		}
+		if comp.Bundled {
+			return fmt.Errorf("组件 %s 随应用包提供，但在当前安装中未找到", comp.ID)
+		}
+		if hint := componentInstallHint(comp); hint != "" {
+			return fmt.Errorf("组件 %s 由系统提供：%s", comp.ID, hint)
+		}
+		return fmt.Errorf("组件 %s 由系统提供，请先安装后重试", comp.ID)
+	}
+	if strings.TrimSpace(comp.Asset) == "" {
+		return fmt.Errorf("组件 %s 没有可下载资产", id)
+	}
+	if err := validateManifestComponentPaths(comp); err != nil {
+		return err
+	}
+	if !manifestRelativePathOK(comp.Asset) {
+		return fmt.Errorf("组件 %s 的资产路径非法：%s", id, comp.Asset)
 	}
 	if offlineMode() {
 		return errOffline
 	}
 
 	_, dataDir := componentRoots()
+	if dataDir == "" {
+		return errors.New("无法定位数据目录")
+	}
 	if free, _ := diskSpace(dataDir); free > 0 {
 		// 下载包 + 解开后的占用，留 256MB 余量
 		if need := comp.Size*2 + 256<<20; free < need {
@@ -514,7 +1229,10 @@ func (a *App) FetchComponent(id string) error {
 	}
 
 	dlDir := filepath.Join(dataDir, "run", "downloads")
-	assetPath := filepath.Join(dlDir, comp.Asset)
+	assetPath := safeJoin(dlDir, comp.Asset)
+	if assetPath == "" {
+		return fmt.Errorf("组件 %s 的资产路径非法：%s", id, comp.Asset)
+	}
 	a.emitComp(id, "download", 0, "下载 "+comp.Asset)
 
 	// 上次已经下好且校验过就直接用，不必重下
@@ -536,6 +1254,21 @@ func (a *App) FetchComponent(id string) error {
 }
 
 func (a *App) installComponent(comp *ManifestComponent, assetPath string) error {
+	if comp == nil {
+		return errors.New("组件清单为空")
+	}
+	if err := validateManifestComponentPaths(comp); err != nil {
+		return err
+	}
+	if componentHasExplicitPlatform(comp) && !componentMatchesCurrentPlatform(comp) {
+		return componentPlatformError(comp)
+	}
+	if componentUsesExternalProvider(comp) {
+		if componentExternallyAvailable(comp) {
+			return nil
+		}
+		return errors.New(componentExternalMissingDetail(comp))
+	}
 	a.emitComp(comp.ID, "install", 60, "校验 "+comp.Asset)
 	sum, err := fileSHASum(assetPath)
 	if err != nil || !strings.EqualFold(sum, comp.Sha256) {
@@ -567,6 +1300,12 @@ func (a *App) installComponent(comp *ManifestComponent, assetPath string) error 
 }
 
 func (a *App) installZip(comp *ManifestComponent, zipPath string) error {
+	if err := validateManifestComponentPaths(comp); err != nil {
+		return err
+	}
+	if err := validateArchivePlatform(comp, zipPath); err != nil {
+		return err
+	}
 	base := componentBaseDir(comp.Target)
 	if base == "" {
 		return errors.New("无法定位安装目录")
@@ -589,30 +1328,58 @@ func (a *App) installZip(comp *ManifestComponent, zipPath string) error {
 			return fmt.Errorf("%s 校验失败", f.Path)
 		}
 	}
+	cleanupObsoleteComponentFiles(comp, base)
 	return nil
 }
 
-// installSingleFile 目前只用于镜像：落地后交给 daemon 导入。
+func cleanupObsoleteComponentFiles(comp *ManifestComponent, base string) {
+	if comp == nil || comp.ID != "qemu" || strings.TrimSpace(base) == "" {
+		return
+	}
+	for _, file := range comp.Files {
+		if strings.HasPrefix(filepath.ToSlash(file.Path), "qemu/share/qemu/") {
+			return
+		}
+	}
+	legacy := safeJoin(base, "qemu/share/qemu")
+	if legacy != "" {
+		_ = os.RemoveAll(legacy)
+	}
+}
+
 func (a *App) installSingleFile(comp *ManifestComponent, assetPath string) error {
+	if err := validateManifestComponentPaths(comp); err != nil {
+		return err
+	}
 	if len(comp.Files) == 0 {
 		return errors.New("清单缺少文件信息")
 	}
-	_, dataRoot := componentRoots()
-	incoming := filepath.Join(dataRoot, "incoming")
-	if err := os.MkdirAll(incoming, 0o755); err != nil {
+	base := componentSingleFileBaseDir(comp)
+	if base == "" {
+		return errors.New("无法定位组件目录")
+	}
+	if err := os.MkdirAll(base, 0o755); err != nil {
 		return err
 	}
-	dst := safeJoin(incoming, comp.Files[0].Path)
+	dst := safeJoin(base, comp.Files[0].Path)
 	if dst == "" {
-		return fmt.Errorf("清单里的镜像文件名非法：%s", comp.Files[0].Path)
+		return fmt.Errorf("清单里的单文件路径非法：%s", comp.Files[0].Path)
 	}
-	a.emitComp(comp.ID, "install", 65, "落地镜像包")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := ensureResolvedPathWithin(base, dst); err != nil {
+		return err
+	}
+	a.emitComp(comp.ID, "install", 65, "落地组件文件")
 	if err := moveFile(assetPath, dst); err != nil {
 		return err
 	}
-	a.emitComp(comp.ID, "install", 75, "导入镜像（耗时取决于磁盘）")
-	if _, err := a.importImageFrom(dst); err != nil {
-		return fmt.Errorf("镜像导入失败：%w", err)
+	if comp.ID == "image" {
+		a.emitComp(comp.ID, "install", 75, "导入镜像（耗时取决于磁盘）")
+		if _, err := a.importImageFrom(dst); err != nil {
+			return fmt.Errorf("镜像导入失败：%w", err)
+		}
 	}
 	return nil
 }
@@ -623,6 +1390,9 @@ func (a *App) installSingleFile(comp *ManifestComponent, assetPath string) error
 // 配十几个小文件，按个数报会让进度条在 5% 上钉好几分钟，用户只能看到转圈。
 // startPct/spanPct 是这次解压占整条进度的哪一段。
 func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error {
+	if err := validateZipArchivePaths(zipPath); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
@@ -720,17 +1490,11 @@ func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error 
 
 // safeJoin 只允许 base 之内的相对路径，挡住 ../ 与绝对路径。
 func safeJoin(base, rel string) string {
-	if base == "" || rel == "" {
+	if base == "" || !manifestRelativePathOK(rel) {
 		return ""
 	}
 	rel = strings.ReplaceAll(rel, "\\", "/")
-	if strings.HasPrefix(rel, "/") || strings.Contains(rel, "://") {
-		return ""
-	}
 	clean := filepath.Clean(filepath.FromSlash(rel))
-	if clean == "." || strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
-		return ""
-	}
 	dst := filepath.Join(base, clean)
 	absBase, err1 := filepath.Abs(base)
 	absDst, err2 := filepath.Abs(dst)
@@ -943,9 +1707,21 @@ func (a *App) ImportComponentDialog(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	comp := m.component(id)
-	if comp == nil {
-		return "", fmt.Errorf("清单里没有组件 %s", id)
+	comp, err := m.componentForOperation(id)
+	if err != nil {
+		return "", err
+	}
+	if componentHasExplicitPlatform(comp) && !componentMatchesCurrentPlatform(comp) {
+		return "", componentOperationPlatformError(comp)
+	}
+	if !componentPackageMatchesCurrent(comp) && !componentUsesExternalProvider(comp) {
+		return "", componentOperationPlatformError(comp)
+	}
+	if componentUsesExternalProvider(comp) {
+		if componentExternallyAvailable(comp) {
+			return "", nil
+		}
+		return "", errors.New(componentExternalMissingDetail(comp))
 	}
 
 	name := componentNames[comp.ID]
@@ -953,8 +1729,12 @@ func (a *App) ImportComponentDialog(id string) (string, error) {
 		name = comp.ID
 	}
 	filters := []wailsRuntime.FileFilter{{DisplayName: "组件包 (*.zip)", Pattern: "*.zip"}}
-	if comp.Kind != "zip" {
-		filters = []wailsRuntime.FileFilter{{DisplayName: "镜像包 (*.tar, *.oci)", Pattern: "*.tar;*.oci"}}
+	if comp.Kind == "file" {
+		if comp.ID == "image" {
+			filters = []wailsRuntime.FileFilter{{DisplayName: "镜像包 (*.tar, *.oci)", Pattern: "*.tar;*.oci"}}
+		} else {
+			filters = []wailsRuntime.FileFilter{{DisplayName: "组件文件", Pattern: "*"}}
+		}
 	}
 	path, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title:   "选择「" + name + "」的安装包",
@@ -979,21 +1759,53 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	comp := m.component(id)
-	if comp == nil {
-		return "", fmt.Errorf("清单里没有组件 %s", id)
+	comp, err := m.componentForOperation(id)
+	if err != nil {
+		return "", err
+	}
+	if err := validateManifestComponentPaths(comp); err != nil {
+		return "", err
+	}
+	if componentHasExplicitPlatform(comp) && !componentMatchesCurrentPlatform(comp) {
+		return "", componentOperationPlatformError(comp)
+	}
+	if componentUsesExternalProvider(comp) {
+		if componentExternallyAvailable(comp) {
+			return "", nil
+		}
+		return "", errors.New(componentExternalMissingDetail(comp))
 	}
 	st, err := os.Stat(path)
 	if err != nil {
 		return "", fmt.Errorf("无法读取该文件：%w", err)
 	}
-	if st.IsDir() {
-		return "", errors.New("请选择文件，而非目录")
+	if !st.Mode().IsRegular() {
+		return "", errors.New("请选择普通文件，而非目录或特殊文件")
+	}
+	if comp.Kind == "zip" {
+		if err := validateZipArchivePaths(path); err != nil {
+			return "", err
+		}
+		if err := validateArchivePlatform(comp, path); err != nil {
+			return "", err
+		}
+	}
+	if !componentPackageMatchesCurrent(comp) && !componentUsesExternalProvider(comp) {
+		return "", componentOperationPlatformError(comp)
 	}
 
 	note := ""
 	if comp.Size > 0 && st.Size() != comp.Size {
 		note = fmt.Sprintf("体积与清单不同（%s / 期望 %s）", humanMB(st.Size()), humanMB(comp.Size))
+	}
+	if comp.Kind == "file" && len(comp.Files) > 0 && comp.Files[0].Sha256 != "" {
+		got, sumErr := fileSHASum(path)
+		if sumErr != nil {
+			return "", fmt.Errorf("无法校验离线文件：%w", sumErr)
+		}
+		if !strings.EqualFold(got, comp.Files[0].Sha256) {
+			note = joinNote(note, "文件内容与清单不一致，可能是别的版本")
+		}
 	}
 
 	a.emitComp(id, "install", 60, "校验 "+filepath.Base(path))
@@ -1020,19 +1832,25 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 		if len(comp.Files) == 0 {
 			return "", errors.New("清单缺少文件信息")
 		}
-		_, dataRoot := componentRoots()
-		incoming := filepath.Join(dataRoot, "incoming")
-		if err := os.MkdirAll(incoming, 0o755); err != nil {
+		base := componentSingleFileBaseDir(comp)
+		if base == "" {
+			return "", errors.New("无法定位组件目录")
+		}
+		if err := os.MkdirAll(base, 0o755); err != nil {
 			return "", err
 		}
-		dst := safeJoin(incoming, comp.Files[0].Path)
+		dst := safeJoin(base, comp.Files[0].Path)
 		if dst == "" {
-			return "", fmt.Errorf("清单里的镜像文件名非法：%s", comp.Files[0].Path)
+			return "", fmt.Errorf("清单里的单文件路径非法：%s", comp.Files[0].Path)
 		}
-		a.emitComp(id, "install", 70, "落地镜像包 "+humanMB(st.Size()))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return "", err
+		}
+		if err := ensureResolvedPathWithin(base, dst); err != nil {
+			return "", err
+		}
+		a.emitComp(id, "install", 70, "落地组件文件 "+humanMB(st.Size()))
 		if !samePath(path, dst) {
-			// 以前这里走 copyFile：4KB 一块、没有进度回调，572MB 镜像在界面上就是
-			// 进度条钉死不动 + 一个字都不变，看起来完全是卡死。
 			total := st.Size()
 			var copied int64
 			emit := func(_ string, n int64) {
@@ -1041,15 +1859,17 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 					pct = 70 + int(float64(n)/float64(total)*15)
 				}
 				a.emitComp(id, "install", pct,
-					fmt.Sprintf("落地镜像包 %s / %s", humanMB(n), humanMB(total)))
+					fmt.Sprintf("落地组件文件 %s / %s", humanMB(n), humanMB(total)))
 			}
-			if err := copyFileProgress(path, dst, "image", &copied, emit); err != nil {
+			if err := copyFileProgress(path, dst, comp.ID, &copied, emit); err != nil {
 				return "", err
 			}
 		}
-		a.emitComp(id, "install", 85, "导入镜像（最慢的一步，取决于磁盘）")
-		if _, err := a.importImageFrom(dst); err != nil {
-			return "", fmt.Errorf("镜像导入失败：%w", err)
+		if comp.ID == "image" {
+			a.emitComp(id, "install", 85, "导入镜像（最慢的一步，取决于磁盘）")
+			if _, err := a.importImageFrom(dst); err != nil {
+				return "", fmt.Errorf("镜像导入失败：%w", err)
+			}
 		}
 
 	default:
@@ -1103,7 +1923,7 @@ func shortList(items []string) []string {
 	return append(out, fmt.Sprintf("等 %d 项", len(items)))
 }
 
-// ImportBundleDialog 导入一整包离线组件（qemu / 内核 / 镜像按目录结构解到数据目录）。
+// ImportBundleDialog 导入一整包离线组件/插件，并按各自 target 合并到安装或数据目录。
 func (a *App) ImportBundleDialog() (string, error) {
 	path, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title:   "选择组件离线包（.zip）",
@@ -1118,13 +1938,109 @@ func (a *App) ImportBundleDialog() (string, error) {
 	return a.ImportBundle(path)
 }
 
-// ImportBundle 先解到独立暂存区并核对，再合并进数据目录。这样外部整包不会
-// 未经检查直接覆盖正在使用的 runtime，也不会把“文件不同”登记成官方原包。
+func manifestPathRoot(raw string) string {
+	raw = strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	raw = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(raw))), "./")
+	if raw == "" || raw == "." {
+		return ""
+	}
+	if i := strings.IndexByte(raw, '/'); i >= 0 {
+		return raw[:i]
+	}
+	return raw
+}
+
+func componentBundleRootKey(root string) string {
+	root = filepath.ToSlash(strings.TrimSpace(root))
+	if goruntime.GOOS == "windows" {
+		return strings.ToLower(root)
+	}
+	return root
+}
+
+func componentBundleRoots(c *ManifestComponent) []string {
+	if c == nil {
+		return nil
+	}
+	if c.ID == "image" || c.Target == "data/incoming" {
+		return []string{"incoming"}
+	}
+	seen := map[string]bool{}
+	var roots []string
+	for _, f := range c.Files {
+		if root := manifestPathRoot(f.Path); root != "" && !seen[root] {
+			seen[root] = true
+			roots = append(roots, root)
+		}
+	}
+	if len(roots) > 0 {
+		return roots
+	}
+	switch c.ID {
+	case "qemu":
+		return []string{"qemu"}
+	case "kernel":
+		return []string{"initramfs", "kernels"}
+	case "image":
+		return []string{"incoming"}
+	}
+	return nil
+}
+
+func componentBundleUsable(c *ManifestComponent) bool {
+	if c == nil {
+		return false
+	}
+	return componentPackageMatchesCurrent(c) ||
+		(componentUsesExternalProvider(c) && componentMatchesCurrentPlatform(c))
+}
+
+func componentBundleUsableInStaging(c *ManifestComponent, staging string) bool {
+	if componentBundleUsable(c) {
+		return true
+	}
+	if c != nil && c.ID == "runtime" && !componentHasExplicitPlatform(c) {
+		candidate := safeJoin(staging, runtimeFileName())
+		return candidate != "" && isExecutableFile(candidate)
+	}
+	if c != nil && c.ID == "qemu" && !componentHasExplicitPlatform(c) && !isWindowsOnlyAsset(c.Asset) {
+		for _, dir := range []string{filepath.Join(staging, "qemu", "bin"), filepath.Join(staging, "qemu")} {
+			candidate := filepath.Join(dir, qemuBinaryName())
+			if isExecutableFile(candidate) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ImportBundle 先解到独立暂存区并核对，再按 target 合并进安装或数据目录。
+// 外部整包不会未经检查直接覆盖正在使用的 runtime，也不会把“文件不同”登记成官方原包。
 func (a *App) ImportBundle(path string) (string, error) {
 	installRoot, dataRoot := componentRoots()
 	if dataRoot == "" || installRoot == "" {
 		return "", errors.New("无法定位安装或数据目录")
 	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("无法读取离线包：%w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return "", errors.New("请选择普通 ZIP 文件")
+	}
+	if err := validateZipArchivePaths(path); err != nil {
+		return "", err
+	}
+	manifest, manifestErr := loadManifest()
+	var notes []string
+	mismatchedComponents := map[string]bool{}
+	if manifestErr == nil && manifest.Schema >= 4 && manifest.channelKey == "" {
+		return "", fmt.Errorf("当前平台没有 %s-%s 组件通道", goruntime.GOOS, goruntime.GOARCH)
+	}
+	if manifestErr != nil {
+		notes = append(notes, "组件清单不可用，仅导入当前平台可识别的共享资产")
+	}
+
 	if err := os.MkdirAll(dataRoot, 0o755); err != nil {
 		return "", err
 	}
@@ -1139,24 +2055,63 @@ func (a *App) ImportBundle(path string) (string, error) {
 		return "", err
 	}
 
-	var notes []string
-	manifest, manifestErr := loadManifest()
-	if manifestErr != nil {
-		notes = append(notes, "组件清单不可用，运行时不会自动覆盖")
-	}
-
 	var runtimeSrc string
+	runtimeInstalled := false
+	allowedRoots := map[string]string{}
+	var selected []*ManifestComponent
 	if manifestErr == nil {
-		a.emitComp("bundle", "install", 68, "核对暂存文件")
-		for i := range manifest.Components {
-			c := &manifest.Components[i]
-			if c.Kind != "zip" {
+		selected = manifest.componentsForStatus()
+		a.emitComp("bundle", "install", 68, "核对暂存文件与平台")
+		for _, c := range selected {
+			if err := validateManifestComponentPaths(c); err != nil {
+				return "", err
+			}
+			usable := componentBundleUsableInStaging(c, staging)
+			if !usable {
+				notes = append(notes, fmt.Sprintf("%s 不适用于当前平台/架构，已跳过", c.ID))
+				continue
+			}
+			if err := validateStagedComponentPlatform(c, staging); err != nil {
+				return "", err
+			}
+			rootBase := componentBaseDir(c.Target)
+			if rootBase == "" {
+				return "", fmt.Errorf("组件 %s 无法定位落地目录", c.ID)
+			}
+			if err := os.MkdirAll(rootBase, 0o755); err != nil {
+				return "", err
+			}
+			for _, root := range componentBundleRoots(c) {
+				key := componentBundleRootKey(root)
+				if previous, exists := allowedRoots[key]; exists && !samePath(previous, rootBase) {
+					return "", fmt.Errorf("离线包顶层目录 %s 同时属于安装目录和数据目录", root)
+				}
+				allowedRoots[key] = rootBase
+			}
+			if c.Kind == "file" && len(c.Files) > 0 {
+				stagedBase := staging
+				if c.ID == "image" || c.Target == "data/incoming" {
+					stagedBase = filepath.Join(staging, "incoming")
+				}
+				p := safeJoin(stagedBase, c.Files[0].Path)
+				if p == "" {
+					return "", fmt.Errorf("离线包单文件路径非法：%s", c.Files[0].Path)
+				}
+				got, sumErr := fileSHASum(p)
+				if sumErr != nil {
+					notes = append(notes, fmt.Sprintf("%s 未完整包含（缺 %s）", c.ID, c.Files[0].Path))
+				} else if c.Files[0].Sha256 != "" && !strings.EqualFold(got, c.Files[0].Sha256) {
+					mismatchedComponents[c.ID] = true
+					notes = append(notes, c.ID+" 与清单文件不同")
+				}
 				continue
 			}
 			if c.ID == "runtime" {
-				candidates := []string{filepath.Join(staging, runtimeFileName())}
-				if len(c.Files) > 0 {
-					candidates = append(candidates, safeJoin(staging, c.Files[0].Path))
+				candidates := []string{safeJoin(staging, runtimeFileName())}
+				for _, f := range c.Files {
+					if filepath.Base(filepath.FromSlash(f.Path)) == runtimeFileName() {
+						candidates = append(candidates, safeJoin(staging, f.Path))
+					}
 				}
 				for _, candidate := range candidates {
 					if candidate != "" && isExecutableFile(candidate) {
@@ -1164,9 +2119,21 @@ func (a *App) ImportBundle(path string) (string, error) {
 						break
 					}
 				}
-				if runtimeSrc != "" && localComponentDiff(runtimeSrc, c.Files) {
-					notes = append(notes, "runtime 与清单构建不同，将按本地构建登记")
+				if runtimeSrc != "" {
+					different := localComponentDiff(runtimeSrc, c.Files)
+					if expected := runtimeManifestFile(c.Files); expected != nil && expected.Sha256 != "" {
+						if got, sumErr := fileSHASum(runtimeSrc); sumErr == nil && !strings.EqualFold(got, expected.Sha256) {
+							different = true
+						}
+					}
+					if different {
+						mismatchedComponents[c.ID] = true
+						notes = append(notes, "runtime 与清单构建不同，将按本地构建登记")
+					}
 				}
+				continue
+			}
+			if c.Kind != "zip" {
 				continue
 			}
 			var missing, mismatched []string
@@ -1188,8 +2155,19 @@ func (a *App) ImportBundle(path string) (string, error) {
 			if len(missing) > 0 {
 				notes = append(notes, fmt.Sprintf("%s 未完整包含（缺 %s）", c.ID, strings.Join(shortList(missing), "、")))
 			} else if len(mismatched) > 0 {
+				mismatchedComponents[c.ID] = true
 				notes = append(notes, fmt.Sprintf("%s 有 %d 个文件与清单不同", c.ID, len(mismatched)))
 			}
+		}
+	} else {
+		allowedRoots["initramfs"] = dataRoot
+		allowedRoots["kernels"] = dataRoot
+		allowedRoots["incoming"] = dataRoot
+		if goruntime.GOOS == "windows" {
+			allowedRoots["qemu"] = dataRoot
+		}
+		if candidate := safeJoin(staging, runtimeFileName()); candidate != "" && isExecutableFile(candidate) {
+			runtimeSrc = candidate
 		}
 	}
 
@@ -1209,6 +2187,7 @@ func (a *App) ImportBundle(path string) (string, error) {
 				return "", fmt.Errorf("运行时没能落到安装目录：%w", err)
 			}
 		}
+		runtimeInstalled = true
 		if err := os.Remove(runtimeSrc); err != nil && !os.IsNotExist(err) {
 			return "", err
 		}
@@ -1218,16 +2197,30 @@ func (a *App) ImportBundle(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	a.emitComp("bundle", "install", 74, "写入数据目录")
+	a.emitComp("bundle", "install", 74, "写入组件目录")
 	for _, entry := range entries {
-		src := filepath.Join(staging, entry.Name())
-		dst := filepath.Join(dataRoot, entry.Name())
-		if err := ensureResolvedPathWithin(dataRoot, dst); err != nil {
+		name := entry.Name()
+		if isRuntimeArtifactName(name) {
+			continue
+		}
+		rootBase, allowed := allowedRoots[componentBundleRootKey(name)]
+		if !allowed {
+			if name == "qemu" {
+				notes = append(notes, "qemu 不适用于当前平台/架构，已跳过")
+			}
+			continue
+		}
+		src := safeJoin(staging, name)
+		dst := safeJoin(rootBase, name)
+		if src == "" || dst == "" {
+			return "", fmt.Errorf("离线包顶层路径非法：%s", name)
+		}
+		if err := ensureResolvedPathWithin(rootBase, dst); err != nil {
 			return "", err
 		}
 		if entry.IsDir() {
 			if err := copyTree(src, dst); err != nil {
-				return "", fmt.Errorf("复制 %s 失败：%w", entry.Name(), err)
+				return "", fmt.Errorf("复制 %s 失败：%w", name, err)
 			}
 			continue
 		}
@@ -1237,16 +2230,19 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 		if info.Mode().IsRegular() {
 			if err := copyFile(src, dst, info.Mode().Perm()); err != nil {
-				return "", fmt.Errorf("复制 %s 失败：%w", entry.Name(), err)
+				return "", fmt.Errorf("复制 %s 失败：%w", name, err)
 			}
 		}
 	}
 
 	if manifestErr == nil {
 		var incomplete []string
-		for i := range manifest.Components {
-			c := &manifest.Components[i]
-			if c.Kind != "zip" {
+		for _, c := range selected {
+			usable := componentBundleUsable(c)
+			if c.ID == "runtime" && !componentHasExplicitPlatform(c) && runtimeInstalled {
+				usable = true
+			}
+			if (c.Kind != "zip" && c.Kind != "file") || !usable {
 				continue
 			}
 			ok, diff, why := checkComponentFiles(c)
@@ -1255,7 +2251,7 @@ func (a *App) ImportBundle(path string) (string, error) {
 				continue
 			}
 			recordedHash := c.Sha256
-			if diff {
+			if diff || mismatchedComponents[c.ID] {
 				recordedHash = ""
 			}
 			_ = saveComponentRecord(componentRecord{
@@ -1268,13 +2264,25 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 	}
 
-	matches, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.tar"))
-	matches2, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.oci"))
-	matches = append(matches, matches2...)
-	if len(matches) > 0 {
-		a.emitComp("bundle", "install", 82, "导入镜像（耗时取决于磁盘）")
-		if _, err := a.importImageFrom(matches[0]); err != nil {
-			notes = append(notes, "镜像导入失败："+err.Error())
+	var imagePath string
+	if manifestErr == nil {
+		if image := manifest.componentForUse("image"); image != nil && componentBundleUsable(image) && len(image.Files) > 0 {
+			imagePath = safeJoin(filepath.Join(dataRoot, "incoming"), image.Files[0].Path)
+		}
+	} else {
+		matches, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.tar"))
+		matches2, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.oci"))
+		matches = append(matches, matches2...)
+		if len(matches) > 0 {
+			imagePath = matches[0]
+		}
+	}
+	if imagePath != "" {
+		if info, err := os.Stat(imagePath); err == nil && info.Mode().IsRegular() {
+			a.emitComp("bundle", "install", 82, "导入镜像（耗时取决于磁盘）")
+			if _, err := a.importImageFrom(imagePath); err != nil {
+				notes = append(notes, "镜像导入失败："+err.Error())
+			}
 		}
 	}
 

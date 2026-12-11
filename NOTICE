@@ -30,7 +30,7 @@ pvm 自身的许可与版权归其作者所有，使用其代码前请自行确�
 |---|---|---|
 | QEMU | 虚拟机 | GPL-2.0 |
 | Wails v2 | 桌面壳 | MIT |
-| xterm.js | 终端渲染 | MIT |
+| @xterm/xterm 5.5.0 | 终端渲染 | MIT |
 | Alpine Linux (initramfs) | 虚拟机内用户态 | MIT |
 | containerd / runc | 容器运行时 | Apache-2.0 |
 | Ubuntu 24.04 (镜像基础) | 容器镜像 | 各自许可 |
@@ -40,12 +40,20 @@ pvm 自身的许可与版权归其作者所有，使用其代码前请自行确�
 工具链镜像 `pwnbox/pwn:ubuntu24` 由本项目自行构建，仅包含公开渠道
 可获取的软件包。
 
+内嵌的 `@xterm/xterm 5.5.0` 来自以下固定上游文件，MIT 许可全文随包位于
+`app/frontend/src/assets/xterm/LICENSE`：
+
+- `https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js`
+  SHA256 `4196e242ef1cf4c2adead8d97f4a772a69576076f70b095e004b4abbb049e7bf`
+- `https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css`
+  SHA256 `f7f724aea2bb620a6482bfb8e4bdecfae1152b0c7facef55fbda61f3b6cfedb2`
+
 **GPL 组件的源码获取**
 
 分发包（`dist/`）内附带的是以下组件的**未修改上游二进制**，按 GPL 要求
 在此提供对应源码的获取方式：
 
-- **QEMU 10.1**（GPL-2.0）：<https://www.qemu.org/download/>
+- **QEMU 8.2**（GPL-2.0）：<https://www.qemu.org/download/>
   包内 `qemu/bin` 下的二进制即为上游发布版，版本号见 `qemu-system-x86_64 --version`
 - **initramfs 内的 Alpine 组件**（busybox、containerd、runc 等，GPL-2.0 / Apache-2.0）：
   <https://gitlab.alpinelinux.org/alpine/aports>
