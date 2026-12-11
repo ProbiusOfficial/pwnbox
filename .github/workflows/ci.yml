@@ -63,6 +63,28 @@ jobs:
         working-directory: app
         run: go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o /dev/null .
 
+  app-macos:
+    name: App (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+
+      - name: Vet and test app
+        working-directory: app
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      # Wails 的 darwin 后端需要 cgo（Objective-C 桥），macos runner 自带 CLT。
+      - name: Build app (darwin/arm64)
+        working-directory: app
+        run: go build -tags "desktop,production" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o /dev/null .
+
   runtime-linux:
     name: Guest Agent & Runtime Vet (Linux)
     runs-on: ubuntu-latest
