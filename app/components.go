@@ -1276,14 +1276,31 @@ func (a *App) installComponent(comp *ManifestComponent, assetPath string) error 
 		return fmt.Errorf("%s 校验失败", comp.Asset)
 	}
 
+	// Windows 上 runtime / qemu 正在运行时，这两个组件的目标文件被持锁，
+	// 原地写入必然失败。落盘前先把沙箱停下，装完再拉起来。
+	restartNeeded, suspErr := a.suspendSandboxForComponentInstall(comp)
+	if suspErr != nil {
+		a.emitComp(comp.ID, "error", 0, suspErr.Error())
+		return suspErr
+	}
+	resumed := false
+	defer func() {
+		// 中途失败也要把服务拉回来，否则用户升级失败后连终端都用不了。
+		if restartNeeded && !resumed {
+			a.resumeSandboxAfterComponentInstall(comp.ID, false)
+		}
+	}()
+
 	switch comp.Kind {
 	case "zip":
 		if err := a.installZip(comp, assetPath); err != nil {
+			err = componentInstallBusyError(err)
 			a.emitComp(comp.ID, "error", 0, err.Error())
 			return err
 		}
 	case "file":
 		if err := a.installSingleFile(comp, assetPath); err != nil {
+			err = componentInstallBusyError(err)
 			a.emitComp(comp.ID, "error", 0, err.Error())
 			return err
 		}
@@ -1294,6 +1311,10 @@ func (a *App) installComponent(comp *ManifestComponent, assetPath string) error 
 	if err := saveComponentRecord(componentRecord{ID: comp.ID, Version: comp.Version,
 		Sha256: comp.Sha256, Installed: time.Now().Format(time.RFC3339)}); err != nil {
 		return err
+	}
+	if restartNeeded {
+		a.resumeSandboxAfterComponentInstall(comp.ID, true)
+		resumed = true
 	}
 	a.emitComp(comp.ID, "done", 100, "已就绪")
 	return nil
@@ -1754,7 +1775,9 @@ func (a *App) ImportComponentDialog(id string) (string, error) {
 // 校验口径：**以解压后的文件内容为准**，而不是压缩包本身的 sha256。
 // 重新打包（换压缩级别、换 zip 工具）会让包哈希变但内容不变，那种情况不该拦；
 // 反过来包里少了文件、或者内容确实是别的版本，必须报出来。
-func (a *App) ImportComponent(id, path string) (string, error) {
+func (a *App) ImportComponent(id, path string) (result string, err error) {
+	// 离线导入走的是同一段原地写入，占用错误也在这里统一翻译成人话。
+	defer func() { err = componentInstallBusyError(err) }()
 	m, err := loadManifest()
 	if err != nil {
 		return "", err
@@ -1807,6 +1830,19 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 			note = joinNote(note, "文件内容与清单不一致，可能是别的版本")
 		}
 	}
+
+	// 离线导入同样会覆盖被占用的 runtime / qemu 文件，先停沙箱再落盘。
+	restartNeeded, suspErr := a.suspendSandboxForComponentInstall(comp)
+	if suspErr != nil {
+		a.emitComp(id, "error", 0, suspErr.Error())
+		return "", suspErr
+	}
+	resumed := false
+	defer func() {
+		if restartNeeded && !resumed {
+			a.resumeSandboxAfterComponentInstall(comp.ID, false)
+		}
+	}()
 
 	a.emitComp(id, "install", 60, "校验 "+filepath.Base(path))
 	switch comp.Kind {
@@ -1881,6 +1917,10 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 		Installed: time.Now().Format(time.RFC3339),
 	}); err != nil {
 		return note, err
+	}
+	if restartNeeded {
+		a.resumeSandboxAfterComponentInstall(comp.ID, true)
+		resumed = true
 	}
 	a.emitComp(id, "done", 100, "已就绪")
 	return note, nil
@@ -2016,7 +2056,10 @@ func componentBundleUsableInStaging(c *ManifestComponent, staging string) bool {
 
 // ImportBundle 先解到独立暂存区并核对，再按 target 合并进安装或数据目录。
 // 外部整包不会未经检查直接覆盖正在使用的 runtime，也不会把“文件不同”登记成官方原包。
-func (a *App) ImportBundle(path string) (string, error) {
+func (a *App) ImportBundle(path string) (result string, err error) {
+	// 整包导入也是原地覆盖 runtime / qemu，占用错误在这里统一翻译成人话。
+	defer func() { err = componentInstallBusyError(err) }()
+
 	installRoot, dataRoot := componentRoots()
 	if dataRoot == "" || installRoot == "" {
 		return "", errors.New("无法定位安装或数据目录")
@@ -2171,6 +2214,19 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 	}
 
+	// 暂存区里有 runtime / qemu 时，落盘会覆盖被运行中进程占用的文件：先停沙箱。
+	restartNeeded, suspErr := a.suspendSandboxForBundleInstall(staging)
+	if suspErr != nil {
+		a.emitComp("bundle", "error", 0, suspErr.Error())
+		return "", suspErr
+	}
+	resumed := false
+	defer func() {
+		if restartNeeded && !resumed {
+			a.resumeSandboxAfterComponentInstall("bundle", false)
+		}
+	}()
+
 	if runtimeSrc != "" {
 		a.emitComp("bundle", "install", 70, "安放运行时")
 		if goruntime.GOOS == "darwin" && appBundlePath() != "" {
@@ -2286,6 +2342,10 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 	}
 
+	if restartNeeded {
+		a.resumeSandboxAfterComponentInstall("bundle", true)
+		resumed = true
+	}
 	a.emitComp("bundle", "done", 100, "离线包已导入")
 	return strings.Join(notes, "；"), nil
 }

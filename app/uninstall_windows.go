@@ -711,20 +711,8 @@ func pwnboxQEMUPIDs() []uint32 {
 		}
 	}
 
-	if dataDir := currentDataDir(); dataDir != "" {
-		matches, _ := filepath.Glob(filepath.Join(dataDir, "vms", "*.json"))
-		for _, m := range matches {
-			raw, err := os.ReadFile(m)
-			if err != nil {
-				continue
-			}
-			var st struct {
-				PID int64 `json:"pid"`
-			}
-			if json.Unmarshal(raw, &st) == nil && st.PID > 0 && st.PID <= math.MaxUint32 {
-				add(uint32(st.PID))
-			}
-		}
+	for _, pid := range pwnboxStateQEMUPIDs() {
+		add(pid)
 	}
 	for _, pid := range qemuPIDsByCommandLine() {
 		add(pid)
@@ -733,6 +721,40 @@ func pwnboxQEMUPIDs() []uint32 {
 	out := make([]uint32, 0, len(seen))
 	for pid := range seen {
 		out = append(out, pid)
+	}
+	return out
+}
+
+// pwnboxStateQEMUPIDs 只读数据目录的 vms/*.json，把 PID 核实成真正的 qemu-system-*。
+// 组件升级前的探测用它：那一步在轮询里，不能再额外拉 PowerShell 扫命令行。
+func pwnboxStateQEMUPIDs() []uint32 {
+	dataDir := currentDataDir()
+	if dataDir == "" {
+		return nil
+	}
+	var out []uint32
+	seen := map[uint32]bool{}
+	matches, _ := filepath.Glob(filepath.Join(dataDir, "vms", "*.json"))
+	for _, m := range matches {
+		raw, err := os.ReadFile(m)
+		if err != nil {
+			continue
+		}
+		var st struct {
+			PID int64 `json:"pid"`
+		}
+		if json.Unmarshal(raw, &st) != nil || st.PID <= 0 || st.PID > math.MaxUint32 {
+			continue
+		}
+		pid := uint32(st.PID)
+		if pid == 0 || pid == uint32(os.Getpid()) || seen[pid] {
+			continue
+		}
+		// 状态文件里的 PID 可能已被系统复用，动手前必须核实镜像名仍是 qemu-system-*。
+		if isQEMUProcess(pid) {
+			seen[pid] = true
+			out = append(out, pid)
+		}
 	}
 	return out
 }

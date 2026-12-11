@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1298,6 +1299,10 @@ func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
 }
 
 func (a *App) ensureDaemon() error {
+	// 组件安装期间不许自动拉起本地服务：刚停掉又被健康检查拉回来，文件依旧被占用。
+	if sandboxHeld.Load() {
+		return errors.New("本地服务正在更新组件，请稍候")
+	}
 	// 刚确认过 daemon 健康就不再重复探测：health 含 WHPX 探针，频繁调用本身就是卡顿源。
 	if a.daemonReadyRecently() {
 		return nil
