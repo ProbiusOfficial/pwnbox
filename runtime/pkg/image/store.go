@@ -27,7 +27,6 @@ func NewStore(root string) (*Store, error) {
 		root = filepath.Join(gbconfig.BaseDir(), "images")
 	}
 
-	// 创建目录结构
 	dirs := []string{
 		root,
 		filepath.Join(root, "blobs", "sha256"),
@@ -63,18 +62,15 @@ type ImageInfo struct {
 func (s *Store) SaveBlob(ctx context.Context, dgst oci.Digest, data []byte) error {
 	blobPath := s.getBlobPath(dgst)
 
-	// 检查是否已存在
 	if _, err := os.Stat(blobPath); err == nil {
 		return nil // 已存在，跳过
 	}
 
-	// 创建临时文件
 	tmpPath := blobPath + ".tmp"
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		return fmt.Errorf("failed to write blob: %w", err)
 	}
 
-	// 重命名为最终文件
 	if err := os.Rename(tmpPath, blobPath); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("failed to rename blob: %w", err)
@@ -260,12 +256,10 @@ func (s *Store) HasBlob(ctx context.Context, dgst oci.Digest) bool {
 func (s *Store) SaveManifest(ctx context.Context, name, tag string, manifest *oci.Manifest) error {
 	manifestPath := s.getManifestPath(name, tag)
 
-	// 确保目录存在
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0755); err != nil {
 		return fmt.Errorf("failed to create manifest directory: %w", err)
 	}
 
-	// 序列化 manifest
 	data, err := json.Marshal(manifest)
 	if err != nil {
 		return fmt.Errorf("failed to marshal manifest: %w", err)
@@ -308,18 +302,15 @@ func (s *Store) GetManifest(ctx context.Context, name, tag string) (*oci.Manifes
 func (s *Store) SaveImageInfo(ctx context.Context, info *ImageInfo) error {
 	indexPath := s.getImageInfoPath(info.Name, info.Tag)
 
-	// 确保目录存在
 	if err := os.MkdirAll(filepath.Dir(indexPath), 0755); err != nil {
 		return fmt.Errorf("failed to create index directory: %w", err)
 	}
 
-	// 序列化镜像信息
 	data, err := json.Marshal(info)
 	if err != nil {
 		return fmt.Errorf("failed to marshal image info: %w", err)
 	}
 
-	// 写入文件
 	if err := os.WriteFile(indexPath, data, 0644); err != nil {
 		return fmt.Errorf("failed to write image info: %w", err)
 	}
@@ -362,7 +353,6 @@ func (s *Store) ListImages(ctx context.Context) ([]*ImageInfo, error) {
 			return nil
 		}
 
-		// 读取镜像信息
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -386,13 +376,11 @@ func (s *Store) ListImages(ctx context.Context) ([]*ImageInfo, error) {
 
 // DeleteImage 删除镜像
 func (s *Store) DeleteImage(ctx context.Context, name, tag string) error {
-	// 删除 manifest
 	manifestPath := s.getManifestPath(name, tag)
 	if err := os.Remove(manifestPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to delete manifest: %w", err)
 	}
 
-	// 删除镜像信息
 	indexPath := s.getImageInfoPath(name, tag)
 	if err := os.Remove(indexPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to delete image info: %w", err)

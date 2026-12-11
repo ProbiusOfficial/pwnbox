@@ -1,18 +1,19 @@
 // 组件（runtime / qemu / 内核 / 镜像）的清单、状态与安装。
 //
-// 一个裸 pwnbox.exe 只有 12.6MB，首次运行要把这几样从互联网拉下来：
+// 裸 pwnbox.exe 约 12.6MB，首次运行时需从网络下载以下组件：
 //
-//	runtime   25MB  L1  没它就起不了本地服务，必须同步装完才能进主界面
-//	qemu     169MB  L2  没它起不了虚拟机
-//	kernel    56MB  L2  没它虚拟机没有内核
-//	image    546MB  L3  没它做不了题，可延后
+//	runtime   25MB  L1  本地服务必需，须同步安装完成后才能进入主界面
+//	qemu     169MB  L2  启动虚拟机必需
+//	kernel    56MB  L2  虚拟机内核
+//	image    546MB  L3  练习环境必需，可延后安装
 //
-// 状态判定以「文件在不在、大小对不对」为准，全量哈希只在首次登记和下载后做，
-// 避免每次启动都去读 170MB 的 qemu。
+// 状态判定以「文件是否存在、大小是否一致」为准，全量哈希仅在首次登记和下载后执行，
+// 避免每次启动读取 170MB 的 qemu。
 package main
 
 import (
 	"archive/zip"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -91,22 +93,80 @@ func manifestCachePath() string {
 	return filepath.Join(dataRoot, "run", "manifest.json")
 }
 
+// lastManifestErr 记录最近一次清单加载失败的原因。
+// 以前非法清单 / 缓存损坏只会得到「空列表」，界面上就一句「没有可用清单」，
+// 既误导（内置快照其实能用）又没法定位，所以这里把每一级的失败原因留给人看。
+var (
+	manifestErrMu sync.Mutex
+	manifestErr   string
+)
+
+func setManifestErr(msg string) {
+	manifestErrMu.Lock()
+	manifestErr = msg
+	manifestErrMu.Unlock()
+}
+
+// ComponentsError 把最近一次清单加载的具体原因交给界面显示。
+func (a *App) ComponentsError() string {
+	manifestErrMu.Lock()
+	defer manifestErrMu.Unlock()
+	return manifestErr
+}
+
 // loadManifest 按「联网 → 上次缓存 → 内置快照」逐级降级，
 // 保证断网、没网、企业代理全都挡不住组件列表。
+// 任何一级拿到的清单只要没有组件，都按“这一级失败”处理，继续往下一级走 ——
+// 绝不把空清单当成成功，否则界面就只剩一句「没有可用清单」。
 func loadManifest() (*ManifestV3, error) {
+	var reasons []string
+
 	if !offlineMode() {
 		if m, err := downloadManifest(); err == nil {
 			if raw, jerr := json.MarshalIndent(m, "", "  "); jerr == nil {
 				_ = os.MkdirAll(filepath.Dir(manifestCachePath()), 0o755)
 				_ = os.WriteFile(manifestCachePath(), raw, 0o644)
 			}
+			setManifestErr("")
 			return m, nil
+		} else {
+			reasons = append(reasons, "联网："+err.Error())
 		}
 	}
 	if m, err := readCachedManifest(); err == nil {
+		setManifestErr("")
 		return m, nil
+	} else {
+		reasons = append(reasons, "本地缓存："+err.Error())
 	}
-	return parseEmbeddedManifest()
+	if m, err := parseEmbeddedManifest(); err == nil {
+		setManifestErr("")
+		return m, nil
+	} else {
+		reasons = append(reasons, "内置快照："+err.Error())
+	}
+
+	msg := strings.Join(reasons, "；")
+	setManifestErr(msg)
+	logAppError("清单加载失败: " + msg)
+	return nil, errors.New(msg)
+}
+
+// logAppError 把失败原因追加到 <数据目录>\run\app.log，事后能查。
+// 不依赖日志框架：只在这种"用户看得见但说不清"的故障上写一行。
+func logAppError(msg string) {
+	// 走 componentRoots 而不是 currentDataDir：测试替换了根目录后不会写进用户真实数据目录。
+	_, dataRoot := componentRoots()
+	p := filepath.Join(dataRoot, "run", "app.log")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05") + " " + msg + "\n")
 }
 
 func parseEmbeddedManifest() (*ManifestV3, error) {
@@ -127,7 +187,11 @@ func readCachedManifest() (*ManifestV3, error) {
 	}
 	var m ManifestV3
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("缓存清单损坏: %w", err)
+	}
+	// 只认 schema 3 且真的有组件：空清单不能当成“读取成功”
+	if m.Schema < 3 || len(m.Components) == 0 {
+		return nil, fmt.Errorf("缓存清单不完整（schema=%d，组件 %d 个）", m.Schema, len(m.Components))
 	}
 	return &m, nil
 }
@@ -200,37 +264,87 @@ func componentBaseDir(target string) string {
 	return data
 }
 
-// localFilesPresent 只看存在性与大小；哈希成本高，留到登记与下载后做。
-func localFilesPresent(comp *ManifestComponent) (bool, string) {
+// checkComponentFiles 检查组件文件是否齐备。
+//
+// 判定「装没装」只看文件在不在；尺寸/哈希不同记为 diff（仅用于提示），不据此判成未安装。
+// 之前的实现把字节数当判据，结果 runtime 在另一台机器/另一版 Go 上重编（或加不加 UPX）
+// 就被报「大小不符」——哪怕组件版本号根本没变、协议完全一致。是否对版由版本号
+// （components.json 与清单）表达，字节相等只用于保证「下载来的就是发布的那份」。
+func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why string) {
 	base := componentBaseDir(comp.Target)
 	if comp.ID == "image" {
 		// 不再写死 pwnbox/pwn/ubuntu24.json：镜像 tag 升版本时那一行会让「已导入」变成「缺失」，
 		// 用户每次启动都被要求重新导入 545MB。
 		if p := imageManifestPathIn(base); p != "" {
-			return true, ""
+			return true, false, ""
 		}
-		return false, "镜像未导入"
+		return false, false, "镜像未导入"
 	}
 	for _, f := range comp.Files {
 		p := safeJoin(base, f.Path)
 		if p == "" {
-			return false, "清单路径非法：" + f.Path
+			return false, false, "清单路径非法：" + f.Path
 		}
 		st, err := os.Stat(p)
 		if err != nil {
-			return false, "缺少 " + f.Path
+			return false, false, "缺少 " + f.Path
 		}
 		if f.Size > 0 && st.Size() != f.Size {
-			return false, f.Path + " 大小不符"
+			// 大小不同不立刻判死：哈希对上说明只是被重新打包过（压缩级别、UPX 等）。
+			// 哈希也不同才算 diff —— 本地构建件正属此类，记提示而不阻塞。
+			if f.Sha256 != "" {
+				if sum, herr := fileSHASum(p); herr == nil && strings.EqualFold(sum, f.Sha256) {
+					continue
+				}
+			}
+			diff = true
 		}
 	}
-	return true, ""
+	return true, diff, ""
+}
+
+// runtimeDiffNote 给首页自检用：实际会被拉起的那份 runtime 若与清单不是同一份构建，
+// 给一句说明（可用性不变）。只读本地缓存/内置快照，不发网络请求。
+func runtimeDiffNote(path string) string {
+	m, err := readCachedManifest()
+	if err != nil {
+		m, err = parseEmbeddedManifest()
+	}
+	if err != nil {
+		return ""
+	}
+	c := m.component("runtime")
+	if c == nil || len(c.Files) == 0 {
+		return ""
+	}
+	f := c.Files[0]
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || f.Size <= 0 || st.Size() == f.Size {
+		return ""
+	}
+	if f.Sha256 != "" {
+		if sum, herr := fileSHASum(path); herr == nil && strings.EqualFold(sum, f.Sha256) {
+			return ""
+		}
+	}
+	return "本地构建，与官方包不同"
 }
 
 func (a *App) ComponentsStatus() []ComponentStatus {
 	m, err := loadManifest()
 	if err != nil {
 		return nil
+	}
+	// 更新检查用的清单可以只有 app 节点；但“列组件”没有组件就等于失败，
+	// 这时改用手上的内置快照（而不是把空列表丢给界面）。
+	if len(m.Components) == 0 {
+		emb, eerr := parseEmbeddedManifest()
+		if eerr != nil {
+			setManifestErr("清单里没有组件，内置快照也不可用：" + eerr.Error())
+			logAppError("组件列表为空: " + eerr.Error())
+			return nil
+		}
+		m = emb
 	}
 	state := loadComponentState()
 	out := make([]ComponentStatus, 0, len(m.Components))
@@ -244,11 +358,18 @@ func (a *App) ComponentsStatus() []ComponentStatus {
 		if hasRec {
 			st.Installed = rec.Version
 		}
-		present, why := localFilesPresent(c)
+		present, diff, why := checkComponentFiles(c)
+		note := ""
+		if diff {
+			note = "文件与官方包不同（本地构建或重新打包），可用但建议重装"
+		}
 		switch {
 		case present && hasRec && rec.Version == c.Version:
 			st.State = "ok"
 			st.Detail = "已就绪"
+			if note != "" {
+				st.Detail = note
+			}
 		case present && !hasRec:
 			// 老用户（或手工拷贝的目录）：文件在就认，补一条登记
 			st.State = "ok"
@@ -268,6 +389,14 @@ func (a *App) ComponentsStatus() []ComponentStatus {
 	return out
 }
 
+// compEmit 是进度事件的出口，抽成变量以便测试里换成一个记录器，
+// 不用造一个假的 wails 上下文去接 EventsEmit。
+var compEmit = func(ctx context.Context, id, phase string, pct int, msg string) {
+	wailsRuntime.EventsEmit(ctx, componentEvent, map[string]any{
+		"id": id, "phase": phase, "pct": pct, "msg": msg,
+	})
+}
+
 func (a *App) emitComp(id, phase string, pct int, msg string) {
 	if a.ctx == nil {
 		return
@@ -278,9 +407,7 @@ func (a *App) emitComp(id, phase string, pct int, msg string) {
 	if pct > 100 {
 		pct = 100
 	}
-	wailsRuntime.EventsEmit(a.ctx, componentEvent, map[string]any{
-		"id": id, "phase": phase, "pct": pct, "msg": msg,
-	})
+	compEmit(a.ctx, id, phase, pct, msg)
 }
 
 // ---------- 安装 ----------
@@ -366,7 +493,7 @@ func (a *App) installZip(comp *ManifestComponent, zipPath string) error {
 		return errors.New("无法定位安装目录")
 	}
 	a.emitComp(comp.ID, "install", 65, "解压 "+comp.Asset)
-	if err := a.unzipInto(zipPath, base, comp.ID); err != nil {
+	if err := a.unzipInto(zipPath, base, comp.ID, 65, 25); err != nil {
 		return err
 	}
 	a.emitComp(comp.ID, "install", 90, "复核文件")
@@ -412,14 +539,45 @@ func (a *App) installSingleFile(comp *ManifestComponent, assetPath string) error
 }
 
 // unzipInto 解压到 base，逐条目防目录穿越。
-func (a *App) unzipInto(zipPath, base, tag string) error {
+//
+// 进度按「已解压字节数」报，不按文件个数：离线包里经常是一个 500MB 的镜像 tar
+// 配十几个小文件，按个数报会让进度条在 5% 上钉好几分钟，用户只能看到转圈。
+// startPct/spanPct 是这次解压占整条进度的哪一段。
+func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
-	total := len(zr.File)
-	for i, f := range zr.File {
+
+	var totalBytes uint64
+	files := 0
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		totalBytes += f.UncompressedSize64
+		files++
+	}
+
+	var doneBytes uint64
+	var last time.Time
+	emit := func(force bool) {
+		if !force && time.Since(last) < 150*time.Millisecond {
+			return
+		}
+		last = time.Now()
+		pct := startPct
+		if totalBytes > 0 {
+			pct = startPct + int(float64(doneBytes)/float64(totalBytes)*float64(spanPct))
+		}
+		a.emitComp(tag, "install", pct,
+			fmt.Sprintf("解压 %d 个文件 · %s / %s", files, humanMB(int64(doneBytes)), humanMB(int64(totalBytes))))
+	}
+	emit(true)
+
+	buf := make([]byte, fetchBuffer)
+	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
 		}
@@ -439,18 +597,30 @@ func (a *App) unzipInto(zipPath, base, tag string) error {
 			rc.Close()
 			return err
 		}
-		_, cerr := io.CopyBuffer(out, rc, make([]byte, fetchBuffer))
+		for {
+			n, rerr := rc.Read(buf)
+			if n > 0 {
+				if _, werr := out.Write(buf[:n]); werr != nil {
+					out.Close()
+					rc.Close()
+					return werr
+				}
+				doneBytes += uint64(n)
+				emit(false)
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				out.Close()
+				rc.Close()
+				return rerr
+			}
+		}
 		out.Close()
 		rc.Close()
-		if cerr != nil {
-			return cerr
-		}
-		if total > 0 && i%25 == 0 {
-			// 大包（qemu 287 个文件）也要动进度条，否则长时间停在 65%
-			a.emitComp(tag, "install", 65+int(float64(i)*25/float64(total)),
-				fmt.Sprintf("解压 %d/%d", i+1, total))
-		}
 	}
+	emit(true)
 	return nil
 }
 
@@ -661,10 +831,10 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 	}
 	st, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("读不到这个文件：%w", err)
+		return "", fmt.Errorf("无法读取该文件：%w", err)
 	}
 	if st.IsDir() {
-		return "", errors.New("请选文件，不要选目录")
+		return "", errors.New("请选择文件，而非目录")
 	}
 
 	note := ""
@@ -680,13 +850,13 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 			return "", errors.New("无法定位安装目录")
 		}
 		a.emitComp(id, "install", 65, "解压 "+filepath.Base(path))
-		if err := a.unzipInto(path, base, id); err != nil {
+		if err := a.unzipInto(path, base, id, 65, 25); err != nil {
 			return "", err
 		}
 		missing, mismatched := verifyComponentFiles(comp)
 		if len(missing) > 0 {
 			a.emitComp(id, "error", 0, "包内缺少文件")
-			return "", fmt.Errorf("这个包里缺少：%s", strings.Join(shortList(missing), "、"))
+			return "", fmt.Errorf("离线包缺少以下文件：%s", strings.Join(shortList(missing), "、"))
 		}
 		if len(mismatched) > 0 {
 			note = joinNote(note, fmt.Sprintf("%d 个文件与清单不一致，可能是别的版本", len(mismatched)))
@@ -705,11 +875,25 @@ func (a *App) ImportComponent(id, path string) (string, error) {
 		if dst == "" {
 			return "", fmt.Errorf("清单里的镜像文件名非法：%s", comp.Files[0].Path)
 		}
-		a.emitComp(id, "install", 70, "落地镜像包")
-		if err := copyFile(path, dst, 0o644); err != nil {
-			return "", err
+		a.emitComp(id, "install", 70, "落地镜像包 "+humanMB(st.Size()))
+		if !samePath(path, dst) {
+			// 以前这里走 copyFile：4KB 一块、没有进度回调，572MB 镜像在界面上就是
+			// 进度条钉死不动 + 一个字都不变，看起来完全是卡死。
+			total := st.Size()
+			var copied int64
+			emit := func(_ string, n int64) {
+				pct := 70
+				if total > 0 {
+					pct = 70 + int(float64(n)/float64(total)*15)
+				}
+				a.emitComp(id, "install", pct,
+					fmt.Sprintf("落地镜像包 %s / %s", humanMB(n), humanMB(total)))
+			}
+			if err := copyFileProgress(path, dst, "image", &copied, emit); err != nil {
+				return "", err
+			}
 		}
-		a.emitComp(id, "install", 75, "导入镜像（耗时取决于磁盘）")
+		a.emitComp(id, "install", 85, "导入镜像（最慢的一步，取决于磁盘）")
 		if _, err := a.importImageFrom(dst); err != nil {
 			return "", fmt.Errorf("镜像导入失败：%w", err)
 		}
@@ -768,7 +952,7 @@ func shortList(items []string) []string {
 // ImportBundleDialog 导入一整包离线组件（qemu / 内核 / 镜像按目录结构解到数据目录）。
 func (a *App) ImportBundleDialog() (string, error) {
 	path, err := wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
-		Title:   "选择离线包（导出组件包生成的那个 zip）",
+		Title:   "选择组件离线包（.zip）",
 		Filters: []wailsRuntime.FileFilter{{DisplayName: "离线包 (*.zip)", Pattern: "*.zip"}},
 	})
 	if err != nil {
@@ -789,7 +973,7 @@ func (a *App) ImportBundle(path string) (string, error) {
 		return "", errors.New("无法定位数据目录")
 	}
 	a.emitComp("bundle", "install", 5, "解压离线包")
-	if err := a.unzipInto(path, dataRoot, "bundle"); err != nil {
+	if err := a.unzipInto(path, dataRoot, "bundle", 5, 62); err != nil {
 		return "", err
 	}
 
@@ -814,7 +998,7 @@ func (a *App) ImportBundle(path string) (string, error) {
 			if c.Kind != "zip" {
 				continue
 			}
-			ok, why := localFilesPresent(c)
+			ok, _, why := checkComponentFiles(c)
 			if !ok {
 				incomplete = append(incomplete, fmt.Sprintf("%s（%s）", c.ID, why))
 				continue
@@ -829,7 +1013,7 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 	}
 
-	// 包里带了镜像 tar 就顺手导进去，省得用户再点一次
+	// 离线包内含镜像 tar 时自动导入，无需用户再次操作
 	matches, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.tar"))
 	matches2, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.oci"))
 	matches = append(matches, matches2...)

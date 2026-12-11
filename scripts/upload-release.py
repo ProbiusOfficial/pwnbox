@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 v0.1.1 的资产传到 GitHub Release。
+"""把 out/release 的资产传到 GitHub Release。
+
+资产清单读 out/state/artifacts.json（gen-sums.py 生成），不再由本脚本另维护一张表。
 
 token 从环境变量 GITHUB_TOKEN / GH_TOKEN 读，或用 --token-file 指向一个文件
 （用完请自行删除，别提交进仓库）。
 
-    python scripts/upload-release.py --version 0.1.1 --dry-run     # 只列清单
-    python scripts/upload-release.py --version 0.1.1               # 真传
+    python scripts/upload-release.py --version 0.1.3 --dry-run     # 只列清单
+    python scripts/upload-release.py --version 0.1.3               # 真传
 
 会做三件事：
   1. 没有该 tag 的 Release 就建一个（draft=False）
-  2. 逐个上传资产，已存在同名且大小一致就跳过（可重复运行）
-  3. 上传后回读 /releases 复核每个资产的 size
+  2. 逐个上传资产，已存在且哈希一致就跳过（可重复运行）
+  3. 上传时复核每个资产的 size
 """
 
 import argparse
@@ -26,43 +28,32 @@ try:
 except ImportError:
     sys.exit("需要 requests：pip install requests")
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+
+ROOT = paths.ROOT
 REPO = "ProbiusOfficial/pwnbox"
 API = f"https://api.github.com/repos/{REPO}"
 
-# (本地路径, Release 里的资产名) —— 资产名不能改，客户端按固定规则拼 URL
-def collect_assets(version):
-    manifest_path = os.path.join(ROOT, "dist", "components", "manifest.json")
-    if not os.path.isfile(manifest_path):
-        sys.exit("缺少 dist/components/manifest.json，请先运行 scripts/make-release.py")
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        m = json.load(f)
+# 资产清单唯一来源：out/state/artifacts.json（gen-sums.py 生成）。
+# 返回 [{name, path, size, sha256, kind}]，资产名不能改，客户端按固定规则拼 URL。
+def load_index():
+    idx_path = os.path.join(paths.STATE, "artifacts.json")
+    if not os.path.isfile(idx_path):
+        sys.exit("缺少 out/state/artifacts.json，先跑 python scripts/build.py release <版本>")
+    with open(idx_path, "r", encoding="utf-8") as f:
+        idx = json.load(f)
+    files = idx.get("files", [])
+    if not files:
+        sys.exit("artifacts.json 里没有资产")
+    return files
 
-    assets = [
-        ("dist/components/manifest.json", "manifest.json"),
-        ("dist/pwnbox-sandbox/pwnbox.exe", "pwnbox.exe"),
-    ]
-    for p in m.get("app", {}).get("patches", []):
-        asset = p.get("asset", "")
-        if asset:
-            assets.append((f"dist/components/{asset}", asset))
-    for comp in m.get("components", []):
-        asset = comp.get("asset", "")
-        if not asset:
-            continue
-        if comp.get("kind") == "file":
-            assets.append((f"dist/pwnbox-sandbox/assets/{asset}", asset))
-        else:
-            assets.append((f"dist/components/{asset}", asset))
 
-    assets.extend([
-        (f"dist/pwnbox-full-setup-{version}-win64.exe", f"pwnbox-full-setup-{version}-win64.exe"),
-        ("dist/SHA256SUMS.txt", "SHA256SUMS.txt"),
-    ])
-    optional = [
-        (f"dist/pwnbox-offline-{version}-win64.zip", f"pwnbox-offline-{version}-win64.zip"),
-    ]
-    return assets, optional
+def optional_bundle(version):
+    p = os.path.join(paths.BUNDLE, f"pwnbox-offline-{version}-win64.zip")
+    if os.path.isfile(p):
+        return [{"name": os.path.basename(p), "path": p, "size": os.path.getsize(p), "kind": "bundle"}]
+    return []
 
 
 def human(n):
@@ -169,19 +160,18 @@ def main():
     ap.add_argument("--with-offline", action="store_true", help="顺带传 679MB 的离线整包")
     args = ap.parse_args()
 
-    assets, optional = collect_assets(args.version)
-    todo = list(assets)
+    items = load_index()
     if args.with_offline:
-        todo += optional
+        items += optional_bundle(args.version)
 
-    missing = [p for p, _ in todo if not os.path.exists(os.path.join(ROOT, p))]
+    missing = [it["name"] for it in items if not os.path.isfile(it["path"])]
     if missing:
         sys.exit("缺文件：\n  " + "\n  ".join(missing))
 
-    total = sum(os.path.getsize(os.path.join(ROOT, p)) for p, _ in todo)
-    print(f"仓库 {REPO}，版本 v{args.version}，{len(todo)} 个资产，合计 {human(total)}")
-    for p, n in todo:
-        print(f"  {human(os.path.getsize(os.path.join(ROOT, p))):>10}  {n}")
+    total = sum(os.path.getsize(it["path"]) for it in items)
+    print(f"仓库 {REPO}，版本 v{args.version}，{len(items)} 个资产，合计 {human(total)}")
+    for it in items:
+        print(f"  {human(os.path.getsize(it['path'])):>10}  {it['name']}")
     if args.dry_run:
         return
 
@@ -206,8 +196,8 @@ def main():
     have = existing_assets(s, rel)
 
     ok = fail = skip = 0
-    for p, name in todo:
-        full = os.path.join(ROOT, p)
+    for it in items:
+        full, name = it["path"], it["name"]
         size = os.path.getsize(full)
         if name in have and same_content(have[name], full):
             print(f"  跳过（远端内容已一致）    {name}")

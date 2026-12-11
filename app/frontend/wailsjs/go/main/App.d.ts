@@ -16,6 +16,8 @@ export function CheckUpdate():Promise<main.UpdateStatus>;
 
 export function ClearRawLog():Promise<void>;
 
+export function ComponentsError():Promise<string>;
+
 export function ComponentsStatus():Promise<Array<main.ComponentStatus>>;
 
 export function CreateDirectory(arg1:string):Promise<void>;

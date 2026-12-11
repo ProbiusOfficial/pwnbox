@@ -90,8 +90,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PREV_TAG: ${{ steps.ver.outputs.prev_tag }}
         run: |
-          New-Item -ItemType Directory -Force -Path "dist\pwnbox-sandbox\assets", "dist\components", "dist\tmp-fetch" | Out-Null
-          Copy-Item "LICENSE", "NOTICE" -Destination "dist\pwnbox-sandbox\"
+          New-Item -ItemType Directory -Force -Path "out\stage\assets", "out\components", "out\state\tmp-fetch" | Out-Null
+          Copy-Item "LICENSE", "NOTICE" -Destination "out\stage\"
 
           if (-not $env:PREV_TAG) {
             throw "No previous release found to supply qemu/kernel/image base assets."
@@ -102,31 +102,31 @@ jobs:
           $kernelZip = "pwnbox-kernel-$($comp.kernel).zip"
           $imageTar = "pwnbox-pwn-ubuntu24.oci.tar"
 
-          gh release download $env:PREV_TAG -p "pwnbox.exe" -D "dist\tmp-fetch"
-          if ($LASTEXITCODE -eq 0 -and (Test-Path "dist\tmp-fetch\pwnbox.exe")) {
-            Move-Item "dist\tmp-fetch\pwnbox.exe" "dist\old-pwnbox.exe" -Force
+          gh release download $env:PREV_TAG -p "pwnbox.exe" -D "out\state\tmp-fetch"
+          if ($LASTEXITCODE -eq 0 -and (Test-Path "out\state\tmp-fetch\pwnbox.exe")) {
+            Move-Item "out\state\tmp-fetch\pwnbox.exe" "out\state\old-pwnbox.exe" -Force
           }
 
-          gh release download $env:PREV_TAG -p $qemuZip -D "dist\tmp-fetch"
+          gh release download $env:PREV_TAG -p $qemuZip -D "out\state\tmp-fetch"
           if ($LASTEXITCODE -ne 0) { throw "Missing $qemuZip in $env:PREV_TAG" }
-          Expand-Archive -Path "dist\tmp-fetch\$qemuZip" -DestinationPath "dist\pwnbox-sandbox" -Force
+          Expand-Archive -Path "out\state\tmp-fetch\$qemuZip" -DestinationPath "out\stage" -Force
 
-          gh release download $env:PREV_TAG -p $kernelZip -D "dist\tmp-fetch"
+          gh release download $env:PREV_TAG -p $kernelZip -D "out\state\tmp-fetch"
           if ($LASTEXITCODE -ne 0) { throw "Missing $kernelZip in $env:PREV_TAG" }
-          Expand-Archive -Path "dist\tmp-fetch\$kernelZip" -DestinationPath "dist\tmp-fetch\kernel-extract" -Force
-          Get-ChildItem "dist\tmp-fetch\kernel-extract\initramfs\*" | Copy-Item -Destination "dist\pwnbox-sandbox\assets\" -Force
-          Get-ChildItem "dist\tmp-fetch\kernel-extract\kernels\*" -Exclude "current" | Copy-Item -Destination "dist\pwnbox-sandbox\assets\" -Force
+          Expand-Archive -Path "out\state\tmp-fetch\$kernelZip" -DestinationPath "out\state\tmp-fetch\kernel-extract" -Force
+          Get-ChildItem "out\state\tmp-fetch\kernel-extract\initramfs\*" | Copy-Item -Destination "out\stage\assets\" -Force
+          Get-ChildItem "out\state\tmp-fetch\kernel-extract\kernels\*" -Exclude "current" | Copy-Item -Destination "out\stage\assets\" -Force
 
-          gh release download $env:PREV_TAG -p $imageTar -D "dist\pwnbox-sandbox\assets"
+          gh release download $env:PREV_TAG -p $imageTar -D "out\stage\assets"
           if ($LASTEXITCODE -ne 0) { throw "Missing $imageTar in $env:PREV_TAG" }
 
-          Remove-Item -Recurse -Force "dist\tmp-fetch"
+          Remove-Item -Recurse -Force "out\state\tmp-fetch"
 
       - name: Build runtime
         working-directory: runtime
         run: |
           $env:CGO_ENABLED = "0"
-          go build -ldflags="-s -w" -trimpath -o ..\dist\pwnbox-sandbox\runtime_windows_amd64.exe ./cmd/runtime
+          go build -ldflags="-s -w" -trimpath -o ..\out\stage\runtime_windows_amd64.exe ./cmd/runtime
 
       - name: Build app (Wails)
         working-directory: app
@@ -134,7 +134,7 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=$env:VERSION"
-          Copy-Item "build\bin\pwnbox.exe" "..\dist\pwnbox-sandbox\pwnbox.exe" -Force
+          Copy-Item "build\bin\pwnbox.exe" "..\out\stage\pwnbox.exe" -Force
 
       - name: Generate release components, bsdiff patch, and manifest
         env:
@@ -144,10 +144,10 @@ jobs:
           # 先把环境事实打出来：出错时只看日志就能定位，不用猜是缺文件还是缺模块。
           python -c "import sys; print('python', sys.executable, sys.version)"
           python -c "import bsdiff4; print('bsdiff4', getattr(bsdiff4, '__version__', '?'))"
-          Write-Host "dist\pwnbox-sandbox:"
-          Get-ChildItem "dist\pwnbox-sandbox" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
-          Write-Host "dist\pwnbox-sandbox\assets:"
-          Get-ChildItem "dist\pwnbox-sandbox\assets" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host "out\stage:"
+          Get-ChildItem "out\stage" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host "out\stage\assets:"
+          Get-ChildItem "out\stage\assets" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
 
           # 失败时把错误尾行写进 ::error:: 注解：无需登录也能从公开 annotations API 看到原因。
           function Invoke-Py([string[]]$PyArgs, [string]$Label) {
@@ -162,8 +162,8 @@ jobs:
           }
 
           $argsList = @("scripts/make-release.py", "--version", $env:VERSION)
-          if ($env:PREV_VERSION -and ($env:PREV_VERSION -ne $env:VERSION) -and (Test-Path "dist\old-pwnbox.exe")) {
-            $argsList += @("--from", $env:PREV_VERSION, "--from-exe", "dist/old-pwnbox.exe")
+          if ($env:PREV_VERSION -and ($env:PREV_VERSION -ne $env:VERSION) -and (Test-Path "out\state\old-pwnbox.exe")) {
+            $argsList += @("--from", $env:PREV_VERSION, "--from-exe", "out/state/old-pwnbox.exe")
           }
           Write-Host ("running: python " + ($argsList -join " "))
           Invoke-Py $argsList "make-release.py"
@@ -175,7 +175,7 @@ jobs:
             Write-Host "app/manifest_snapshot.json updated; rebuilding pwnbox.exe to embed latest snapshot..."
             Push-Location app
             wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=$env:VERSION"
-            Copy-Item "build\bin\pwnbox.exe" "..\dist\pwnbox-sandbox\pwnbox.exe" -Force
+            Copy-Item "build\bin\pwnbox.exe" "..\out\stage\pwnbox.exe" -Force
             Pop-Location
             $argsList += @("--only", "app")
             Invoke-Py $argsList "make-release.py --only app"

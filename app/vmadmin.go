@@ -1,11 +1,11 @@
 package main
 
-// 虚拟机管理：桌面端「专业设置」里的那块面板。
+// 虚拟机管理：桌面端「专业设置」中的虚拟机面板。
 //
-// 为什么需要它：装过几份 pwnbox、或上一次直接被杀进程/崩溃退出后，QEMU 可能还在后台跑，
-// 占着 agent 端口与磁盘镜像。下一次启动/安装就会撞上「虚拟机起不来」，而界面上什么都看不到。
-// 这里做两件事：如实列出还在跑的 QEMU（分清「本数据目录的」和「认不出来的」），
-// 以及按名字优雅关闭（先 sync 再让来宾自己关机，硬杀会丢 page cache）。
+// 用途：多次安装 pwnbox，或上次进程被强制结束/崩溃退出后，QEMU 可能在后台继续运行，
+// 占用 agent 端口与磁盘镜像，导致下一次启动或安装失败，且界面无任何提示。
+// 本模块负责两件事：列出运行中的 QEMU（区分当前数据目录归属与来源不明），
+// 以及按名称优雅关闭（先 sync 再让来宾关机，强制终止会丢失 page cache）。
 
 import (
 	"encoding/json"
@@ -17,15 +17,15 @@ import (
 
 // VMProcess 一条虚拟机/QEMU 进程记录。
 type VMProcess struct {
-	Name      string `json:"name"`      // VM 名（只有状态文件那一路有）
-	PID       int    `json:"pid"`       //
-	Exe       string `json:"exe"`       // 可执行文件路径（扫描那一路才有）
-	StartedAt string `json:"startedAt"` //
+	Name      string `json:"name"`      // VM 名（仅状态文件来源有值）
+	PID       int    `json:"pid"`       // 主机进程 ID
+	Exe       string `json:"exe"`       // 可执行文件路径（仅进程扫描来源有值）
+	StartedAt string `json:"startedAt"` // 启动时间（仅状态文件来源有值）
 	Source    string `json:"source"`    // state = 本数据目录状态文件；scan = 系统进程扫描
 	Ours      bool   `json:"ours"`      // 是否确认属于当前数据目录
-	Alive     bool   `json:"alive"`     // 进程是否还活着
-	Arch      string `json:"arch"`      //
-	AgentPort int    `json:"agentPort"` //
+	Alive     bool   `json:"alive"`     // 进程是否仍在运行
+	Arch      string `json:"arch"`      // 来宾架构
+	AgentPort int    `json:"agentPort"` // 来宾 agent 端口
 }
 
 // VMProcessReport 是面板要的全部数据。
@@ -48,8 +48,8 @@ type VMStopResult struct {
 	Reported int             `json:"reported"`
 }
 
-// vmEndpointErr 把「旧运行时没有这个接口」翻译成人话：
-// 桌面端更新了但本地服务还是老版本时，用户看到的不能只是一句 404。
+// vmEndpointErr 将「旧版运行时缺少该接口」转换为可理解的提示：
+// 桌面端已更新而本地服务仍为旧版本时，用户不应只看到一个 404。
 func vmEndpointErr(err error) error {
 	msg := err.Error()
 	if strings.Contains(msg, "404") || strings.Contains(strings.ToLower(msg), "not found") {
@@ -82,7 +82,7 @@ func (a *App) StopVMProcesses(names []string, pids []int, foreign bool) (VMStopR
 		return res, err
 	}
 	payload := map[string]any{"names": names, "pids": pids, "foreign": foreign}
-	// 每台 VM 优雅关机最多 6 秒 + 硬杀等待，多台一起关时给足时间。
+	// 每台 VM 优雅关机最多 6 秒，另加强制终止等待；多台同时关闭时需留足超时时间。
 	body, err := a.doJSON(http.MethodPost, "/v1/vm/kill", payload, 120*time.Second)
 	if err != nil {
 		return res, vmEndpointErr(err)

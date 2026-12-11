@@ -73,7 +73,7 @@ func applyUpdateElevated(next, dir string) error {
 	)
 	if err := shellExecuteRunAs(next, params, filepath.Dir(next)); err != nil {
 		if err == errElevationDenied {
-			return fmt.Errorf("安装目录不可写，需要管理员权限才能更新；你取消了授权")
+			return fmt.Errorf("安装目录不可写，需要管理员权限完成更新，但授权已被取消")
 		}
 		return err
 	}

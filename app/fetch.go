@@ -209,7 +209,7 @@ func downloadOnce(url, part string, expectSize int64, onProgress progressFunc) e
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 
-	// 看门狗：连续 fetchIdleLimit 没有新字节就取消请求，避免卡在 1KB/s 干等
+	// 空闲超时看门狗：连续 fetchIdleLimit 无新数据时取消请求，避免低速连接长时间挂起
 	var lastRead int64
 	atomic.StoreInt64(&lastRead, time.Now().UnixNano())
 	stopWatch := make(chan struct{})

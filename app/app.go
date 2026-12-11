@@ -171,7 +171,7 @@ func (a *App) ReleaseOnClose() bool {
 	return value == "1"
 }
 
-// SetReleaseOnClose 切换关闭行为；关闭时保留沙箱可让下次启动秒连。
+// SetReleaseOnClose 切换关闭行为；保留沙箱可使下次启动直接恢复连接。
 func (a *App) SetReleaseOnClose(on bool) error {
 	value := "0"
 	if on {
@@ -333,8 +333,17 @@ func (a *App) ImportImage() (ImageInfo, error) {
 	return a.importImageFrom(path)
 }
 
+// importMu 串行化镜像导入。按钮未禁用时连点、或向导与镜像页同时触发，都会并发上传
+// 同一个 545MB 包：界面被拖到「未响应」，daemon 还要抢同一把导入锁，最后表现为闪退。
+var importMu sync.Mutex
+
 // importImageFrom 流式上传镜像包。不能先 ReadFile：单个包 500MB+，会顶满内存。
 func (a *App) importImageFrom(path string) (ImageInfo, error) {
+	if !importMu.TryLock() {
+		return ImageInfo{}, fmt.Errorf("正在导入镜像，请等待当前导入完成")
+	}
+	defer importMu.Unlock()
+
 	f, err := os.Open(path)
 	if err != nil {
 		return ImageInfo{}, fmt.Errorf("打开镜像包失败: %w", err)
@@ -1305,7 +1314,7 @@ func (a *App) ensureDaemon() error {
 			persistDaemonAddr(addr)
 		}
 	} else if owner == "" && daemonAddrInUseAt(addr) {
-		// 端口被非 pwnbox 程序占用，换个端口，别在这里干等 20 秒
+		// 端口被非 pwnbox 程序占用时直接切换端口，避免在此等待超时
 		if free := pickFreeDaemonAddr(); free != "" {
 			addr = free
 			persistDaemonAddr(addr)
@@ -1436,29 +1445,53 @@ func readAdminToken() (string, error) {
 	return token, nil
 }
 
-// dataDirName 是安装目录下的默认数据目录名。
-// 叫 helloctf 而不是 data：历史版本的数据在 ~/.helloctf，名字对齐后用户认得出来，
-// 也能一眼看出这个目录是「整套数据」而不是某个临时缓存。
-const dataDirName = "helloctf"
+// dataDirName 是安装位置下的数据子目录名：数据始终跟着安装位置走，为 <安装位置>\data。
+const dataDirName = "data"
 
-// derivedDataDir 是向导里「数据目录跟着安装位置走」的规则：只选一次安装目录，
-// 数据目录自动是 <安装位置>\helloctf。想换位置去设置页改，不在这里选两遍。
+// pwnboxHomeDir 是应用在用户目录下的根：<用户目录>\.helloctf。
+func pwnboxHomeDir() string {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".helloctf")
+	}
+	return ""
+}
+
+// defaultInstallDir 是默认安装位置：<用户目录>\.helloctf\pwnbox。
+// 程序自己装自己也是装到这里，而不是装进「下载目录」或单文件包解压出来的临时目录。
+func defaultInstallDir() string {
+	if base := pwnboxHomeDir(); base != "" {
+		return filepath.Join(base, "pwnbox")
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "pwnbox")
+	}
+	return filepath.Join(os.TempDir(), "pwnbox")
+}
+
+// defaultDataDir 是默认数据目录：<默认安装位置>\data。
+func defaultDataDir() string {
+	return filepath.Join(defaultInstallDir(), dataDirName)
+}
+
+// derivedDataDir 是向导里「只选一次安装位置」时的跟随规则：数据恒为 <安装位置>\data。
 func derivedDataDir(installDir string) string {
-	if strings.TrimSpace(installDir) == "" {
+	installDir = strings.TrimSpace(installDir)
+	if installDir == "" {
 		return ""
 	}
 	return filepath.Join(filepath.Clean(installDir), dataDirName)
 }
 
-// PortableDataDir 返回 exe 同目录下的默认数据目录（全新安装时使用）。
+// PortableDataDir 返回 exe 同目录下的 data\：便携分发（整包拷走）用的布局。
 func PortableDataDir() string {
 	if exe, err := os.Executable(); err == nil {
-		return derivedDataDir(filepath.Dir(exe))
+		return filepath.Join(filepath.Dir(exe), dataDirName)
 	}
 	return filepath.Join(os.TempDir(), "pwnbox-data")
 }
 
-// legacyDataDir 是历史版本唯一用过的数据目录，只作为一次性迁移来源。
+// legacyDataDir 是 v0.1.2 及更早版本用过的数据目录（~/.helloctf 本身），
+// 只用于读旧偏好文件，不再写入。
 func legacyDataDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -1469,11 +1502,7 @@ func legacyDataDir() string {
 
 // currentDataDir 决定 runtime 的 PWNBOX_HOME：
 //
-//	显式配置 > exe 同级 data/（已铺好）> 历史遗留 ~/.helloctf（仅迁移一次，并落盘）> exe 同级 data/
-//
-// 「静默回退到 ~/.helloctf」被去掉了：它会让半途中断的安装、便携版、以及脱离 GUI 单独
-// 运行的 runtime 各自落到一个看不见的目录里，然后抢同一个端口，用户看到的就是「启动失败」。
-// 现在遗留目录只在新机器无任何配置时被认领一次，并立刻写进 settings 变成显式事实。
+//	显式配置 > exe 同级 data\（便携包已铺好）> <默认安装位置>\data（即 ~/.helloctf\pwnbox\data）
 func currentDataDir() string {
 	if s := loadSettings(); strings.TrimSpace(s.DataDir) != "" {
 		return filepath.Clean(s.DataDir)
@@ -1481,21 +1510,8 @@ func currentDataDir() string {
 	if dir := PortableDataDir(); dataDirLooksPrepared(dir) {
 		return dir
 	}
-	if legacy := legacyDataDir(); legacy != "" && dataDirLooksPrepared(legacy) {
-		adoptLegacyDataDir(legacy)
-		return filepath.Clean(legacy)
-	}
-	return PortableDataDir()
+	return filepath.Clean(defaultDataDir())
 }
-
-// adoptLegacyDataDir 把历史目录写进配置，只做一次；之后所有读取都以配置为准。
-func adoptLegacyDataDir(dir string) {
-	legacyAdoptOnce.Do(func() {
-		_ = saveSettings(appSettings{DataDir: dir})
-	})
-}
-
-var legacyAdoptOnce sync.Once
 
 // dataDirLooksPrepared 判断候选目录是否已经是 setup 脚本铺好的运行时环境。
 // 有 initramfs 或 daemon token 任一即视为"已铺好"，避免把用户目录里的半成品误判。
@@ -1515,6 +1531,9 @@ func dataDirLooksPrepared(dir string) bool {
 type EnvStatus struct {
 	RuntimeOK   bool   `json:"runtime_ok"`
 	RuntimePath string `json:"runtime_path"`
+	// RuntimeNote 说明「找到的运行时和清单不是同一份构建」这类非阻塞信息，
+	// 避免首页只写「已找到」而组件页同时报不一致。
+	RuntimeNote string `json:"runtime_note"`
 	QemuOK      bool   `json:"qemu_ok"`
 	QemuPath    string `json:"qemu_path"`
 	AssetsOK    bool   `json:"assets_ok"`
@@ -1522,7 +1541,10 @@ type EnvStatus struct {
 	ImageOK     bool   `json:"image_ok"`
 	ImageTag    string `json:"image_tag"`
 	DataDir     string `json:"data_dir"`
-	InstallDir  string `json:"install_dir"`
+	// DefaultDataDir 是「没做任何自定义时的数据目录」= <用户目录>\.helloctf。
+	// 向导据此算「换安装位置时数据要不要跟着走」，前端不用自己拼 home 路径。
+	DefaultDataDir string `json:"default_data_dir"`
+	InstallDir     string `json:"install_dir"`
 	// PayloadOK 表示当前 exe 旁边带着可释放的 qemu/ 与 assets/（分发包或 SFX 解压目录）。
 	PayloadOK  bool   `json:"payload_ok"`
 	PayloadDir string `json:"payload_dir"`
@@ -1540,16 +1562,24 @@ type EnvStatus struct {
 // 结果是内核升级、镜像换 tag、或系统装在 D 盘之后，自检永远飘红。
 // 现在统一由 kernelTagIn / initramfsPathIn / imageManifestPathIn 动态解析。
 func (a *App) EnvStatus() EnvStatus {
-	st := EnvStatus{DataDir: currentDataDir()}
+	st := EnvStatus{DataDir: currentDataDir(), DefaultDataDir: defaultDataDir()}
 	exe, _ := os.Executable()
 	if exe != "" {
-		st.InstallDir = filepath.Dir(exe)
-		st.PayloadDir = filepath.Dir(exe)
+		exeDir := filepath.Dir(exe)
+		st.PayloadDir = exeDir
+		// 默认安装位置是 ~/.helloctf\pwnbox；已经装在这里时显示真实路径。
+		// 单文件安装包会把自己解到 %TEMP%\pwnbox-payload 再从那里运行，
+		// 所以绝不能把「当前 exe 目录」当成默认安装位置。
+		st.InstallDir = defaultInstallDir()
+		if s := loadSettings(); strings.TrimSpace(s.InstallDir) != "" && samePath(s.InstallDir, exeDir) {
+			st.InstallDir = exeDir
+		}
 	}
 
 	if p, err := runtimePath(); err == nil {
 		st.RuntimeOK = true
 		st.RuntimePath = p
+		st.RuntimeNote = runtimeDiffNote(p)
 	}
 
 	// QEMU：与 runtime 侧完全一致的搜索顺序（pkg/paths），不再另写一套候选。
@@ -1563,7 +1593,7 @@ func (a *App) EnvStatus() EnvStatus {
 		}
 	}
 
-	// 启动资产：initramfs 与内核，缺一 VM 起不来。
+	// 启动资产：initramfs 与内核，缺少任一则虚拟机无法启动。
 	if note := assetProblem(st.DataDir); note != "" {
 		st.AssetsNote = note
 	} else {
@@ -1871,7 +1901,10 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	emit("done", total)
 
 	if needRestart {
-		next := exec.Command(filepath.Join(installDir, "pwnbox.exe"))
+		// 带上旧进程 PID：新实例会先等这里退出再初始化（单实例锁才不会把自己挡掉），
+		// 同时避开「旧 daemon 还没释放端口，新实例已开始探测」的竞态。
+		next := exec.Command(filepath.Join(installDir, "pwnbox.exe"),
+			fmt.Sprintf("--after-update=%d", os.Getpid()))
 		next.Dir = installDir
 		next.SysProcAttr = &syscall.SysProcAttr{HideWindow: false, CreationFlags: 0x00000008}
 		if err := next.Start(); err != nil {
@@ -1905,9 +1938,9 @@ func (a *App) DataDir() string {
 	return currentDataDir()
 }
 
-// DefaultDataDir 返回「程序目录下 data」这个便携候选路径。
+// DefaultDataDir 返回默认数据目录（<用户目录>\.helloctf\pwnbox\data），设置页「恢复默认位置」用。
 func (a *App) DefaultDataDir() string {
-	return PortableDataDir()
+	return defaultDataDir()
 }
 
 // PickDataDir 让用户选择数据目录。

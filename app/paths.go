@@ -486,9 +486,9 @@ func kernelTagFromAssets(files []string) string {
 	return ""
 }
 
-// qemuSearchDirs 与 runtime/pkg/paths 的 QEMUDirs() 保持同一顺序，
-// 桌面端自检因此不会出现「界面说没装、运行时却跑得好好的」。
-// 系统位置一律用 ProgramFiles 等环境变量，不写死 C:\。
+// qemuSearchDirs 与 runtime/pkg/paths 的 QEMUDirs() 保持相同顺序，
+// 确保桌面端自检结果与 runtime 实际解析结果一致。
+// 系统位置一律通过 ProgramFiles 等环境变量获取，不硬编码 C:\。
 func qemuSearchDirs(exe string) []string {
 	s := loadSettings()
 	seen := map[string]struct{}{}
@@ -522,9 +522,9 @@ func qemuSearchDirs(exe string) []string {
 }
 
 // ---------- 路径合法性 ----------
-// validateSetupPaths 在向导选目录时前置拦截，把「装完才发现起不来」变成「选的时候就说清楚」。
+// validateSetupPaths 在向导选择目录阶段前置校验，避免安装完成后才暴露不可用配置。
 //
-//   - 逗号/引号：QEMU 的 -drive/-fsdev 用逗号分隔子选项，路径带逗号会被解析成坏参数；
+//   - 逗号/引号：QEMU 的 -drive/-fsdev 以逗号分隔子选项，路径含逗号会被解析为无效参数；
 //   - 可写性：Program Files 这类受控目录若当前用户不可写，后续组件落盘/自更新全部会失败；
 //   - 剩余空间：数据目录至少要放得下内核 + initramfs + 镜像（约 1.5GB）。
 func validateSetupPaths(installDir, dataDir string) error {

@@ -1,68 +1,61 @@
 # -*- coding: utf-8 -*-
-"""列出要上传到 GitHub Release 的资产（每行一个相对 dist/ 的路径）。
+"""列出要上传到 GitHub Release 的资产（每行一个路径，绝对路径）。
 
-为什么单独成脚本：之前这段逻辑是塞在 release.yml 的 PowerShell here-string 里的，
-而 `@'` 的内容顶格写会截断 YAML 的 `run: |` 块，导致工作流**语法错误**、
-一触发就以 startup_failure 失败（run 里没有任何 job）。放到脚本里，
-YAML 只剩一行调用，不会再被缩进坑到。
+唯一来源是 out/state/artifacts.json（由 gen-sums.py 生成）——
+以前这里和 upload-release.py 各维护一张文件名表，三处一改就漏资产。
+
+    python scripts/list-release-assets.py --version 0.1.3
 """
 import argparse
 import json
 import os
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_DIST = os.path.join(ROOT, "dist")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+
+ROOT = paths.ROOT
 
 
-def collect(dist, version):
-    out = []
-    manifest_path = os.path.join(dist, "components", "manifest.json")
-    out.append(os.path.join("components", "manifest.json"))
-    out.append(os.path.join("pwnbox-sandbox", "pwnbox.exe"))
-
-    if os.path.isfile(manifest_path):
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            m = json.load(f)
-        for p in m.get("app", {}).get("patches", []):
-            asset = p.get("asset")
-            if asset:
-                out.append(os.path.join("components", asset))
-        for comp in m.get("components", []):
-            asset = comp.get("asset")
-            if not asset:
-                continue
-            if comp.get("kind") == "file":
-                out.append(os.path.join("pwnbox-sandbox", "assets", asset))
-            else:
-                out.append(os.path.join("components", asset))
-    else:
-        print(f"warning: {manifest_path} 不存在，只上传主程序与安装器", file=sys.stderr)
-
-    out.append(f"pwnbox-full-setup-{version}-win64.exe")
-    out.append("SHA256SUMS.txt")
-    return out
+def load_index():
+    p = os.path.join(paths.STATE, "artifacts.json")
+    if not os.path.isfile(p):
+        sys.exit("缺少 out/state/artifacts.json，先跑 python scripts/build.py release <版本>")
+    with open(p, encoding="utf-8") as f:
+        idx = json.load(f)
+    return idx.get("files", [])
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", required=True)
-    ap.add_argument("--dist", default=DEFAULT_DIST)
+    ap.add_argument("--version", default="", help="只做标签提示，资产以 artifacts.json 为准")
+    ap.add_argument("--with-bundle", action="store_true", help="顺带列出 out/bundle 里的离线包")
     args = ap.parse_args()
 
+    items = load_index()
+    if not items:
+        sys.exit("artifacts.json 里没有资产")
+
     missing = []
-    for rel in collect(args.dist, args.version):
-        path = os.path.join(args.dist, rel)
-        if not os.path.exists(path):
-            missing.append(rel)
+    for it in items:
+        p = it.get("path", "")
+        if not os.path.isfile(p):
+            missing.append(p)
             continue
-        # 输出「相对仓库根」的路径（dist/...），调用方（workflow 的 Test-Path / gh）
-        # 都以仓库根为工作目录。之前输出的是相对 dist/ 的路径，Test-Path 全 False，
-        # 资产被静默过滤成空列表，发布步骤就只剩一句「没有找到任何可上传的资产」。
-        out = os.path.relpath(path, ROOT).replace(os.sep, "/")
-        print(out)
-    for rel in missing:
-        print(f"warning: 缺少资产 {rel}", file=sys.stderr)
+        # 输出仓库相对路径（out/release/...），调用方（workflow 的 Test-Path / gh）
+        # 都以仓库根为工作目录；绝对路径 gh 也收，但相对路径更好读。
+        print(os.path.relpath(p, ROOT).replace(os.sep, "/"))
+
+    if args.with_bundle:
+        bdir = paths.BUNDLE
+        if os.path.isdir(bdir):
+            for name in sorted(os.listdir(bdir)):
+                p = os.path.join(bdir, name)
+                if os.path.isfile(p) and name.endswith(".zip"):
+                    print(os.path.relpath(p, ROOT).replace(os.sep, "/"))
+
+    for p in missing:
+        print(f"warning: 缺少资产 {p}", file=sys.stderr)
 
 
 if __name__ == "__main__":

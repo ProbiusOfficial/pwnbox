@@ -3,19 +3,19 @@
   "components": [
     {
       "id": "runtime",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "tier": 1,
       "required": true,
-      "asset": "pwnbox-runtime-1.0.0-win64.zip",
-      "size": 16970836,
-      "sha256": "921f7bb62af09030f12d94a65f770a861adf4d388c350cef495e075f63b0dfba",
+      "asset": "pwnbox-runtime-1.0.1-win64.zip",
+      "size": 16987546,
+      "sha256": "4f6ad382d7906da9f0252ea9d2bf1de1521de38aecca26ba30a0538cf07180b5",
       "kind": "zip",
       "target": "install",
       "files": [
         {
           "path": "runtime_windows_amd64.exe",
-          "size": 26779648,
-          "sha256": "13261957021b6d68a801a18ac609adbde6b6cebc97d991e9b9ae45c3d02c91aa"
+          "size": 26747392,
+          "sha256": "779f15c57d4d73fc8faa66f5554ac078b382ef39850593a582f8be8233cb3594"
         }
       ]
     },
@@ -26,7 +26,7 @@
       "required": true,
       "asset": "pwnbox-qemu-8.2.0-r1-win64.zip",
       "size": 65786146,
-      "sha256": "b86ee1f7242254045ed24ea5b0e7d7f22d850e854b7e1773a2b52762c4639d92",
+      "sha256": "ff48d7e710ebc71d7e9eb32e476d72f27aab56b309cedfbd9388ce5d214211d6",
       "kind": "zip",
       "target": "data",
       "files": [
@@ -1474,7 +1474,7 @@
       "required": true,
       "asset": "pwnbox-kernel-6.12-lts-r1.zip",
       "size": 57189881,
-      "sha256": "6d0136db9c0eeada6034689eb3afa586af82f30829cc5afd0e6aa8eda8b14d0f",
+      "sha256": "294ed89f9bed9bbf018cf5be2ac8ef2181da60653c5beb7ec3e1599e9740378e",
       "kind": "zip",
       "target": "data",
       "files": [
@@ -1515,7 +1515,7 @@
       "sha256": "d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502",
       "kind": "file",
       "target": "data/incoming",
-      "source": "C:/Users/admin/Desktop/pwnbox/dist/pwnbox-sandbox/assets/pwnbox-pwn-ubuntu24.oci.tar",
+      "source": "C:/Users/admin/Desktop/pwnbox/out/stage/assets/pwnbox-pwn-ubuntu24.oci.tar",
       "files": [
         {
           "path": "pwnbox-pwn-ubuntu24.oci.tar",

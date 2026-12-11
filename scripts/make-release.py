@@ -44,12 +44,15 @@ import sys
 import time
 import zipfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "dist", "pwnbox-sandbox")
-OUTDIR = os.path.join(ROOT, "dist", "components")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+
+ROOT = paths.ROOT
+SRC = paths.STAGE
+OUTDIR = paths.COMPONENTS
 VERSIONS_FILE = os.path.join(ROOT, "scripts", "components.json")
 MANIFEST_PATH = os.path.join(OUTDIR, "manifest.json")
-STATE_PATH = os.path.join(OUTDIR, ".release-state.json")
+STATE_PATH = os.path.join(paths.STATE, ".release-state.json")
 
 SCHEMA = 3
 APP_ASSET = "pwnbox.exe"
@@ -134,6 +137,14 @@ def runtime_entries(cache):
     full = os.path.join(SRC, "runtime_windows_amd64.exe")
     if not os.path.isfile(full):
         sys.exit("缺少 " + full)
+    # 清单只登记 sandbox 里这一份。仓库 runtime/ 下刚编过却没同步过来时，
+    # 本地打出的包一律「对不上」——客户端会把用户手上的本地构建报成大小不符。
+    repo_bin = os.path.join(ROOT, "runtime", "runtime_windows_amd64.exe")
+    if os.path.isfile(repo_bin):
+        a, b = os.path.getsize(repo_bin), os.path.getsize(full)
+        if a != b:
+            print(f"      ! runtime 与 sandbox 不同步：runtime/={human(a)}，"
+                  f"sandbox={human(b)}（清单按 sandbox 这份登记）")
     return [{
         "arc": "runtime_windows_amd64.exe",  # 顶层无目录前缀
         "src": full,
@@ -265,6 +276,11 @@ def process_component(cid, version, tier, required, kind, target,
             status = "复用"
         else:
             t0 = time.time()
+            prev = state.get(cid) or {}
+            if prev.get("version") == version and prev.get("content") != content:
+                # 内容变了但版本号没动：客户端按版本判升级，会一直以为已是最新。
+                print(f"      ! {cid} 内容已变但版本仍是 {version}"
+                      f"（建议升 scripts/components.json 再发版）")
             size, digest = build_zip(asset, entries)
             status = "新建"
             print(f"      {asset}  {human(size)}  耗时 {time.time()-t0:.1f}s")
@@ -330,9 +346,24 @@ def process_component(cid, version, tier, required, kind, target,
 
 # ---------- 补丁 ----------
 
+def sync_release_outputs(app_path):
+    """把主程序与发布清单同步到 out/release —— 上传集合的唯一出口。
+
+    pwnbox.exe 用同卷硬链接，不额外占 13MB 空间；不支持时退回复制。
+    """
+    paths.ensure(paths.RELEASE)
+    dst = os.path.join(paths.RELEASE, APP_ASSET)
+    try:
+        if os.path.exists(dst):
+            os.remove(dst)
+        os.link(app_path, dst)
+    except OSError:
+        shutil.copy2(app_path, dst)
+    shutil.copy2(MANIFEST_PATH, os.path.join(paths.RELEASE, "manifest.json"))
+
+
 def version_key(v):
     return [int(x) if x.isdigit() else x for x in re.split(r"[.\-+]", v)]
-
 
 def collect_patches(args, old_manifest):
     """合并历史补丁条目，去重（按 from），新的覆盖旧的。"""
@@ -416,7 +447,12 @@ def main():
         if not versions.get(k):
             sys.exit(f"{VERSIONS_FILE} 缺少 {k} 版本号")
 
-    os.makedirs(OUTDIR, exist_ok=True)
+    paths.ensure(OUTDIR, paths.STATE)
+    # 一次性兼容：老布局的缓存状态在 dist/components 下，搬过来省一次全组件重打。
+    legacy_state = os.path.join(ROOT, "dist", "components", ".release-state.json")
+    if not os.path.exists(STATE_PATH) and os.path.exists(legacy_state):
+        shutil.copy2(legacy_state, STATE_PATH)
+        print(f"      迁移旧状态缓存 → {paths.rel(STATE_PATH)}")
     state = load_json(STATE_PATH, {}) or {}
     cache = state.get("_cache")
     if not isinstance(cache, dict):
@@ -489,6 +525,10 @@ def main():
         "components": components,
     }
     write_json(MANIFEST_PATH, manifest)
+
+    # 上传物只认 out/release：主程序与清单各放一份。
+    # pwnbox.exe 用硬链接（同卷不占空间），失败才退回复制。
+    sync_release_outputs(app_path)
 
     state["_cache"] = cache
     state["_schema"] = STATE_SCHEMA

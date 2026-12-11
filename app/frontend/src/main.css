@@ -38,7 +38,7 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
 .grow { flex:1; }
 .dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; }
 
-.topbar { flex:none; height:52px; display:flex; align-items:center; gap:10px; padding:0 6px 0 18px; border-bottom:1px solid var(--line); background:var(--canvas); --wails-draggable:drag; }
+.topbar { position:relative; z-index:320; flex:none; height:52px; display:flex; align-items:center; gap:10px; padding:0 6px 0 18px; border-bottom:1px solid var(--line); background:var(--canvas); --wails-draggable:drag; }
 .brand,.nav button,.top-actions,.top-actions *,.win-controls,.win-controls * { --wails-draggable:no-drag; }
 .win-controls { flex:none; display:flex; align-items:center; gap:2px; margin-left:8px; padding-left:8px; border-left:1px solid var(--line); }
 .win-btn { width:26px; height:26px; display:grid; place-items:center; border:0; border-radius:6px; background:transparent; color:var(--muted); cursor:pointer; }
@@ -397,12 +397,22 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
    不加这条 .hidden=true 就是假的——向导永远收不起来。 */
 .setup[hidden] { display:none; }
 .setup-card {
+  position:relative;
   width:min(620px, calc(100vw - 48px));
   background:var(--surface); border:1px solid var(--line-strong);
   border-radius:14px; padding:22px 24px 18px;
   box-shadow:0 24px 70px rgba(0,0,0,.45);
   animation:modal-in .16s ease-out;
 }
+/* 卡片自带关闭：向导是全屏遮罩，遮罩期间标题栏被盖住，
+   不给一个 X 用户就只能靠「稍后再说」猜着退出。 */
+.setup-x {
+  position:absolute; top:10px; right:10px;
+  width:26px; height:26px; display:grid; place-items:center;
+  border:0; border-radius:6px; background:transparent; color:var(--muted); cursor:pointer;
+}
+.setup-x svg { width:12px; height:12px; }
+.setup-x:hover { background:var(--surface-2); color:var(--ink); }
 .setup-head { margin-bottom:16px; }
 .setup-step {
   display:inline-block; font:9.5px var(--font-mono); letter-spacing:.08em;

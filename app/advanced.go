@@ -1,11 +1,11 @@
 package main
 
-// 「专业设置」：把 qemuDir / qemuBios / proxyBind / daemonAddr 这几个覆盖项暴露给用户。
+// 「专业设置」：将 qemuDir / qemuBios / proxyBind / daemonAddr 这几项覆盖配置暴露给用户。
 //
-// 设计取舍：这些参数直接决定 QEMU 命令行与本地服务端口，填错就是「沙箱起不来 / 连不上」，
-// 所以不放在常规设置里堆着，而是收进一个需要先确认风险的独立弹窗；常规设置页只留一个入口。
-// 后端负责三件事：给出「当前覆盖值 + 实际生效值」（留空时用户也能看懂会发生什么）、
-// 保存前做硬校验、改了 daemon 地址就真的把 daemon 切过去（失败自动回滚）。
+// 设计取舍：这些参数直接决定 QEMU 命令行与本地服务端口，配置错误将导致沙箱无法启动或
+// 无法连接本地服务，因此不置于常规设置页，而是收进需先确认风险的独立弹窗，常规设置页仅保留入口。
+// 后端职责有三项：返回「覆盖值与实际生效值」（留空时用户亦可判断实际行为）、
+// 保存前执行硬校验、daemon 地址变更时切换实例（失败自动回滚）。
 
 import (
 	"fmt"
@@ -98,9 +98,9 @@ func (a *App) SaveAdvancedSettings(in AdvancedSettingsView) error {
 		return fmt.Errorf("写入设置失败：%w", err)
 	}
 
-	// QEMU 相关项下一次起 VM 才生效（runtime 每次启动都会重新解析），这里只需提示。
-	// daemon 地址不一样：地址变了却还连着旧 daemon，界面显示的和实际用的就分裂了，
-	// 所以必须当场切换；切不过去就回滚，别把用户留在「存了但连不上」的状态。
+	// QEMU 相关项在下一次启动虚拟机时生效（runtime 每次启动都会重新解析），此处仅作提示。
+	// daemon 地址不同：地址变更后仍连接旧实例，会导致界面显示与实际运行不一致，
+	// 因此必须立即切换；切换失败则回滚配置，避免留下「已保存但无法连接」的状态。
 	if prev.DaemonAddr == daemonAddr {
 		return nil
 	}
@@ -148,10 +148,10 @@ func validateQemuDir(dir string) error {
 	}
 	st, err := os.Stat(dir)
 	if err != nil || !st.IsDir() {
-		return fmt.Errorf("QEMU 目录不存在或是文件：%s", dir)
+		return fmt.Errorf("QEMU 目录不存在或不是目录：%s", dir)
 	}
 	if found := qemuExecutableDirIn(dir); found == "" {
-		return fmt.Errorf("这个目录里没有 qemu-system-*.exe：%s\n请选 QEMU 安装目录下的 bin（或包含可执行文件的目录）", dir)
+		return fmt.Errorf("所选目录缺少 qemu-system-*.exe：%s\n请选择 QEMU 安装目录下的 bin（或包含可执行文件的目录）", dir)
 	}
 	return nil
 }
@@ -165,16 +165,16 @@ func validateQemuBios(dir string) error {
 	}
 	st, err := os.Stat(dir)
 	if err != nil || !st.IsDir() {
-		return fmt.Errorf("固件目录不存在或是文件：%s", dir)
+		return fmt.Errorf("固件目录不存在或不是目录：%s", dir)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "bios-256k.bin")); err != nil {
-		return fmt.Errorf("这个目录里没有 bios-256k.bin：%s\n一般是 QEMU 安装目录下的 share（或 share\\qemu）", dir)
+		return fmt.Errorf("所选目录缺少 bios-256k.bin：%s\n该文件通常位于 QEMU 安装目录下的 share（或 share\\qemu）", dir)
 	}
 	return nil
 }
 
-// rejectQemuHostilePath QEMU 用逗号分隔 -drive/-fsdev 子选项，带逗号的路径会被解析成坏参数；
-// 提前拦下比「装完发现起不来」友好得多。
+// rejectQemuHostilePath QEMU 以逗号分隔 -drive/-fsdev 子选项，含逗号或双引号的路径会被解析为无效参数，
+// 因此在保存配置前提前拒绝。
 func rejectQemuHostilePath(p, what string) error {
 	if strings.ContainsAny(p, ",\"") {
 		return fmt.Errorf("%s 不能包含英文逗号或双引号（QEMU 参数解析会失败）：%s", what, p)

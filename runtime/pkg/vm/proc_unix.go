@@ -92,7 +92,7 @@ func detectAccel(qemuBin string) string {
 		fmt.Fprintf(os.Stderr, "KVM unavailable (/dev/kvm not accessible), using TCG (slower).\n")
 		return "tcg"
 	case "darwin":
-		// HVF 在 Apple Silicon 和 Intel Mac 上都可用，探测一下
+		// 探测当前 macOS 宿主机是否支持 HVF（Apple Silicon 与 Intel Mac 均可用）
 		if probeAccelUnix(qemuBin, "hvf") {
 			return "hvf"
 		}

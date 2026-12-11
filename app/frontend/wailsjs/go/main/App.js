@@ -30,6 +30,10 @@ export function ClearRawLog() {
   return window['go']['main']['App']['ClearRawLog']();
 }
 
+export function ComponentsError() {
+  return window['go']['main']['App']['ComponentsError']();
+}
+
 export function ComponentsStatus() {
   return window['go']['main']['App']['ComponentsStatus']();
 }

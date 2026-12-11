@@ -77,7 +77,6 @@ func main() {
 
 	port := agentListenPort()
 
-	// 创建 gRPC 服务器
 	agentToken := strings.TrimSpace(os.Getenv("AGENT_TOKEN"))
 	if agentToken == "" {
 		// fail-closed：空 token 拒绝启动，通常意味着 qemu_fw_cfg 模块未加载且 cmdline 回退缺失。
@@ -96,10 +95,8 @@ func main() {
 		grpc.StreamInterceptor(agentAuthStreamInterceptor(agentToken)),
 	)
 
-	// 创建 Agent 服务
 	agentService := NewAgentService()
 
-	// 注册服务
 	agentv1.RegisterAgentServiceServer(server, agentService)
 
 	// 监听端口（明确使用 IPv4，确保 QEMU 端口转发工作）
@@ -121,7 +118,6 @@ func main() {
 		server.GracefulStop()
 	}()
 
-	// 启动服务器
 	if err := server.Serve(lis); err != nil {
 		log.Fatalf("Failed to serve: %v", err)
 	}

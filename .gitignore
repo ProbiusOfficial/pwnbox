@@ -1,4 +1,5 @@
-# ---- 构建产物 ----
+# ---- 构建产物（统一出口：out/，见 scripts/paths.py） ----
+/out/
 /dist/
 /build/
 /app/build/bin/

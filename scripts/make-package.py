@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把 dist/pwnbox-sandbox 打成学员分发包 zip。
+"""把 out/stage 打成学员分发包 zip（输出到 out/bundle/）。
 
 - 顶层带 pwnbox-sandbox/ 目录，解压出来是一个干净文件夹（不会把文件洒在当前目录）
 - 已经压缩过的格式（.img/.tar/.gz/.zst/.7z）直接 STORE，省时间也不增大体积
@@ -17,9 +17,12 @@ import sys
 import time
 import zipfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "dist", "pwnbox-sandbox")
-OUT = os.path.join(ROOT, "dist", "pwnbox-sandbox-win64.zip")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+
+ROOT = paths.ROOT
+SRC = paths.STAGE
+OUT = os.path.join(paths.BUNDLE, "pwnbox-sandbox-win64.zip")
 TOP = "pwnbox-sandbox"
 
 STORE_EXT = (".img", ".tar", ".zst", ".gz", ".xz", ".7z", ".zip")
@@ -39,7 +42,8 @@ def main() -> None:
     args = ap.parse_args()
 
     if not os.path.isdir(SRC):
-        sys.exit("缺少 " + SRC)
+        sys.exit("缺少 " + SRC + "（先跑 python scripts/build.py runtime / app）")
+    paths.ensure(paths.BUNDLE)
 
     files = []
     for base, dirs, names in os.walk(SRC):

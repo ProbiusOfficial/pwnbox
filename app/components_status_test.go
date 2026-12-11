@@ -72,3 +72,68 @@ func TestComponentsStatusAgainstRealManifest(t *testing.T) {
 		t.Errorf("qemu 仍然缺失，不该变成 %s", after[1].State)
 	}
 }
+
+// 同版本、不同构建（字节数不同）不能被判成「未安装」。
+// 这是真实事故：runtime 换机器/换 Go 版本重编后大小变了，组件页一直红，
+// 首页却显示「已找到运行时」。判据必须是版本号，字节数只用来提示差异。
+func TestComponentsStatusToleratesOtherBuild(t *testing.T) {
+	official := []byte("official build of runtime")
+	other := []byte("locally rebuilt runtime, different length")
+	manifest := &ManifestV3{
+		Schema: 3,
+		Components: []ManifestComponent{{
+			ID: "runtime", Version: "1.0.0", Tier: 1, Required: true,
+			Asset: "pwnbox-runtime-1.0.0-win64.zip", Size: 100,
+			Kind: "zip", Target: "install",
+			Files: []ManifestFile{{
+				Path: "runtime_windows_amd64.exe",
+				Size: int64(len(official)), Sha256: sumOf(official),
+			}},
+		}},
+	}
+	installRoot, _ := setupImportEnv(t, manifest)
+	p := filepath.Join(installRoot, "runtime_windows_amd64.exe")
+	if err := os.WriteFile(p, other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 已登记成同版本（用户从本地包导入过）
+	if err := saveComponentRecord(componentRecord{
+		ID: "runtime", Version: "1.0.0", Sha256: "x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := (&App{}).ComponentsStatus()
+	if len(st) != 1 || st[0].State != "ok" {
+		t.Fatalf("同版本不同构建应当 ok，实际 %+v", st)
+	}
+	if !strings.Contains(st[0].Detail, "不同") {
+		t.Errorf("应当提示与官方包不同，实际：%q", st[0].Detail)
+	}
+
+	// 首页自检同理：能找到就可用，差异只作为说明
+	if note := runtimeDiffNote(p); !strings.Contains(note, "不同") {
+		t.Errorf("首页应给出构建差异说明，实际：%q", note)
+	}
+}
+
+// 文件真的缺了才算未安装。
+func TestComponentsStatusMissingWhenAbsent(t *testing.T) {
+	manifest := &ManifestV3{
+		Schema: 3,
+		Components: []ManifestComponent{{
+			ID: "runtime", Version: "1.0.0", Kind: "zip", Target: "install",
+			Files: []ManifestFile{{Path: "runtime_windows_amd64.exe", Size: 5, Sha256: sumOf([]byte("abcde"))}},
+		}},
+	}
+	installRoot, _ := setupImportEnv(t, manifest)
+	_ = installRoot
+
+	st := (&App{}).ComponentsStatus()
+	if len(st) != 1 || st[0].State != "missing" {
+		t.Fatalf("文件不存在应当 missing，实际 %+v", st)
+	}
+	if !strings.Contains(st[0].Detail, "缺少") {
+		t.Errorf("应当说明缺哪个文件，实际：%q", st[0].Detail)
+	}
+}

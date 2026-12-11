@@ -572,8 +572,8 @@ func runGameboxDaemon() error {
 	}
 	defer os.Remove(daemonPIDPath())
 
-	// daemon.addr 让「端口到底是几」成为数据目录内可查的事实：
-	// 桌面端多开/迁移时先读它，就不会去盲连默认端口、连到别的实例上。
+	// daemon.addr 使「实际监听地址」成为数据目录内可查的事实：
+	// 桌面端多开或迁移时先读取它，避免误连默认端口或其他实例。
 	if networkName == "tcp" {
 		addrPath := filepath.Join(pwnboxRunDir(), "daemon.addr")
 		if err := os.WriteFile(addrPath, []byte(pwnboxTCPAddr()), 0600); err != nil {
@@ -666,7 +666,7 @@ func newDaemonHTTPServer(store *container.StateStore, shutdown ...context.Cancel
 	mux.HandleFunc("/v1/vm/config", ds.handleVMConfig)
 	mux.HandleFunc("/v1/vm/ensure", ds.handleVMEnsure)
 	mux.HandleFunc("/v1/vm/snapshot", ds.handleVMSnapshot)
-	// 虚拟机管理：列运行中的 QEMU、关掉残留（多次安装/异常退出后最常见的「起不来」原因）
+	// 虚拟机管理：列出运行中的 QEMU 并关闭残留进程（多次安装或异常退出后最常见的启动失败原因）
 	mux.HandleFunc("/v1/vm/processes", ds.handleVMProcesses)
 	mux.HandleFunc("/v1/vm/kill", ds.handleVMKill)
 	return mux, ds

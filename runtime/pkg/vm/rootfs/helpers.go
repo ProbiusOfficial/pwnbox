@@ -503,7 +503,7 @@ var moduleAliases = map[string][]string{
 }
 
 // kernelModuleVersion 读取内核镜像旁的 .info 侧车文件，返回内核真实版本（如 6.12.101-0-virt）。
-// 内核模块必须与之完全一致，否则 modprobe 会因 vermagic 不匹配拒绝加载，VM 直接起不来。
+// 内核模块必须与之完全一致，否则 modprobe 会因 vermagic 不匹配拒绝加载，导致虚拟机无法启动。
 func kernelModuleVersion(kernelVer string) string {
 	data, err := os.ReadFile(filepath.Join(gbconfig.BaseDir(), "kernels", "vmlinuz-"+kernelVer+".info"))
 	if err != nil {
@@ -580,7 +580,7 @@ func mergeKernelModulesIntoFS(mirror, ver, kernelVer, arch string, fs *MemFS, pc
 		return fmt.Errorf("no kernel modules tree in apk")
 	}
 	fmt.Fprintf(os.Stderr, "  kernel: %s\n", kver)
-	// 模块版本必须与内核镜像一致，否则模块加载失败、VM 起不来。宁可构建失败也不产出残包。
+	// 模块版本必须与内核镜像一致，否则模块加载失败、虚拟机无法启动。宁可构建失败也不产出残包。
 	if wantModVer != "" && kver != wantModVer {
 		return fmt.Errorf("kernel modules %s do not match kernel image %s (pin linux-virt matching the image)", kver, wantModVer)
 	}

@@ -2,30 +2,61 @@
 
 构建与打包脚本。纯标准库 Python（3.8+），在**仓库根目录**执行。
 
+所有产物统一落在 `out/`，路径只在 `paths.py` 里定义一次：
+
+```
+out/stage       组装区（分发包形态）
+out/components  组件 zip + manifest.json
+out/bundle      学员整包 / 离线包（不上传）
+out/release     只放要上传的（主程序、清单、安装器、SHA256SUMS.txt）
+out/state       缓存与中间件（.release-state.json、artifacts.json、payload-*.zip）
+```
+
 | 文件 | 用途 |
 |---|---|
-| `build-pwn-image.py` | 工具链镜像的导出 / 构造 OCI archive / 导入 / 增量加层（`--export` / `--build-archive` / `--load` / `--add-layer`）。 |
-| `make-release.py` | 生成**发布资产**：`dist/components/` 下 4 个组件包 + `manifest.json`（schema 3）。内容没变就复用上次的包，发版只传 app 与 manifest。 |
+| `paths.py` | 产物目录的唯一约定（`out/` 五个子目录），其它脚本都从这里取路径。 |
+| `build.py` | 构建入口：`runtime` / `app` / `release` / `bundle` / `publish` / `migrate` / `status` / `clean`。日常只需要它。 |
 | `components.json` | 组件版本表（runtime / qemu / kernel / image），组件内容变了就在这里升版本号。 |
-| `make-installer.py` | 把 `dist/pwnbox-sandbox/` 打成单文件安装器 `dist/pwnbox-full-setup-<版本>-win64.exe`。payload 追加在 exe 末尾自解包，不依赖 7-Zip / NSIS。 |
-| `make-package.py` | 把 `dist/pwnbox-sandbox/` 打成学员分发包 `dist/pwnbox-sandbox-win64.zip`。**仅本地/离线教学用，不再上传**——线上分发走 `make-release.py` 的组件资产。 |
+| `make-release.py` | 生成 4 个组件包 + `manifest.json`（schema 3）+ bsdiff，并同步 `out/release`。内容没变就复用上次的包。 |
+| `make-installer.py` | 从 `out/stage` 直接打单文件安装器（payload 追加在 exe 末尾自解包，不依赖 7-Zip / NSIS）。 |
+| `make-package.py` | 把 `out/stage` 打成学员分发包 `out/bundle/pwnbox-sandbox-win64.zip`（仅本地/离线用，不上传）。 |
+| `make-offline.py` | 把组件包合成离线一键包 `out/bundle/pwnbox-offline-<ver>-win64.zip`。 |
+| `gen-sums.py` | 生成 `out/release/SHA256SUMS.txt` 与上传索引 `out/state/artifacts.json`。 |
+| `list-release-assets.py` | 按索引列出待上传资产（CI 用）。 |
+| `upload-release.py` | 手动上传（读索引，可重复运行，已传且哈希一致会跳过）。 |
+| `build-pwn-image.py` | 工具链镜像的导出 / 构造 OCI archive / 导入 / 增量加层（`--export` / `--build-archive` / `--load` / `--add-layer`）。 |
 | `pwnbox_dbg.py` | 镜像内预装的 gdb 联动模块源码。打包镜像时复制进容器的 `/opt/pwn-venv/lib/python3.12/site-packages/`。 |
 
 ## 发版顺序（线上）
 
-1. `wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=<ver>"`
-2. 复制到 `dist/pwnbox-sandbox/`
-3. `python scripts/make-release.py --version <ver> --from <上一版> --from-exe <旧exe>`
-4. 上传 Release：`manifest.json` + `pwnbox.exe` + 本次变化的组件包 + `.bsdiff`
-5. 重新生成 `dist/SHA256SUMS.txt`
+```bash
+python scripts/build.py release <ver> --build \
+    --from <上一版> --from-exe out/state/old-<上一版>-pwnbox.exe
+python scripts/build.py publish <ver> --dry-run   # 先看清单
+python scripts/build.py publish <ver>             # 需要 GITHUB_TOKEN
+```
 
-日常改界面只动 `pwnbox.exe` 与 `manifest.json` 两件，组件包会显示"复用"、不必重传。
+`build.py release` 依次做：编（可选）→ 组件与清单 → 安装器 → 校验清单与上传索引，
+结束时安装器的 `payload-<ver>.zip` 已被删除。
+
+日常改界面只动 `pwnbox.exe` 与 `manifest.json` 两件，组件包显示「复用」、不必重传。
 
 ## 本地/离线打包
 
-1. `python scripts/make-installer.py` → 全量安装器（自带运行时/QEMU/内核，不含镜像）
-2. `python scripts/make-package.py` → 685 MB 学员包（含镜像，供离线教学）
-3. 这两个产物**只留在本地**，不再上传 Release。
+```bash
+python scripts/build.py bundle <ver>              # 学员整包
+python scripts/build.py bundle <ver> --offline    # 离线一键包
+```
+
+产物只留在 `out/bundle/`，不上传 Release。
+
+## 清理
+
+```bash
+python scripts/build.py clean          # 清中间件（payload.zip、__pycache__）
+python scripts/build.py clean --all    # 连 out/ 一起删
+python scripts/build.py status         # 看各目录文件数与体积
+```
 
 完整流程与目录结构见 [../docs/build.md](../docs/build.md)。
 

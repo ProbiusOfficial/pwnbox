@@ -115,7 +115,7 @@ type appSettings struct {
 | --- | --- | --- |
 | 配置「写入兜底、读取不兜底」 | `loadSettings` / `saveSettings` 共用 `settingsCandidates()`：便携优先 → `%AppData%\pwnbox`；写入前判断目录可写 | `app/paths.go` |
 | `InstallTo` / `PrepareInstall` 污染下载目录 | 新增 `saveSettingsIn(installDir, …)`，只写目标安装目录（不可写才退用户配置目录） | `app/paths.go`、`app/app.go`、`app/components.go` |
-| `~/.helloctf` 静默回退 | 仅作为「无任何配置且历史目录已就绪」的一次性迁移来源，认领后立刻落盘 `DataDir` | `currentDataDir` / `adoptLegacyDataDir` |
+| `~/.helloctf` 静默回退 | v0.1.2 曾收窄为「仅迁移一次」；v0.1.3 起明确改回**默认数据目录**（用户目录下 `.helloctf`），自定义安装位置时数据跟随为 `<安装位置>\data`，见 6.3 | `currentDataDir` / `homeDataDir` |
 | 双端环境靠散落传参 | `BuildRuntimeEnv()` 单一构造器；daemon 启动、`vm stop`、安装启动全部走它 | `app/paths.go` |
 | runtime 各自拼路径 | 新增 `pkg/paths`：`env > <home>/<组件> > <exeDir>/<组件> > 系统路径`，每次解析返回命中来源与完整搜索顺序 | `runtime/pkg/paths` |
 | `EnvStatus` / `components.go` 写死版本 | 由 `kernels/current`（回退 `config.json`）+ 通配兜底解析；镜像 manifest 用 glob | `kernelTagIn` / `assetProblem` / `imageManifestPathIn` |
@@ -213,14 +213,17 @@ pwnbox.exe --purge --install=<dir> --data=<dir> --wait=<pid>   %TEMP% 里的清�
 
 ### 6.3 安装向导、路径选择器与虚拟机管理（v0.1.3）
 
-**数据目录默认 `helloctf`，向导只选一次**
+**默认装到 `~/.helloctf\pwnbox`，数据在它下面的 `data\`**
 
-- 规则收敛成一句：数据目录 = `<安装位置>\helloctf`（`derivedDataDir`）。名字对齐历史目录
-  `~/.helloctf`，用户一眼能认出这是「整套数据」，也方便整体拷走。
-- 安装向导第一步只选 **安装位置**，数据目录是派生的只读值（带「自动跟随」标签）。
-  以前要选两遍（安装位置 + 数据目录），第二遍既多余又容易选岔。
-- 已经有 `data_dir` 配置或历史目录被认领时沿用原值，不跟着安装盘一起搬走 ——
-  老用户重装不会突然换数据位置。想改去设置页的「更改数据目录」。
+- 默认安装位置 `C:\Users\<用户名>\.helloctf\pwnbox`（`defaultInstallDir`），
+  默认数据目录 `<安装位置>\data`（`defaultDataDir`）。
+- 用户换位置时只选 **一次安装位置**，数据目录恒为 `<该位置>\data`（`derivedDataDir`），
+  不再问第二遍。
+- 安装向导第一步只选安装位置，数据目录是派生的只读值（带「自动跟随」标签）。
+- 单文件安装包会把自己解到 `%TEMP%\pwnbox-payload` 再运行，所以「当前 exe 目录」
+  绝不能被当成默认安装位置（`EnvStatus.InstallDir` 明确给默认安装位置）。
+- 已经有 `data_dir` 配置或便携包里的 `data\` 已铺好时沿用原值 —— 老用户重装不会突然换
+  数据位置。想改去设置页的「更改数据目录」。
 
 **专业设置里的路径有选择器**
 

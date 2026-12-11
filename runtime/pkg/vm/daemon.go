@@ -618,8 +618,8 @@ func (d *Daemon) Stop(name string) error {
 		return fmt.Errorf("VM %s not running (stale state cleaned)", name)
 	}
 
-	// 直接杀 QEMU 会丢 page cache：实测来宾里刚写的文件重启后内容变成全 0（大小还在）。
-	// 先 sync 再让来宾自行 poweroff，只有超时未退出才回退到硬杀。
+	// 直接终止 QEMU 会丢失 page cache（来宾刚写入的文件重启后内容为空）。
+	// 因此先触发来宾 sync 并自行 poweroff，超时未退出时才回退到强制终止。
 	d.gracefulGuestShutdown(state, 6*time.Second)
 	if !d.isAlive(state.PID) {
 		d.teardownVM(name, state.AgentPort)

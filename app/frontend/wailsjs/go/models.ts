@@ -61,6 +61,7 @@ export namespace main {
 	export class EnvStatus {
 	    runtime_ok: boolean;
 	    runtime_path: string;
+	    runtime_note: string;
 	    qemu_ok: boolean;
 	    qemu_path: string;
 	    assets_ok: boolean;
@@ -68,6 +69,7 @@ export namespace main {
 	    image_ok: boolean;
 	    image_tag: string;
 	    data_dir: string;
+	    default_data_dir: string;
 	    install_dir: string;
 	    payload_ok: boolean;
 	    payload_dir: string;
@@ -82,6 +84,7 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.runtime_ok = source["runtime_ok"];
 	        this.runtime_path = source["runtime_path"];
+	        this.runtime_note = source["runtime_note"];
 	        this.qemu_ok = source["qemu_ok"];
 	        this.qemu_path = source["qemu_path"];
 	        this.assets_ok = source["assets_ok"];
@@ -89,6 +92,7 @@ export namespace main {
 	        this.image_ok = source["image_ok"];
 	        this.image_tag = source["image_tag"];
 	        this.data_dir = source["data_dir"];
+	        this.default_data_dir = source["default_data_dir"];
 	        this.install_dir = source["install_dir"];
 	        this.payload_ok = source["payload_ok"];
 	        this.payload_dir = source["payload_dir"];

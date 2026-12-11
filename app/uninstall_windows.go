@@ -12,8 +12,8 @@ package main
 //  2. UninstallString 指向程序自身：pwnbox.exe --uninstall。NSIS、Inno Setup、MSI 也都是一个
 //     exe（uninst.exe / unins000.exe / msiexec），没人靠现写 .cmd 卸载 —— 批处理在 chcp、
 //     含空格/中文路径、UAC、杀软眼里都是麻烦，而且没法给用户一个正常的确认界面。
-//  3. 程序删不掉自己（运行中的镜像被锁定），所以清理由 %TEMP% 里的一份自我副本完成：父进程
-//     退出后它删目录，最后按安装器惯例把这份副本留给 %TEMP%（下次运行顺手清掉）。
+//  3. 程序无法删除自身（运行中的镜像被锁定），故清理由 %TEMP% 中的自我副本执行：父进程
+//     退出后由该副本删除目录；副本本身按安装器惯例保留在 %TEMP%，下次启动时清理。
 //
 // 数据目录只在「注册表没有记录」时才让用户指定，且指定后仍要能验证是 pwnbox 的数据目录。
 
@@ -317,7 +317,7 @@ func isInside(parent, child string) bool {
 // PickUninstallDataDir 让用户手动指定数据目录（没有记录时的兜底）。
 func (a *App) PickUninstallDataDir() (string, error) {
 	dir, err := wailsRuntime.OpenDirectoryDialog(a.ctx, wailsRuntime.OpenDialogOptions{
-		Title:                "选择 pwnbox 数据目录（含 initramfs / run / images 的那个目录）",
+		Title:                "选择 pwnbox 数据目录（包含 initramfs、run、images 子目录）",
 		DefaultDirectory:     existingDir(currentDataDir()),
 		CanCreateDirectories: false,
 	})
@@ -343,7 +343,7 @@ func (a *App) RunUninstaller(dataDir string) error {
 		// 否则一个打字错误就会变成删别人的目录。
 		trusted := looksLikePwnboxData(clean) || (recorded != "" && samePath(recorded, clean))
 		if !trusted {
-			return fmt.Errorf("这个目录里没有 pwnbox 的标记（%s 或 initramfs\\），已中止：%s\n如果你确认它是数据目录，请选到含 initramfs\\ 的那一层", dataDirMarker, clean)
+			return fmt.Errorf("未在该目录检测到 pwnbox 标记（%s 或 initramfs\\），已中止：%s\n如确认该目录为数据目录，请选择包含 initramfs\\ 的层级", dataDirMarker, clean)
 		}
 		if samePath(clean, dir) {
 			return errors.New("数据目录与安装目录是同一个，请留空（只删程序）或分别指定")
@@ -425,7 +425,7 @@ func runUninstallCommand(args []string) int {
 		} else {
 			note := ""
 			if !trusted {
-				note = "\n\n（这个目录里没有 pwnbox 标记，记录可能已过期；拿不准就选「否」保留数据）"
+				note = "\n\n（未在该目录检测到 pwnbox 标记，记录可能已过期；如不确定，建议选择「否」以保留数据）"
 			}
 			answer := messageBox("卸载 pwnbox",
 				fmt.Sprintf("程序目录：\n%s\n\n数据目录：\n%s%s\n\n「是」= 连数据一起删（虚拟机磁盘、已导入镜像、做题文件，不可恢复）\n「否」= 保留数据，只删程序\n「取消」= 什么都不做",
@@ -498,8 +498,8 @@ func runPurge(args []string) int {
 		problems = append(problems, fmt.Sprintf("程序目录没删掉，数据目录按约定保留未动：%s", data))
 	}
 
-	// 只有「卸的就是登记过的那份安装」时才清注册表与 %APPDATA%\pwnbox：
-	// 否则顺手会删掉另一份安装的记录与配置（隔离目录里跑卸载测试也靠这条保命）。
+	// 仅在卸载对象与登记记录一致时才清理注册表与 %APPDATA%\pwnbox，
+	// 避免误删另一份安装的记录与配置（隔离目录中的卸载测试同样依赖此判断）。
 	if regInstall, _, _ := registeredState(); regInstall != "" && samePath(regInstall, dir) {
 		if err := removeUninstallEntry(); err != nil {
 			problems = append(problems, "注册表卸载项未能删除")

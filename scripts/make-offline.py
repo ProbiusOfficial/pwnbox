@@ -24,10 +24,13 @@ import sys
 import time
 import zipfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "dist", "pwnbox-sandbox")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+
+ROOT = paths.ROOT
+SRC = paths.STAGE
 ASSETS = os.path.join(SRC, "assets")
-COMPONENTS = os.path.join(ROOT, "dist", "components")
+COMPONENTS = paths.COMPONENTS
 
 STORE_THRESHOLD = 64 << 20  # 大文件不再压缩：tar 压不动多少，还慢
 CHUNK = 8 << 20
@@ -97,17 +100,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", default="0.1.1")
     ap.add_argument("--no-image", action="store_true", help="不打镜像（体积小很多，但不能做题）")
-    ap.add_argument("--out", default="", help="输出路径，默认 dist/pwnbox-offline-<ver>-win64.zip")
+    ap.add_argument("--out", default="", help="输出路径，默认 out/bundle/pwnbox-offline-<ver>-win64.zip")
     args = ap.parse_args()
 
     manifest_path = os.path.join(COMPONENTS, "manifest.json")
     if not os.path.exists(manifest_path):
-        sys.exit("缺少 dist/components/manifest.json，先跑 make-release.py")
+        sys.exit("缺少 out/components/manifest.json，先跑 make-release.py")
+    paths.ensure(paths.BUNDLE)
     with open(manifest_path, encoding="utf-8") as f:
         manifest = json.load(f)
 
     out = args.out or os.path.join(
-        ROOT, "dist", f"pwnbox-offline-{args.version}-win64{'-noimage' if args.no_image else ''}.zip")
+        paths.BUNDLE, f"pwnbox-offline-{args.version}-win64{'-noimage' if args.no_image else ''}.zip")
     t0 = time.time()
     print(f"输出：{out}")
 

@@ -1530,7 +1530,7 @@ $('#usePortableDir').addEventListener('click', async () => {
     const dir = await api.DefaultDataDir();
     const ok = await askConfirm({
       title: '切换数据目录',
-      message: '将数据目录设为程序目录下的 data？镜像与内核会复制过去，虚拟机磁盘将重建。',
+      message: '将数据目录恢复为默认位置（用户目录下的 .helloctf）？镜像与内核会复制过去，虚拟机磁盘将重建。',
       detail: dir,
       okText: '继续',
     });
@@ -1581,8 +1581,8 @@ function closeAdvanced() { advLayer.hidden = true; }
 $('#openAdvanced') && $('#openAdvanced').addEventListener('click', async () => {
   const ok = await askConfirm({
     title: '进入专业设置',
-    message: '这里改的是 QEMU 启动参数与本地服务端口。填错会让沙箱起不来、界面连不上本地服务。\n右侧灰字是当前实际生效的值；全部留空即恢复自动探测。',
-    detail: '不确定就先别改：点「取消」不会动任何东西。',
+    message: '此处配置 QEMU 启动参数与本地服务端口，配置错误将导致沙箱无法启动或界面无法连接本地服务。\n右侧灰字是当前实际生效的值；全部留空即恢复自动探测。',
+    detail: '如不确定，请点击「取消」以保留当前配置。',
     okText: '我了解，继续',
     danger: true,
   });
@@ -1595,9 +1595,9 @@ $('#openAdvanced') && $('#openAdvanced').addEventListener('click', async () => {
 });
 
 /* ---------- 运行中的虚拟机 ----------
-   装过几份、或上次被强杀/崩溃退出后，QEMU 可能还在后台占着端口与磁盘镜像，
-   下次启动就会失败。这里如实列出来（区分「本数据目录的」和「认不出来源的」），
-   关闭一律走 daemon 的优雅停机（先 sync 再让来宾自己关机）。 */
+   多次安装，或上次进程被强制结束/崩溃退出后，QEMU 可能仍在后台占用端口与磁盘镜像，
+   导致下次启动失败。此处如实列出（区分当前数据目录与来源不明），
+   关闭统一走 daemon 优雅停机（先 sync，再让来宾关机）。 */
 
 let vmBusy = false;
 
@@ -1659,9 +1659,9 @@ $('#advVmStop') && $('#advVmStop').addEventListener('click', async () => {
   if (orphanPids.length) {
     foreign = await askConfirm({
       title: '还有来源不明的 QEMU',
-      message: `扫到 ${orphanPids.length} 个没有状态记录的 QEMU 进程（可能来自旧安装、旧数据目录，或别的程序）。`,
-      detail: '它们同样占着端口和磁盘镜像。确定一起关闭吗？拿不准就选「取消」，只关本数据目录里的虚拟机。',
-      okText: '一起关',
+      message: `检测到 ${orphanPids.length} 个无状态记录的 QEMU 进程（可能来自其他安装实例、旧数据目录或外部程序）。`,
+      detail: '这些进程同样占用端口与磁盘镜像。确认一并关闭吗？如无法确认归属，请选择「取消」，仅关闭当前数据目录下的虚拟机。',
+      okText: '全部关闭',
       danger: true,
     });
     // 选取消：只关本数据目录的，不动来源不明的
@@ -2001,6 +2001,17 @@ $('#exportComp')?.addEventListener('click', async () => {
 async function importBundle(btn) {
   const label = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = '导入中…'; }
+  if (importBusy) { if (btn) { btn.disabled = false; btn.textContent = label; } return; }
+  // 离线包里带的不只是散文件，往往还有一个 500MB+ 的镜像 tar：
+  // 同样要把 Go 侧的字节进度接上，否则「解压离线包」会在 5% 上钉死好几分钟。
+  importBusy = true;
+  importStartAt = Date.now();
+  importLast = { pct: 0, read: 0, total: 0, done: false };
+  transferActive = false;
+  transferSpan = [85, 96];
+  const bar = $('#setupImportBar');
+  if (bar) bar.hidden = false;
+  const clock = setInterval(renderWizardImport, 1000);
   try {
     const note = await api.ImportBundleDialog();
     if (note !== '已取消') {
@@ -2011,6 +2022,10 @@ async function importBundle(btn) {
   } catch (err) {
     toast((err && err.message) || String(err), 'error');
   } finally {
+    clearInterval(clock);
+    importBusy = false;
+    transferActive = false;
+    transferSpan = [0, 100];
     if (btn) { btn.disabled = false; btn.textContent = label; }
   }
 }
@@ -2071,7 +2086,7 @@ window.runtime?.EventsOn?.('pwnbox:update', (p) => {
 function updateReleaseHint(release) {
   $('#releaseHint').textContent = release
     ? '关闭窗口即停止虚拟机，释放内存；下次启动需冷启约 1 分钟'
-    : '关闭窗口仅断开终端，虚拟机常驻，下次启动秒连';
+    : '关闭窗口仅断开终端，虚拟机保持后台运行，下次启动可直接恢复连接';
 }
 
 $('#releaseToggle').addEventListener('change', async (e) => {
@@ -2260,7 +2275,7 @@ window.runtime.EventsOn('pwnbox:fs', () => {
   clearTimeout(fsRefreshTimer);
   fsRefreshTimer = setTimeout(loadTree, 150);
 });
-// 兜底：终端里直接跑脚本创建的文件，也能在 5 秒内出现在侧栏。
+// 兜底轮询：终端内脚本新建的文件也需在 5 秒内出现在侧栏。
 setInterval(() => {
   if (document.hidden || !panes.some((p) => p.type === 'term')) return;
   loadTree();
@@ -2388,11 +2403,11 @@ const BOOT_STAGES = {
   },
   image: {
     label: '解包工具链镜像（首次约 1 分钟）', short: '解包工具链镜像',
-    hint: '把 545MB 镜像层写进虚拟机磁盘。只在首次启动或更换镜像时发生，之后秒开。',
+    hint: '将镜像层写入虚拟机磁盘。仅在首次启动或更换镜像时执行，后续启动无需重复。',
   },
   start: {
     label: '启动做题容器', short: '启动做题容器',
-    hint: '容器起来后终端就能用了',
+    hint: '容器启动完成后即可使用终端',
   },
   ready: { label: '就绪', short: '就绪', hint: '' },
 };
@@ -2429,8 +2444,8 @@ function hideBootScreen() {
 
 window.runtime.EventsOn('pwnbox:boot', (p) => {
   bootStage = p.stage || bootStage;
-  // ready 是"启动完成"信号，不是又一个阶段：收到就收起遮罩。
-  // 否则遮罩会停在「就绪」上一直转圈，后面明明已经连上了（7277f8b 的回归）。
+  // ready 表示启动完成，并非新的阶段：收到即收起遮罩，
+  // 避免遮罩停留在「就绪」持续转圈（7277f8b 的回归）。
   if (bootStage === 'ready') {
     hideBootScreen();
     return;
@@ -2450,16 +2465,16 @@ async function boot() {
         await openWizard(env);
       } else {
         showBootError(new Error(env.assets_ok
-          ? '镜像未就绪。到「镜像」页点「导入离线包」，或点下方「配置环境」重新走一遍向导'
-          : '运行环境不完整。点下方「配置环境」重新走一遍向导'));
+          ? '镜像未就绪。请在「镜像」页点击「导入离线包」，或点击下方「配置环境」重新运行配置向导'
+          : '运行环境不完整。请点击下方「配置环境」重新运行配置向导'));
       }
       return;
     }
     const current = await api.CurrentImage();
     $('#envName').textContent = current;
     $('#stEnv').textContent = current;
-    // 首次启动要把 545MB 镜像解包进空 VM 磁盘，可能几分钟；
-    // 状态栏显示已耗时，避免用户以为卡死。
+    // 首次启动需将镜像解包写入空白虚拟机磁盘，耗时可达数分钟；
+    // 状态栏持续显示已耗时，避免用户误判为卡死。
     let secs = 0;
     const tick = setInterval(() => {
       secs += 1;
@@ -2504,13 +2519,13 @@ $('#bootWizard')?.addEventListener('click', async () => {
 /* ---------- 首次运行向导：安装位置 / 数据目录 / 释放 / 导入镜像 ---------- */
 
 const wizard = { step: 1, installDir: '', dataDir: '', status: null, busy: false, failed: false };
-// 用户主动关掉向导（点「稍后再说」或导入完成）后，boot() 不允许再自动弹回来，
-// 否则会出现"点稍后再说没反应"——其实是关掉后又被一个迟到的 boot() 重新打开。
+// 用户主动关闭向导后，boot() 不得再次自动打开，
+// 否则会出现「点击稍后再说无反应」的假象。
 let wizardSuppressed = false;
 
 function wizRenderChecks(st) {
   const items = [
-    { ok: st.runtime_ok, label: '运行时', note: st.runtime_ok ? '已找到' : '缺失（不完整的分发包）' },
+    { ok: st.runtime_ok, label: '运行时', note: st.runtime_ok ? (st.runtime_note || '已找到') : (st.runtime_note || '缺失（不完整的分发包）') },
     { ok: st.qemu_ok, label: 'QEMU', note: st.qemu_ok ? '已找到' : '缺失（不完整的分发包）' },
     { ok: st.assets_ok, label: '启动资产', note: st.assets_note || '缺失' },
     { ok: st.image_ok, label: '工具链镜像', note: st.image_ok ? st.image_tag : '未导入，稍后可补' },
@@ -2541,6 +2556,9 @@ function wizShow(step) {
   const next = $('#setupNext');
   const skip = $('#setupSkip');
   next.dataset.retry = '';
+  // 释放阶段（第 2 步）没有「稍后再说」，X 一并收起：中途收起遮罩就看不到写入进度了
+  const x = $('#setupClose');
+  if (x) x.hidden = step === 2;
   if (step === 1) {
     $('#setupTitle').textContent = '安装 pwnbox';
     $('#setupSub').textContent = '只释放运行所需的文件，工具链镜像单独导入，安装包保持最小。';
@@ -2568,10 +2586,12 @@ function wizShow(step) {
   }
 }
 
-// 数据目录只有一个规则：跟着安装位置走（<安装位置>\helloctf），用户只选一次。
-// 已有配置/历史目录就沿用（老用户重装不能悄悄换地方），否则才用派生值。
+// 数据目录恒为 <安装位置>\data：用户仅选择安装位置，数据目录随之派生，不再二次询问。
+// 默认安装位置由后端给出（~/.helloctf\pwnbox），故默认数据目录为 ...\pwnbox\data；
+// 已有配置时沿用原值，避免重装改变位置。
 function derivedDataDir(installDir) {
-  return installDir ? installDir + '\\helloctf' : '';
+  if (!installDir) return '';
+  return installDir.replace(/[\\/]+$/, '') + '\\data';
 }
 
 async function openWizard(st) {
@@ -2594,7 +2614,7 @@ async function pickFolder(title, def) {
     return await api.PickFolder(title, def);
   } catch (err) {
     console.error('PickFolder failed:', err);
-    toast('目录选择框打不开，请重试', 'error');
+    toast('无法打开目录选择框，请重试', 'error');
     return '';
   }
 }
@@ -2605,8 +2625,8 @@ $('#setupPickInstall')?.addEventListener('click', async () => {
   if (!d) return;
   wizard.installDir = d.replace(/[\\/]+$/, '');
   $('#setupInstallPath').textContent = wizard.installDir;
-  // 数据目录还停在派生值就跟着改；已有独立配置（st.data_dir）则保持不动，
-  // 免得老用户换个安装盘就把数据目录一起搬走了。
+  // 数据目录仍为派生值时随安装目录更新；若已有独立配置（st.data_dir）则保持不变，
+  // 避免重装时迁移用户已有数据。
   if (!wizard.dataDir || wizard.dataDir === prevDerived) {
     wizard.dataDir = derivedDataDir(wizard.installDir);
     $('#setupDataPath').textContent = wizard.dataDir;
@@ -2655,20 +2675,42 @@ async function startInstall() {
   }
 }
 
-// 向导里的导入进度条：和镜像页共用同一个事件，但两边各自的 DOM 都要更新
-window.runtime.EventsOn('pwnbox:import', (p) => {
+// 导入为长耗时操作（镜像上传 + daemon 解包），需持续呈现进度，
+// 否则用户会误判为无响应。此处统一维护进度状态，由 1 秒一次的时钟刷新已用时间。
+let importBusy = false;
+let importStartAt = 0;
+let importLast = { pct: 0, read: 0, total: 0, done: false };
+// 镜像二进制传输阶段：整条进度里占哪一段。组件导入里传输是 70→95，
+// 单独导入镜像时就是 0→100。不区分的话，组件事件（70/85/100）会和传输百分比
+// 抢同一根进度条，看起来反复回跳。
+let transferActive = false;
+let transferSpan = [0, 100];
+
+function renderWizardImport() {
   const bar = $('#setupImportBar');
   if (!bar || bar.hidden) return;
-  const pct = Math.max(0, Math.min(100, p.percent || 0));
+  const p = importLast;
+  const rawPct = Math.max(0, Math.min(100, p.pct || 0));
+  const pct = transferActive
+    ? transferSpan[0] + Math.round(rawPct * (transferSpan[1] - transferSpan[0]) / 100)
+    : rawPct;
   const fill = $('#setupImportFill');
-  if (fill) fill.style.width = pct + '%';
+  if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
   const txt = $('#setupImportText');
-  if (txt) {
-    txt.style.color = '';
-    txt.textContent = p.done
-      ? '传输完成，正在校验镜像…'
-      : `导入中 ${pct}%（${fmtMB(p.read)} / ${fmtMB(p.total)} MB）`;
-  }
+  if (!txt) return;
+  const secs = importStartAt ? Math.max(0, Math.round((Date.now() - importStartAt) / 1000)) : 0;
+  txt.style.color = '';
+  if (!p.total) txt.textContent = transferActive ? `导入中… · 已用 ${secs}s` : `正在准备导入… · 已用 ${secs}s`;
+  else if (p.done) txt.textContent = `传输完成，正在解包镜像（最慢的一步） · 已用 ${secs}s`;
+  else txt.textContent = `导入中 ${rawPct}%（${fmtMB(p.read)} / ${fmtMB(p.total)} MB） · 已用 ${secs}s`;
+}
+
+// 向导里的导入进度条：和镜像页共用同一个事件，但两边各自的 DOM 都要更新
+window.runtime.EventsOn('pwnbox:import', (p) => {
+  importLast = { pct: p.percent || 0, read: p.read || 0, total: p.total || 0, done: !!p.done };
+  if ((p.total || 0) > 0) transferActive = true;
+  if (!importBusy) return;
+  renderWizardImport();
 });
 
 // 导入完成后环境自检可能还在过渡（daemon 落盘 -> 列表可见），轮询几次再判定
@@ -2684,11 +2726,29 @@ async function waitEnvReady(tries = 25, gap = 400) {
 }
 
 async function importFromWizard(via) {
+  if (importBusy) return; // 连点不再叠加：第二次点击直接忽略
+  importBusy = true;
+  importStartAt = Date.now();
+  importLast = { pct: 0, read: 0, total: 0, done: false };
+  transferActive = false;
+  transferSpan = [0, 100];
+
+  const btn = $('#setupBundle');
+  const btnLabel = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '导入中…';
+  }
   $('#setupImportBar').hidden = false;
+  $('#setupImportFill').style.width = '0%';
   $('#setupImportText').style.color = '';
-  $('#setupImportText').textContent = '等待选择文件…';
+  renderWizardImport();
+  const clock = setInterval(renderWizardImport, 1000);
+
   try {
-    const im = await api.ImportImage();
+    // 必须用调用方给的入口：向导的「使用内置镜像」直接读包内 tar，
+    // 不能再走 ImportImage() 弹文件选择框（之前就是这么写的，点内置镜像却弹出选文件）。
+    const im = await (via || api.ImportImage)();
     if (!im || !im.name) {
       $('#setupImportText').textContent = '已取消导入';
       return;
@@ -2704,13 +2764,19 @@ async function importFromWizard(via) {
     wizard.status = st;
     wizardSuppressed = true;
     $('#setupMsg').textContent = '环境就绪，正在启动沙箱…';
-    $('#setupImportText').textContent = '首次启动要把 545MB 镜像解包进虚拟机磁盘，约 1 分钟';
-    // 卡片先不收起：让它当"启动进度牌"，boot() 会把阶段和秒数写进来，
-    // 启动成功后才由 boot() 关掉。
+    $('#setupImportText').textContent = '首次启动需将镜像解包写入虚拟机磁盘（约 1 分钟）';
+    // 卡片暂不收起，作为启动进度显示；boot() 会写入阶段与耗时，启动成功后关闭。
     boot();
   } catch (err) {
     $('#setupImportText').style.color = 'var(--danger)';
     $('#setupImportText').textContent = '导入失败：' + (err.message || String(err));
+  } finally {
+    clearInterval(clock);
+    importBusy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = btnLabel;
+    }
   }
 }
 
@@ -2734,8 +2800,8 @@ $('#setupBundle')?.addEventListener('click', () => {
 /* ---------- 首启：组件清单 ---------- */
 
 const COMP_LABEL = {
-  runtime: { name: '运行时', note: '本地服务，没它界面起不来' },
-  qemu: { name: 'QEMU 虚拟机体', note: '287 个文件，装完才能开虚拟机' },
+  runtime: { name: '运行时', note: '本地守护服务，界面运行所必需' },
+  qemu: { name: 'QEMU 虚拟机体', note: 'QEMU 虚拟化组件，启动虚拟机所必需' },
   kernel: { name: '启动内核', note: 'vmlinuz + initramfs' },
   image: { name: '工具链镜像', note: 'pwntools / pwndbg / gdb，可稍后再装' },
 };
@@ -2762,7 +2828,7 @@ function fillComponentList(list, comps) {
   if (!list) return;
   if (!comps.length) {
     list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
-      <span class="comp-name"><b>没有可用清单</b><i>检查网络，或用「导入离线包」</i></span></div>`;
+      <span class="comp-name"><b>暂无可用组件清单</b><i>请检查网络，或使用「导入离线包」</i></span></div>`;
     return;
   }
   list.innerHTML = comps.map(compRow).join('');
@@ -2778,14 +2844,27 @@ async function renderComponents() {
   const list = $('#compList');
   if (!list) return;
   let comps = [];
+  let why = '';
   try {
     comps = (await api.ComponentsStatus()) || [];
   } catch (err) {
-    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
-      <span class="comp-name"><b>拿不到组件清单</b><i>${esc(err.message || String(err))}</i></span></div>`;
-    return;
+    why = err.message || String(err);
+  }
+  // 清单为空时读取 Go 侧记录的失败原因（三级降级全部失败时才有值），
+  // 以便区分「无网络」与「内置快照异常」。
+  if (!comps.length && !why) {
+    try { why = await api.ComponentsError(); } catch (_) { /* 早期版本没有这个接口 */ }
   }
   compCache = comps;
+  if (!comps.length) {
+    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
+      <span class="comp-name"><b>获取组件清单失败</b><i>${esc(why || '请检查网络，或使用「导入离线包」')}</i></span>
+      <button class="btn sm ghost" data-retry="1" type="button">重试</button></div>`;
+    const retry = list.querySelector('button[data-retry]');
+    if (retry) retry.addEventListener('click', () => renderComponents());
+    syncComponentsNext();
+    return;
+  }
   fillComponentList(list, comps);
   syncComponentsNext();
 }
@@ -2802,12 +2881,14 @@ async function renderSettingsComponents() {
     if (el) el.textContent = behind ? `${behind} 项待安装` : '全部就绪';
   } catch (err) {
     list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
-      <span class="comp-name"><b>拿不到组件清单</b><i>${esc(err.message || String(err))}</i></span></div>`;
+      <span class="comp-name"><b>获取组件清单失败</b><i>${esc(err.message || String(err))}</i></span></div>`;
   }
 }
 
 function syncComponentsNext() {
-  const ready = compCache.filter((c) => c.required !== false)
+  // 空列表不视为就绪：compCache 为空时 every() 返回 true，
+  // 会与「组件清单为空」的提示同时出现。
+  const ready = compCache.length > 0 && compCache.filter((c) => c.required !== false)
     .every((c) => c.state === 'ok');
   const next = $('#setupNext');
   if (next) {
@@ -2816,14 +2897,19 @@ function syncComponentsNext() {
   }
   const hint = $('#compHint');
   if (hint) {
-    hint.textContent = ready
-      ? '必需组件已就绪。首次进入沙箱要把镜像写进虚拟机磁盘，约 1 分钟，之后秒开。'
-      : '运行时与虚拟机体必须先就绪才能启动沙箱；工具链镜像可以稍后再下。';
+    if (!compCache.length) {
+      hint.textContent = '未获取到组件清单：请先点击「重试」，离线环境可使用离线包导入。';
+    } else {
+      hint.textContent = ready
+        ? '必需组件已就绪。首次进入沙箱需将镜像写入虚拟机磁盘（约 1 分钟），后续启动无需重复解包。'
+        : '运行时与虚拟机体就绪后方可启动沙箱；工具链镜像可稍后下载。';
+    }
   }
 }
 
 // 本地导入：网络差或没网时，从 U 盘/网盘拿到的包直接装
 async function importComponent(id) {
+  if (importBusy) return; // 一次只导一个：连点不再排成一串 500MB 的活
   const row = document.querySelector(`.comp-row[data-id="${id}"]`);
   const btn = row ? row.querySelector('button[data-import]') : null;
   if (btn) { btn.disabled = true; btn.textContent = '选择文件…'; }
@@ -2833,6 +2919,15 @@ async function importComponent(id) {
   if (bar) bar.hidden = false;
   if (fill) { fill.style.width = '0%'; fill.style.background = 'var(--primary)'; }
   if (txt) { txt.style.color = ''; txt.textContent = '等待选择文件…'; }
+
+  // 以前这条路径完全不接进度：importBusy 一直是 false，Go 侧发来的
+  // pwnbox:import（镜像字节进度）被直接丢弃，粘贴 546MB 镜像时界面一个字都不动。
+  importBusy = true;
+  importStartAt = Date.now();
+  importLast = { pct: 0, read: 0, total: 0, done: false };
+  transferActive = false;
+  transferSpan = [85, 96];
+  const clock = setInterval(renderWizardImport, 1000);
 
   let note = '';
   try {
@@ -2844,6 +2939,11 @@ async function importComponent(id) {
     if (btn) { btn.disabled = false; btn.textContent = '重试'; }
     if (bar) bar.hidden = true;
     return;
+  } finally {
+    clearInterval(clock);
+    importBusy = false;
+    transferActive = false;
+    transferSpan = [0, 100];
   }
   if (btn) { btn.disabled = false; btn.textContent = '导入'; }
 
@@ -2920,7 +3020,7 @@ async function prepareOnlineInstall() {
   }
 }
 
-// 组件都齐了：先把本地服务拉起来，再进沙箱
+// 组件齐备后启动本地服务，再进入沙箱
 async function finishComponents() {
   const missing = compCache.filter((c) => c.required !== false && c.state !== 'ok');
   if (missing.length) {
@@ -2948,7 +3048,10 @@ async function finishComponents() {
   boot();
 }
 
-$('#setupSkip')?.addEventListener('click', async () => {
+// 关闭向导 = 「稍后再说」：X、ESC、底部按钮三条入口共用同一套逻辑，
+// 否则关闭后 boot() 又自动把向导弹回来，等于关不掉。
+async function skipWizard() {
+  if (wizard.busy) return; // 释放进行中不许收遮罩，避免丢失进度显示
   wizardSuppressed = true;
   $('#setupWizard').hidden = true;
   // 跳过安装就照常尝试启动，缺什么由启动失败面板与镜像页处理
@@ -2960,7 +3063,20 @@ $('#setupSkip')?.addEventListener('click', async () => {
   } catch (err) {
     showBootError(err);
   }
-});
+}
+
+$('#setupSkip')?.addEventListener('click', () => { skipWizard(); });
+$('#setupClose')?.addEventListener('click', () => { skipWizard(); });
+
+// ESC 关闭向导：只在遮罩可见时接管，终端里的 ESC 不受影响
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const layer = $('#setupWizard');
+  if (!layer || layer.hidden) return;
+  e.preventDefault();
+  e.stopPropagation();
+  skipWizard();
+}, true);
 
 // 设置页：卸载面板。
 // 数据目录只有一个来源：Windows 卸载注册表项里的记录（设置 → 应用 读的也是它）。
@@ -2986,15 +3102,15 @@ async function loadUninstallPlan() {
     setEffText('#unDataEff', '⚠ 目录里没有 pwnbox 标记，请核对');
     $('#unDataEff').dataset.ok = '0';
   } else {
-    setEffText('#unDataEff', '⚠ 没有记录，需要你指定');
+    setEffText('#unDataEff', '⚠ 未检测到记录，请手动指定');
     $('#unDataEff').dataset.ok = '0';
   }
   const lines = [`记录来源：${plan.source || '—'}`];
   if (plan.portable) {
-    lines.push('这台机器上没有卸载记录（便携运行）。数据目录要你自己选，或留空只删程序。');
+    lines.push('未检测到卸载记录（便携运行模式）。请手动选择数据目录，或留空以仅删除程序。');
   }
   if (plan.dataInsideInstall) {
-    lines.push('注意：数据目录在安装目录里面 —— 只删程序也会把数据一起带走。');
+    lines.push('注意：数据目录位于安装目录内，删除安装目录将一并删除数据。');
   }
   lines.push('确认后本应用会退出，由卸载程序完成清理；数据目录留空表示保留数据。');
   $('#unFoot').textContent = lines.join('\n');

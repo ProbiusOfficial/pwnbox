@@ -107,3 +107,34 @@ func mustWrite(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+// 默认安装位置是 <用户目录>\.helloctf\pwnbox，数据恒为 <安装位置>\data。
+func TestDefaultInstallAndDataDirs(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		t.Skip("取不到用户目录")
+	}
+	wantInstall := filepath.Join(home, ".helloctf", "pwnbox")
+	if got := defaultInstallDir(); !samePath(got, wantInstall) {
+		t.Fatalf("默认安装位置应为 %s，得到 %s", wantInstall, got)
+	}
+	if got, want := defaultDataDir(), filepath.Join(wantInstall, "data"); !samePath(got, want) {
+		t.Fatalf("默认数据目录应为 %s，得到 %s", want, got)
+	}
+}
+
+// 数据目录始终跟随安装位置：只选一次安装位置，数据就是 <该位置>\data。
+func TestDerivedDataDirAlwaysFollows(t *testing.T) {
+	for _, dir := range []string{`C:\pwnbox`, `D:	ools\pwnbox`, filepath.Join(os.TempDir(), "pwnbox")} {
+		if got, want := derivedDataDir(dir), filepath.Join(dir, "data"); !samePath(got, want) {
+			t.Fatalf("%s 的数据目录应为 %s，得到 %s", dir, want, got)
+		}
+	}
+	// 结尾反斜杠不该变成 <dir>\data
+	if got, want := derivedDataDir(`C:\pwnbox\`), filepath.Join(`C:\pwnbox`, "data"); !samePath(got, want) {
+		t.Fatalf("带结尾分隔符应归一化，得到 %s（期望 %s）", got, want)
+	}
+	if got := derivedDataDir(""); got != "" {
+		t.Fatalf("空安装位置应返回空，得到 %q", got)
+	}
+}
