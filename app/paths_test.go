@@ -52,6 +52,20 @@ func TestKernelTagDrivesAssets(t *testing.T) {
 	}
 }
 
+func TestKernelPathInMatchesArchSuffix(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "kernels", "current"), "6.12-lts")
+	mustWrite(t, filepath.Join(dir, "kernels", "vmlinuz-6.12-lts.info"), "6.12.121-r0")
+	if got := kernelPathIn(dir); got != "" {
+		t.Fatalf("只有 .info 文件时不应命中内核，实际 %q", got)
+	}
+	want := filepath.Join(dir, "kernels", "vmlinuz-6.12-lts-amd64")
+	mustWrite(t, want, "kernel")
+	if got := kernelPathIn(dir); got != want {
+		t.Fatalf("kernelPathIn() = %q, want %q", got, want)
+	}
+}
+
 // 镜像 manifest 按通配找，换 tag 不再误判「未导入」。
 func TestImageManifestGlob(t *testing.T) {
 	dir := t.TempDir()
