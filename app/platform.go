@@ -1,5 +1,11 @@
 package main
 
+// 平台原语：文件名、QEMU 发现、系统集成。
+//
+// 约定：**平台差异只在这里出现**。其它文件不写 runtime.GOOS 分支，也不写死 .exe。
+// 历史教训：pwnbox.exe / runtime_windows_amd64.exe / C:\Program Files\qemu 曾经散落在
+// 五六个文件里，加一个平台就要全局搜一遍。现在统一收口到这几个函数。
+
 import (
 	"os"
 	"os/exec"
@@ -7,6 +13,15 @@ import (
 	"runtime"
 	"strings"
 )
+
+// ---------- 可执行文件名 ----------
+
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
 
 // appExeName 返回主程序文件名：Windows 需要 .exe，macOS/Linux 不带扩展名。
 func appExeName() string { return "pwnbox" + exeSuffix() }
@@ -30,8 +45,54 @@ func appBundlePath() string {
 	return ""
 }
 
-// defaultInstallDir 见 app.go：macOS 的 .app 分支在那里接管，
-// 这里不再重复定义（曾与 app.go 的同名函数冲突）。
+// ---------- QEMU ----------
+
+// qemuBinaryName 返回本机该用的 qemu-system-* 文件名。宿主是 arm64 时装的是 aarch64 版，
+// 但客户机仍可以是 amd64（TCG 模拟），两者是不同维度，别混。
+func qemuBinaryName() string {
+	if runtime.GOARCH == "arm64" {
+		return "qemu-system-aarch64" + exeSuffix()
+	}
+	return "qemu-system-x86_64" + exeSuffix()
+}
+
+func qemuExecutableNames() []string {
+	return []string{"qemu-system-x86_64" + exeSuffix(), "qemu-system-aarch64" + exeSuffix()}
+}
+
+func qemuExecutableGlob() string { return "qemu-system-*" + exeSuffix() }
+
+// systemQEMUDirs 是「系统装了 QEMU」时可能出现的位置。
+func systemQEMUDirs() []string {
+	switch runtime.GOOS {
+	case "windows":
+		var dirs []string
+		if v := strings.TrimSpace(os.Getenv("ProgramFiles")); v != "" {
+			dirs = append(dirs, filepath.Join(v, "qemu"))
+		}
+		if v := strings.TrimSpace(os.Getenv("ProgramFiles(x86)")); v != "" {
+			dirs = append(dirs, filepath.Join(v, "qemu"))
+		}
+		if v := strings.TrimSpace(os.Getenv("LocalAppData")); v != "" {
+			dirs = append(dirs, filepath.Join(v, "Programs", "qemu"))
+		}
+		return dirs
+	case "darwin":
+		return []string{"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"}
+	default:
+		return []string{"/usr/local/bin", "/usr/bin", "/bin"}
+	}
+}
+
+// ---------- 路径与系统集成 ----------
+
+// samePath 判断两个路径是否指向同一位置。Windows 忽略大小写，Unix 不忽略。
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
 
 // openInFileManager 用系统文件管理器打开目录。
 func openInFileManager(dir string) error {

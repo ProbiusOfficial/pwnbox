@@ -208,9 +208,8 @@ func refreshRegistrationIfInstalled() {
 	syncInstallRegistration(cur, data)
 }
 
-// ---------- 卸载计划（给界面看） ----------
+// ---------- 卸载计划（结构定义见 uninstall_plan.go） ----------
 
-// UninstallPlan 是卸载面板的数据：要删哪两个目录、数据目录是从哪来的。
 // looksLikePwnboxData 判断目录是否确实是 pwnbox 的数据目录。
 // 两个证据任选其一：归属标记、initramfs 目录。删目录前的最后一道闸。
 func looksLikePwnboxData(dir string) bool {
@@ -336,9 +335,6 @@ func (a *App) RunUninstaller(dataDir string) error {
 	}()
 	return nil
 }
-
-// AppVersion 供设置页显示，与卸载项里的版本号同源。
-func (a *App) AppVersion() string { return appVersion }
 
 // ---------- 命令行入口 ----------
 //

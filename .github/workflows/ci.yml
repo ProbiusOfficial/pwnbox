@@ -37,6 +37,32 @@ jobs:
           $env:CGO_ENABLED = "0"
           go build -ldflags="-s -w" -trimpath -o runtime_windows_amd64.exe ./cmd/runtime
 
+  app-linux:
+    name: App (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+
+      - name: Vet and test app
+        working-directory: app
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Install WebKitGTK deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Build app (Linux)
+        working-directory: app
+        run: go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o /dev/null .
+
   runtime-linux:
     name: Guest Agent & Runtime Vet (Linux)
     runs-on: ubuntu-latest
@@ -54,9 +80,11 @@ jobs:
         working-directory: runtime/guest-agent
         run: go test -v ./...
 
-      - name: Vet runtime
+      - name: Vet and build runtime
         working-directory: runtime
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go build -ldflags="-s -w" -trimpath -o /dev/null ./cmd/runtime
 
   scripts-validate:
     name: Scripts & Manifest Snapshot

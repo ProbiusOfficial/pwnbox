@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -417,13 +416,19 @@ func kernelPathIn(dataDir string) string {
 	tag := kernelTagIn(dataDir)
 	dir := filepath.Join(dataDir, "kernels")
 	if tag != "" {
-		p := filepath.Join(dir, "vmlinuz-"+tag)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+		for _, name := range []string{"vmlinuz-" + tag, "vmlinuz-" + tag + "-amd64", "vmlinuz-" + tag + "-arm64"} {
+			p := filepath.Join(dir, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
 		}
 	}
 	if matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*")); len(matches) > 0 {
-		return matches[0]
+		for _, m := range matches {
+			if !strings.HasSuffix(m, ".info") {
+				return m
+			}
+		}
 	}
 	return ""
 }
@@ -516,20 +521,21 @@ func qemuSearchDirs(exe string) []string {
 		add(filepath.Join(dir, "qemu", "bin"))
 		add(filepath.Join(dir, "qemu"))
 	}
-	// 系统安装的 QEMU（macOS 最常见的是 Homebrew / MacPorts）
-	switch runtime.GOOS {
-	case "darwin":
-		add("/opt/homebrew/bin")
-		add("/usr/local/bin")
-		add("/opt/local/bin")
-	case "linux":
-		add("/usr/local/bin")
-		add("/usr/bin")
+	for _, d := range systemQEMUDirs() {
+		add(d)
 	}
-	add(filepath.Join(os.Getenv("ProgramFiles"), "qemu"))
-	add(filepath.Join(os.Getenv("ProgramFiles(x86)"), "qemu"))
-	add(filepath.Join(os.Getenv("LocalAppData"), "Programs", "qemu"))
 	return out
+}
+
+func findQEMUBinary(exe string) string {
+	qemuName := qemuBinaryName()
+	for _, dir := range qemuSearchDirs(exe) {
+		p := filepath.Join(dir, qemuName)
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
 }
 
 // ---------- 路径合法性 ----------

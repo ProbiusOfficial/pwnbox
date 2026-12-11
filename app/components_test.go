@@ -99,7 +99,7 @@ func TestApplyUpdateDelta(t *testing.T) {
 	m := ManifestV3{
 		Schema: 3,
 		App: ManifestApp{
-			Version: "9.9.9", Asset: "pwnbox.exe",
+			Version: "9.9.9", Asset: appExeName(),
 			Size: int64(len(newExe)), Sha256: sum(newExe),
 			Patches: []ManifestPatch{{From: appVersion, Asset: "delta.bsdiff",
 				Size: int64(len(patch)), Sha256: sum(patch)}},
@@ -142,15 +142,15 @@ func TestApplyUpdateFallsBackToFullExe(t *testing.T) {
 	m := ManifestV3{
 		Schema: 3,
 		App: ManifestApp{
-			Version: "9.9.9", Asset: "pwnbox.exe",
+			Version: "9.9.9", Asset: appExeName(),
 			Size: int64(len(newExe)), Sha256: sum(newExe),
 			Patches: []ManifestPatch{{From: appVersion, Asset: "bad.bsdiff",
 				Size: 5, Sha256: sum([]byte("bad!!"))}},
 		},
 	}
 	srv := newReleaseServer(t, m, map[string][]byte{
-		"bad.bsdiff": []byte("bad!!"),
-		"pwnbox.exe": newExe,
+		"bad.bsdiff":    []byte("bad!!"),
+		appExeName(): newExe,
 	})
 	defer srv.Close()
 	t.Setenv("PWNBOX_UPDATE_URL", srv.URL+"/manifest.json")

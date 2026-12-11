@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -264,12 +265,24 @@ func componentBaseDir(target string) string {
 	return data
 }
 
+// isWindowsOnlyAsset 判断资产是不是 Windows 专用。
+//
+// 这是过渡判据：清单还没有平台字段之前，只能按命名约定挡一下。等 manifest schema 4
+// 落地后改为读 components[].platforms（见 docs/release-multiplatform-plan.md）。
+func isWindowsOnlyAsset(asset string) bool {
+	lower := strings.ToLower(strings.TrimSpace(asset))
+	return strings.Contains(lower, "win64") || strings.Contains(lower, "win32") || strings.HasSuffix(lower, ".exe")
+}
+
 // checkComponentFiles 检查组件文件是否齐备。
 //
 // 判定「装没装」只看文件在不在；尺寸/哈希不同记为 diff（仅用于提示），不据此判成未安装。
 // 之前的实现把字节数当判据，结果 runtime 在另一台机器/另一版 Go 上重编（或加不加 UPX）
 // 就被报「大小不符」——哪怕组件版本号根本没变、协议完全一致。是否对版由版本号
 // （components.json 与清单）表达，字节相等只用于保证「下载来的就是发布的那份」。
+//
+// 非 Windows 平台不随包分发 runtime / qemu：改用「本机能不能找到可用实例」判定
+// （系统包管理器装的 QEMU、本地编译的 runtime），而不是去核对 Windows 资产的文件清单。
 func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why string) {
 	base := componentBaseDir(comp.Target)
 	if comp.ID == "image" {
@@ -279,6 +292,26 @@ func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why strin
 			return true, false, ""
 		}
 		return false, false, "镜像未导入"
+	}
+	if goruntime.GOOS != "windows" {
+		switch comp.ID {
+		case "runtime":
+			if _, err := runtimePath(); err == nil {
+				return true, false, ""
+			}
+			return false, false, "未找到 " + runtimeFileName()
+		case "qemu":
+			exe, _ := os.Executable()
+			if findQEMUBinary(exe) != "" {
+				return true, false, ""
+			}
+			return false, false, "未找到 " + qemuBinaryName() + "（请用系统包管理器安装 QEMU）"
+		case "kernel":
+			if note := assetProblem(base); note != "" {
+				return false, false, note
+			}
+			return true, false, ""
+		}
 	}
 	for _, f := range comp.Files {
 		p := safeJoin(base, f.Path)
@@ -421,6 +454,16 @@ func (a *App) FetchComponent(id string) error {
 	comp := m.component(id)
 	if comp == nil {
 		return fmt.Errorf("清单里没有组件 %s", id)
+	}
+	if goruntime.GOOS != "windows" && isWindowsOnlyAsset(comp.Asset) {
+		switch id {
+		case "runtime":
+			return fmt.Errorf("当前发布包仅提供 Windows 运行时，Linux 请从源码编译 %s", runtimeFileName())
+		case "qemu":
+			return errors.New("当前发布包仅提供 Windows QEMU，Linux 请通过系统包管理器安装 QEMU")
+		default:
+			return fmt.Errorf("组件 %s 仅提供 Windows 安装包", id)
+		}
 	}
 	if offlineMode() {
 		return errOffline
@@ -653,8 +696,12 @@ func moveFile(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
+	mode := os.FileMode(0o644)
+	if st, serr := os.Stat(src); serr == nil {
+		mode = st.Mode().Perm()
+	}
 	// 跨卷 rename 会失败，退回复制
-	if err := copyFile(src, dst, 0o644); err != nil {
+	if err := copyFile(src, dst, mode); err != nil {
 		return err
 	}
 	return os.Remove(src)

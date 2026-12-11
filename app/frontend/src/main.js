@@ -1978,6 +1978,12 @@ async function checkUpdate(quiet) {
 
 $('#updCheck').addEventListener('click', () => checkUpdate(false));
 
+function joinHostPath(base, ...parts) {
+  const b = String(base || '').replace(/[\\/]+$/, '');
+  const sep = b.includes('\\') && !b.startsWith('/') ? '\\' : '/';
+  return [b, ...parts].filter(Boolean).join(sep);
+}
+
 $('#exportComp')?.addEventListener('click', async () => {
   const btn = $('#exportComp');
   if (btn.disabled) return;
@@ -1986,7 +1992,7 @@ $('#exportComp')?.addEventListener('click', async () => {
   try {
     const dir = (await api.DataDir()) || '';
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const dst = `${dir}\\export\\pwnbox-components-${stamp}.zip`;
+    const dst = joinHostPath(dir, 'export', `pwnbox-components-${stamp}.zip`);
     await api.ExportComponents(dst);
     toast('离线包已导出：' + dst, 'ok');
   } catch (err) {
@@ -2590,9 +2596,7 @@ function wizShow(step) {
 // 默认安装位置由后端给出（~/.helloctf\pwnbox），故默认数据目录为 ...\pwnbox\data；
 // 已有配置时沿用原值，避免重装改变位置。
 function derivedDataDir(installDir) {
-  if (!installDir) return '';
-  const sep = installDir.includes('\\') ? '\\' : '/';
-  return installDir.replace(/[\\/]+$/, '') + sep + 'data';
+  return installDir ? joinHostPath(installDir, 'data') : '';
 }
 
 async function openWizard(st) {

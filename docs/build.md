@@ -1,15 +1,15 @@
 # 从源码构建
 
-只做 Windows 版本，其他平台原理相同（`runtime` 是跨平台的）。
+官方分发包与安装器面向 Windows，Linux 可直接从源码构建 `runtime` 与 `app`（macOS 同理，`runtime` 本身跨平台）。
 
 ## 依赖
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
 | Go | 1.25+ | runtime 与 app 都需要 |
-| Wails CLI | v2 | `go install github.com/wailsapp/wails/v2/cmd/wails@latest` |
-| WebView2 | 系统自带 | Windows 10/11 默认有 |
-| QEMU | 10.x | 开发时可装系统版；分发时用便携版 |
+| Wails CLI | v2 | `go install github.com/wailsapp/wails/v2/cmd/wails@latest`（Linux 也可直接 `go build`） |
+| WebView2 / WebKit2GTK | 系统自带 / 4.1 | Windows 10/11 默认有；Linux 需 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`（Arch 为 `gtk3` + `webkit2gtk-4.1`） |
+| QEMU | 10.x | 开发时可装系统版（Linux 推荐启用 KVM）；分发时用便携版 |
 | Python | 3.9+ | 只有 `scripts/build-pwn-image.py` 用 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包，没有构建步骤。
@@ -21,6 +21,9 @@ python scripts/build.py runtime      # → out/stage/runtime_windows_amd64.exe
 # 等价手写：
 # cd runtime && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath \
 #   -o ../out/stage/runtime_windows_amd64.exe ./cmd/runtime
+
+# Linux（按本机架构直接编，复用仓库内预编译的 guest_agent_*.zst）：
+cd runtime && go build -ldflags="-s -w" -trimpath -o runtime_linux_amd64 ./cmd/runtime
 ```
 
 `embed/guest_agent_linux_{amd64,arm64}.zst` 是预编译的虚拟机内代理，已经提交在仓库里，
@@ -39,16 +42,26 @@ python scripts/build.py app --version 0.1.1     # → out/stage/pwnbox.exe
 # 等价手写：
 # cd app && wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.1.1"
 # cp build/bin/pwnbox.exe ../out/stage/
+
+# Linux（WebKit2GTK 4.1）：
+cd app && wails build -clean -s -tags webkit2_41 -o pwnbox -ldflags "-X main.appVersion=0.1.1"
+# 不装 wails CLI 时：
+cd app && go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.1.1" -o build/bin/pwnbox .
+
+# macOS：见 docs/build-macos.md（或 scripts/build-macos.sh）
 ```
 
 版本号**必须**从命令行注入 `-ldflags "-X main.appVersion=<ver>"`。源码里的默认值是
 `0.1.0-dev`，带 `-dev` 后缀的构建会被更新检查判定为开发版，不要用它发版。
 
-`-s` 跳过前端构建（前端没有构建流程）。**必须用 `wails build`**，
-直接 `go build` 出来的二进制启动会弹
+`-s` 跳过前端构建（前端没有构建流程）。**Windows / 无标签 `go build` 必须用 `wails build` 或显式传 `-tags "desktop,production"`**，
+否则直接 `go build` 出来的二进制启动会弹
 `Wails applications will not build without the correct build tags`。
 
 wails 产物在 `app/build/bin/pwnbox.exe`，脚本会复制到 `out/stage/` 并删掉源码树里的旧副本。
+Linux 下产物为 `app/build/bin/pwnbox`（暂不提供 Linux 离线安装器与提权自更新）；
+Linux 首启向导会自动识别本机 `runtime` 与系统 QEMU，可直接在线下载跨平台的启动内核与工具链镜像。
+macOS 为 `.app`（runtime 与主程序一起签名，更新走整包替换），细节见 docs/build-macos.md。
 
 ## 3. 构建 initramfs
 

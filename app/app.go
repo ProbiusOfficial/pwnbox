@@ -1597,14 +1597,9 @@ func (a *App) EnvStatus() EnvStatus {
 	}
 
 	// QEMU：与 runtime 侧完全一致的搜索顺序（pkg/paths），不再另写一套候选。
-	qemuName := "qemu-system-x86_64"
-	for _, dir := range qemuSearchDirs(exe) {
-		p := filepath.Join(dir, qemuName+".exe")
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			st.QemuOK = true
-			st.QemuPath = p
-			break
-		}
+	if p := findQEMUBinary(exe); p != "" {
+		st.QemuOK = true
+		st.QemuPath = p
 	}
 
 	// 启动资产：initramfs 与内核，缺少任一则虚拟机无法启动。
@@ -1846,7 +1841,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	// 6) 若安装到别处，把自身复制过去，下次从新位置启动
 	if needRestart {
 		if err := copyFileProgress(exe, destExe, "exe", &done, emit); err != nil {
-			return fmt.Errorf("释放 pwnbox.exe 失败: %w", err)
+			return fmt.Errorf("释放 %s 失败: %w", appExeName(), err)
 		}
 	}
 	emit("exe", done)
@@ -2147,7 +2142,7 @@ func readPref(name string) (string, error) {
 	if err == nil {
 		return strings.TrimSpace(string(data)), nil
 	}
-	if legacy := legacyPrefPath(name); legacy != "" && !strings.EqualFold(legacy, prefPath(name)) {
+	if legacy := legacyPrefPath(name); legacy != "" && !samePath(legacy, prefPath(name)) {
 		if b, e2 := os.ReadFile(legacy); e2 == nil {
 			return strings.TrimSpace(string(b)), nil
 		}
@@ -2308,10 +2303,6 @@ func writeFrame(w io.Writer, frameType byte, payload []byte) error {
 
 // ---------- 安装用文件操作小工具 ----------
 
-func samePath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-}
-
 func fileSize(p string) int64 {
 	if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 		return fi.Size()
@@ -2366,10 +2357,14 @@ func copyFileProgress(src, dst, phase string, done *int64, emit func(string, int
 		return err
 	}
 	defer in.Close()
+	mode := os.FileMode(0o644)
+	if st, serr := in.Stat(); serr == nil {
+		mode = st.Mode().Perm()
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
