@@ -58,7 +58,7 @@ jobs:
           cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12.16"
+          python-version: "3.12.10"
       - name: Resolve version and source epoch
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -107,7 +107,7 @@ jobs:
           cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12.16"
+          python-version: "3.12.10"
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -177,7 +177,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12.16"
+          python-version: "3.12.10"
 
       - name: Install pinned build dependencies
         run: |
