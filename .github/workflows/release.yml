@@ -150,8 +150,8 @@ jobs:
           Get-ChildItem "dist\pwnbox-sandbox\assets" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
 
           # 失败时把错误尾行写进 ::error:: 注解：无需登录也能从公开 annotations API 看到原因。
-          function Invoke-Py([string[]]$Args, [string]$Label) {
-            $out = & python @Args 2>&1
+          function Invoke-Py([string[]]$PyArgs, [string]$Label) {
+            $out = & python @PyArgs 2>&1
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Host $_ }
             if ($code -ne 0) {
@@ -187,8 +187,8 @@ jobs:
         run: |
           # 脚本会打印中文；失败时把最后几行塞进 ::error:: 注解，
           # 这样不登录、只看公开 annotations API 也能知道挂在哪。
-          function Invoke-Py([string[]]$Args, [string]$Label) {
-            $out = & python @Args 2>&1
+          function Invoke-Py([string[]]$PyArgs, [string]$Label) {
+            $out = & python @PyArgs 2>&1
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Host $_ }
             if ($code -ne 0) {
@@ -208,16 +208,17 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           # 每条 gh 命令都显式带 --repo，避免远端是 ssh 形式时 gh 猜仓库失败；
-          # 失败时把 gh 的 stderr 写进 ::error:: 注解（公开 API 可读，不必登录看日志）。
-          function Invoke-Gh([string[]]$Args, [string]$Label) {
-            $out = & gh @Args 2>&1
+          # 成功/失败都把结果写进 ::notice:: / ::error:: 注解（公开 API 可读，不必登录看日志）。
+          function Invoke-Gh([string[]]$GhArgs, [string]$Label) {
+            $out = & gh @GhArgs 2>&1
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Host $_ }
+            $tail = (($out | Select-Object -Last 4) -join " || ")
             if ($code -ne 0) {
-              $tail = (($out | Select-Object -Last 8) -join " || ")
               Write-Host "::error::$Label 失败（exit $code）：$tail"
               exit $code
             }
+            Write-Host "::notice::$Label exit=$code out=$tail"
             return $out
           }
 
@@ -234,7 +235,9 @@ jobs:
 
           $exists = $true
           $view = & gh release view $env:TAG --repo $env:GH_REPO 2>&1
-          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          $viewCode = $LASTEXITCODE
+          if ($viewCode -ne 0) { $exists = $false }
+          Write-Host "::notice::gh view exit=$viewCode exists=$exists assets=$($assetArgs.Count)"
 
           if (-not $exists) {
             Invoke-Gh (@("release", "create", $env:TAG, "--repo", $env:GH_REPO,
@@ -242,3 +245,20 @@ jobs:
           } else {
             Invoke-Gh (@("release", "upload", $env:TAG, "--repo", $env:GH_REPO, "--clobber") + $assetArgs) "gh release upload"
           }
+
+          # 收尾自证：真的读回一次，确认 release 存在且资产齐全。
+          # 上一轮「Publish 步骤 success 但页面上没有 release」就是缺了这一步：
+          # gh 的某个子命令静默返回 0，流程照样往下走，发布其实没发生。
+          $json = & gh release view $env:TAG --repo $env:GH_REPO --json tagName,isDraft,assets 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host ("::error::发布后校验失败：读不到 v$env:TAG 的 release → " + (($json | Select-Object -Last 6) -join " || "))
+            exit 1
+          }
+          Write-Host "::notice::$($json -join ' ')"
+          $info = $json | ConvertFrom-Json
+          $uploaded = @($info.assets)
+          if ($uploaded.Count -lt 8) {
+            Write-Host "::error::release $env:TAG 资产数只有 $($uploaded.Count)，应为 8 个"
+            exit 1
+          }
+          Write-Host "发布完成：$($uploaded.Count) 个资产，draft=$($info.isDraft)"
