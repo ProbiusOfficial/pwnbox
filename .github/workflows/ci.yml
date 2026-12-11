@@ -48,11 +48,13 @@ jobs:
           go-version-file: app/go.mod
           cache-dependency-path: app/go.sum
 
-      - name: Vet and test app
+      - name: Vet app (Linux)
         working-directory: app
-        run: |
-          go vet ./...
-          go test -v ./...
+        run: go vet ./...
+
+      - name: Test app (Linux)
+        working-directory: app
+        run: go test -v ./...
 
       - name: Install WebKitGTK deps
         run: |
@@ -74,11 +76,13 @@ jobs:
           go-version-file: app/go.mod
           cache-dependency-path: app/go.sum
 
-      - name: Vet and test app
+      - name: Vet app (macOS)
         working-directory: app
-        run: |
-          go vet ./...
-          go test -v ./...
+        run: go vet ./...
+
+      - name: Test app (macOS)
+        working-directory: app
+        run: go test -v ./...
 
       # Wails 的 darwin 后端需要 cgo（Objective-C 桥），macos runner 自带 CLT。
       - name: Build app (darwin/arm64)
