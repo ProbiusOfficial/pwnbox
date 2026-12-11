@@ -53,8 +53,22 @@ jobs:
         run: go vet ./...
 
       - name: Test app (Linux)
+        shell: bash
         working-directory: app
-        run: go test -v ./...
+        run: |
+          # 失败原因写进 ::error:: 注解：Annotations API 公开可读，不用登录翻日志。
+          set +e
+          out=$(go test -v ./... 2>&1)
+          code=$?
+          printf '%s
+' "$out"
+          if [ $code -ne 0 ]; then
+            tail=$(printf '%s
+' "$out" | grep -E "^(--- FAIL|FAIL|    )" | head -25 | tr '
+' ' ')
+            echo "::error::go test 失败（exit $code）：$tail"
+          fi
+          exit $code
 
       - name: Install WebKitGTK deps
         run: |
