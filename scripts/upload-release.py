@@ -31,20 +31,38 @@ REPO = "ProbiusOfficial/pwnbox"
 API = f"https://api.github.com/repos/{REPO}"
 
 # (本地路径, Release 里的资产名) —— 资产名不能改，客户端按固定规则拼 URL
-ASSETS = [
-    ("dist/components/manifest.json", "manifest.json"),
-    ("dist/pwnbox-sandbox/pwnbox.exe", "pwnbox.exe"),
-    ("dist/components/pwnbox-0.1.0-to-0.1.1.bsdiff", "pwnbox-0.1.0-to-0.1.1.bsdiff"),
-    ("dist/components/pwnbox-runtime-1.0.0-win64.zip", "pwnbox-runtime-1.0.0-win64.zip"),
-    ("dist/components/pwnbox-qemu-8.2.0-r1-win64.zip", "pwnbox-qemu-8.2.0-r1-win64.zip"),
-    ("dist/components/pwnbox-kernel-6.12-lts-r1.zip", "pwnbox-kernel-6.12-lts-r1.zip"),
-    ("dist/pwnbox-sandbox/assets/pwnbox-pwn-ubuntu24.oci.tar", "pwnbox-pwn-ubuntu24.oci.tar"),
-    ("dist/pwnbox-full-setup-0.1.1-win64.exe", "pwnbox-full-setup-0.1.1-win64.exe"),
-    ("dist/SHA256SUMS.txt", "SHA256SUMS.txt"),
-]
-OPTIONAL = [
-    ("dist/pwnbox-offline-0.1.1-win64.zip", "pwnbox-offline-0.1.1-win64.zip"),
-]
+def collect_assets(version):
+    manifest_path = os.path.join(ROOT, "dist", "components", "manifest.json")
+    if not os.path.isfile(manifest_path):
+        sys.exit("缺少 dist/components/manifest.json，请先运行 scripts/make-release.py")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        m = json.load(f)
+
+    assets = [
+        ("dist/components/manifest.json", "manifest.json"),
+        ("dist/pwnbox-sandbox/pwnbox.exe", "pwnbox.exe"),
+    ]
+    for p in m.get("app", {}).get("patches", []):
+        asset = p.get("asset", "")
+        if asset:
+            assets.append((f"dist/components/{asset}", asset))
+    for comp in m.get("components", []):
+        asset = comp.get("asset", "")
+        if not asset:
+            continue
+        if comp.get("kind") == "file":
+            assets.append((f"dist/pwnbox-sandbox/assets/{asset}", asset))
+        else:
+            assets.append((f"dist/components/{asset}", asset))
+
+    assets.extend([
+        (f"dist/pwnbox-full-setup-{version}-win64.exe", f"pwnbox-full-setup-{version}-win64.exe"),
+        ("dist/SHA256SUMS.txt", "SHA256SUMS.txt"),
+    ])
+    optional = [
+        (f"dist/pwnbox-offline-{version}-win64.zip", f"pwnbox-offline-{version}-win64.zip"),
+    ]
+    return assets, optional
 
 
 def human(n):
@@ -151,9 +169,10 @@ def main():
     ap.add_argument("--with-offline", action="store_true", help="顺带传 679MB 的离线整包")
     args = ap.parse_args()
 
-    todo = list(ASSETS)
+    assets, optional = collect_assets(args.version)
+    todo = list(assets)
     if args.with_offline:
-        todo += OPTIONAL
+        todo += optional
 
     missing = [p for p, _ in todo if not os.path.exists(os.path.join(ROOT, p))]
     if missing:

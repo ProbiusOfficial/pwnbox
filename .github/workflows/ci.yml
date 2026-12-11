@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  app-windows:
+    name: App & Runtime (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: |
+            app/go.sum
+            runtime/go.sum
+
+      - name: Test app
+        working-directory: app
+        run: go test -v ./...
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+
+      - name: Build app (Wails)
+        working-directory: app
+        run: wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.0.0-ci"
+
+      - name: Build runtime (Windows amd64)
+        working-directory: runtime
+        run: |
+          $env:CGO_ENABLED = "0"
+          go build -ldflags="-s -w" -trimpath -o runtime_windows_amd64.exe ./cmd/runtime
+
+  runtime-linux:
+    name: Guest Agent & Runtime Vet (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: runtime/go.mod
+          cache-dependency-path: |
+            runtime/go.sum
+            runtime/guest-agent/go.sum
+
+      - name: Test guest-agent
+        working-directory: runtime/guest-agent
+        run: go test -v ./...
+
+      - name: Vet runtime
+        working-directory: runtime
+        run: go vet ./...
+
+  scripts-validate:
+    name: Scripts & Manifest Snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check Python scripts
+        run: python -m py_compile scripts/*.py
+
+      - name: Validate components.json and manifest_snapshot.json
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("scripts/components.json", encoding="utf-8") as f:
+              versions = json.load(f)
+          with open("app/manifest_snapshot.json", encoding="utf-8") as f:
+              snap = json.load(f)
+
+          assert snap.get("schema") == 3, f"unexpected schema: {snap.get('schema')}"
+          comps = {c["id"]: c for c in snap.get("components", [])}
+          expected_ids = ["runtime", "qemu", "kernel", "image"]
+          assert list(comps.keys()) == expected_ids, f"unexpected components: {list(comps.keys())}"
+
+          for cid in expected_ids:
+              assert cid in versions and versions[cid], f"missing version for {cid} in components.json"
+              assert comps[cid]["version"] == versions[cid], (
+                  f"version mismatch for {cid}: components.json={versions[cid]} "
+                  f"vs manifest_snapshot.json={comps[cid]['version']}"
+              )
+          print("components.json and manifest_snapshot.json are in sync.")
+          PY
