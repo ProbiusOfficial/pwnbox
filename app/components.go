@@ -204,7 +204,9 @@ func componentBaseDir(target string) string {
 func localFilesPresent(comp *ManifestComponent) (bool, string) {
 	base := componentBaseDir(comp.Target)
 	if comp.ID == "image" {
-		if _, err := os.Stat(filepath.Join(base, "images", "manifests", "pwnbox", "pwn", "ubuntu24.json")); err == nil {
+		// 不再写死 pwnbox/pwn/ubuntu24.json：镜像 tag 升版本时那一行会让「已导入」变成「缺失」，
+		// 用户每次启动都被要求重新导入 545MB。
+		if p := imageManifestPathIn(base); p != "" {
 			return true, ""
 		}
 		return false, "镜像未导入"
@@ -564,15 +566,18 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 	if installDir == "" || dataDir == "" {
 		return errors.New("安装位置与数据目录都必须填写")
 	}
-	if err := os.MkdirAll(installDir, 0o755); err != nil {
-		return fmt.Errorf("创建安装目录失败: %w", err)
+	// 目录选择阶段的硬校验：逗号/不可写/空间不足，一律提前说清楚。
+	if err := validateSetupPaths(installDir, dataDir); err != nil {
+		return err
 	}
 	for _, sub := range []string{"initramfs", "kernels", "images", "run", "incoming"} {
 		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o755); err != nil {
 			return fmt.Errorf("创建数据目录失败: %w", err)
 		}
 	}
-	if err := saveSettings(appSettings{DataDir: dataDir}); err != nil {
+	// 只写目标安装目录（或用户配置目录），绝不写「当前 exe 所在目录」——
+	// 否则从下载目录运行时会在别人的文件夹里留下 pwnbox-settings.json。
+	if err := saveSettingsIn(installDir, appSettings{DataDir: dataDir, InstallDir: installDir}); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
 
@@ -585,8 +590,6 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 		if err := copyFile(exe, destExe, 0o755); err != nil {
 			return fmt.Errorf("复制主程序到安装目录失败: %w", err)
 		}
-		buf, _ := json.MarshalIndent(appSettings{DataDir: dataDir}, "", "  ")
-		_ = os.WriteFile(filepath.Join(installDir, "pwnbox-settings.json"), buf, 0o644)
 	}
 	_ = registerInstall(installDir, dataDir)
 	return nil

@@ -1,0 +1,553 @@
+package main
+
+// 这个文件是 app 侧「路径 / 端口的唯一真源」。
+//
+// 背景（2026-05 那次排查）：配置写在一处、读在另一处；安装时把 settings 写进了下载目录；
+// ~/.helloctf 作为静默兜底抢端口；自更新在 Program Files 里必然失败 —— 这些都不是
+// 「某个函数写错了」，而是同一份契约被复制成了好几份。下面把契约收敛成几个单点：
+//
+//	appSettings            所有可覆盖项集中在一个结构里（全部可选，留空走默认推导）
+//	settingsCandidates()   loadSettings / saveSettings 共用同一套探测列表
+//	BuildRuntimeEnv()      app → runtime 子进程环境的唯一构造器
+//	daemonAddress()        daemon 端口从「常量」变成「可落盘、可探测的事实」
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// defaultDaemonAddr 只是首选端口；实际地址由 daemonAddress() 解析。
+	defaultDaemonAddr = "127.0.0.1:19735"
+	defaultRawAddr    = "127.0.0.1:9222"
+)
+
+// appSettings 是全部可覆盖的安装/运行参数。
+// 以前只有 DataDir，于是每加一个自定义路径都要在调用点手拼环境变量；现在统一放这里，
+// 由 BuildRuntimeEnv() 一次注入，漏传不会再发生。
+type appSettings struct {
+	DataDir     string `json:"dataDir,omitempty"`
+	InstallDir  string `json:"installDir,omitempty"`
+	RuntimePath string `json:"runtimePath,omitempty"` // 覆盖 runtime 可执行文件
+	QemuDir     string `json:"qemuDir,omitempty"`     // 覆盖 QEMU 目录
+	QemuBios    string `json:"qemuBios,omitempty"`    // 覆盖 -L 固件目录
+	ProxyBind   string `json:"proxyBind,omitempty"`   // 覆盖端口代理绑定地址
+	DaemonAddr  string `json:"daemonAddr,omitempty"`  // 覆盖 daemon 监听地址
+	RawAddr     string `json:"rawAddr,omitempty"`     // 覆盖 RAW 控制端点地址
+}
+
+// ---------- 配置文件定位 ----------
+
+// portableSettingsPath 是「便携模式」的配置文件：跟 exe 同目录，U 盘拷走即生效。
+func portableSettingsPath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "pwnbox-settings.json")
+	}
+	return ""
+}
+
+// userSettingsPath 是「常规安装」的配置文件：装在 Program Files 这类只读目录时用它。
+func userSettingsPath() string {
+	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+		return filepath.Join(dir, "pwnbox", "settings.json")
+	}
+	return ""
+}
+
+// settingsCandidates 返回读取顺序：便携优先，其次用户配置目录。
+// loadSettings / saveSettings 必须共用它 —— 读写分裂就是「装在 Program Files 后配置丢失」的根因。
+func settingsCandidates() []string {
+	out := make([]string, 0, 2)
+	if p := portableSettingsPath(); p != "" {
+		out = append(out, p)
+	}
+	if p := userSettingsPath(); p != "" {
+		out = append(out, p)
+	}
+	return out
+}
+
+// dirWritable 通过「建一个临时文件再删掉」判断目录可写，比看权限位可靠（受 UAC 虚拟化影响）。
+func dirWritable(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".pwnbox-write-test-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+// loadSettings 按 settingsCandidates 读配置。
+//
+// 两个位置都可能存在（例如管理员预置了便携配置、用户又在 %AppData% 里改过），
+// 取 mtime 最新的那份，让「最后写的赢」——这样即使某一侧不可写，也不会永远读到旧值。
+func loadSettings() appSettings {
+	var best appSettings
+	var bestAt time.Time
+	found := false
+	for _, path := range settingsCandidates() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var s appSettings
+		if err := json.Unmarshal(data, &s); err != nil {
+			continue
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if !found || st.ModTime().After(bestAt) {
+			best, bestAt, found = s, st.ModTime(), true
+		}
+	}
+	return best
+}
+
+// saveSettings 写到「读取时会先命中的那个位置」，保证读写同一份：
+//  1. 已存在便携配置 → 继续写便携（失败再退用户目录）
+//  2. 已存在用户配置 → 继续写用户配置（手工装的 Program Files 场景）
+//  3. 都不存在 → exe 目录可写就唱便携，否则用户目录
+func saveSettings(s appSettings) error {
+	portable := portableSettingsPath()
+	user := userSettingsPath()
+	targets := []string{}
+	if portable != "" {
+		if _, err := os.Stat(portable); err == nil {
+			targets = append(targets, portable)
+		}
+	}
+	if user != "" {
+		if _, err := os.Stat(user); err == nil {
+			targets = append(targets, user)
+		}
+	}
+	if len(targets) == 0 {
+		if portable != "" && dirWritable(filepath.Dir(portable)) {
+			targets = append(targets, portable)
+		} else if user != "" {
+			targets = append(targets, user)
+		} else if portable != "" {
+			targets = append(targets, portable)
+		}
+	} else {
+		// 便携优先命中，另一个作为写失败时的兜底
+		if portable != "" && !containsPath(targets, portable) {
+			targets = append(targets, portable)
+		}
+		if user != "" && !containsPath(targets, user) {
+			targets = append(targets, user)
+		}
+	}
+	var firstErr error
+	for _, path := range targets {
+		if err := writeSettingsFile(path, s); err == nil {
+			return nil
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// saveSettingsIn 把配置写到指定目录（安装向导用）。
+// 只认目标安装目录 —— 绝不再往「当前正在运行的 exe 所在目录」写，
+// 那正是从 Downloads 运行时污染下载目录的原因。
+func saveSettingsIn(dir string, s appSettings) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("安装目录为空")
+	}
+	if dirWritable(dir) {
+		if err := writeSettingsFile(filepath.Join(dir, "pwnbox-settings.json"), s); err == nil {
+			return nil
+		}
+	}
+	if p := userSettingsPath(); p != "" {
+		return writeSettingsFile(p, s)
+	}
+	return fmt.Errorf("安装目录与用户配置目录都不可写：%s", dir)
+}
+
+func writeSettingsFile(path string, s appSettings) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	buf, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf, 0o644)
+}
+
+func containsPath(list []string, p string) bool {
+	for _, v := range list {
+		if samePath(v, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- app → runtime 环境契约 ----------
+
+// BuildRuntimeEnv 是 app 调 runtime 时唯一的环境构造器。
+// startDaemonProcess / releaseSandbox / InstallTo 全部走它，杜绝「改了一处漏两处」。
+func BuildRuntimeEnv() []string {
+	s := loadSettings()
+	env := append([]string{}, os.Environ()...)
+	env = append(env,
+		"PWNBOX_HOME="+currentDataDir(),
+		"PWNBOX_ADDR="+daemonAddress(),
+	)
+	if v := strings.TrimSpace(s.RuntimePath); v != "" {
+		env = append(env, "PWNBOX_RUNTIME="+v)
+	}
+	if v := strings.TrimSpace(s.QemuDir); v != "" {
+		env = append(env, "PWNBOX_QEMU_DIR="+v)
+	}
+	if v := strings.TrimSpace(s.QemuBios); v != "" {
+		env = append(env, "PWNBOX_QEMU_BIOS="+v)
+	}
+	if v := strings.TrimSpace(s.ProxyBind); v != "" {
+		env = append(env, "PWNBOX_PROXY_BIND="+v)
+	}
+	return env
+}
+
+// runtimeEnvFor 在 BuildRuntimeEnv 之上覆盖若干变量（安装到新目录、启动新实例时用）。
+func runtimeEnvFor(overrides map[string]string) []string {
+	env := BuildRuntimeEnv()
+	for k, v := range overrides {
+		env = setEnv(env, k, v)
+	}
+	return env
+}
+
+// RuntimeEnv 供设置页/自检展示当前真正会传给 runtime 的环境。
+func (a *App) RuntimeEnv() map[string]string {
+	return map[string]string{
+		"PWNBOX_HOME": currentDataDir(),
+		"PWNBOX_ADDR": daemonAddress(),
+	}
+}
+
+func setEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + value
+			return env
+		}
+	}
+	return append(env, prefix+value)
+}
+
+// ---------- daemon / RAW 地址 ----------
+
+// daemonAddrFile 记录当前数据目录里 daemon 实际监听的地址。
+// 以前端口写死 127.0.0.1:19735，两份安装/便携版会互相串台或静默卡死。
+func daemonAddrFile() string {
+	return filepath.Join(currentDataDir(), "run", "daemon.addr")
+}
+
+func readDaemonAddrFile() string {
+	data, err := os.ReadFile(daemonAddrFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func persistDaemonAddr(addr string) {
+	if strings.TrimSpace(addr) == "" {
+		return
+	}
+	path := daemonAddrFile()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, []byte(addr), 0o644)
+}
+
+// daemonAddress 解析 daemon 地址：显式配置 > 数据目录内 daemon.addr > 默认端口。
+func daemonAddress() string {
+	if s := loadSettings(); strings.TrimSpace(s.DaemonAddr) != "" {
+		return strings.TrimSpace(s.DaemonAddr)
+	}
+	if addr := readDaemonAddrFile(); addr != "" {
+		return addr
+	}
+	return defaultDaemonAddr
+}
+
+// rawAddress 解析 RAW 控制端点地址（端口同样不再写死）。
+func rawAddress() string {
+	if s := loadSettings(); strings.TrimSpace(s.RawAddr) != "" {
+		return strings.TrimSpace(s.RawAddr)
+	}
+	return defaultRawAddr
+}
+
+// daemonHomeAt 询问某个地址上的 daemon「你的 PWNBOX_HOME 是哪个」。
+// /v1/health 免鉴权（仅供探活），返回体里带 home，因此无需 token 就能识别占用者。
+func daemonHomeAt(addr string) string {
+	if strings.TrimSpace(addr) == "" {
+		return ""
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get("http://" + addr + "/v1/health")
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var body struct {
+		Home   string `json:"home"`
+		Socket string `json:"socket"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return ""
+	}
+	if home := strings.TrimSpace(body.Home); home != "" {
+		return filepath.Clean(home)
+	}
+	// 老版本 daemon 只回 socket=<home>/run/pwnbox.sock，向上两级反推 home
+	if sock := strings.TrimSpace(body.Socket); sock != "" {
+		return filepath.Clean(filepath.Dir(filepath.Dir(sock)))
+	}
+	return ""
+}
+
+// pickFreeDaemonAddr 在本机回环上要一个可用端口，用于「默认端口被别的实例占了」的自愈。
+func pickFreeDaemonAddr() string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return ""
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+// daemonAddrInUseAt 判断指定地址上是否已有服务在监听（不区分是不是自己人）。
+func daemonAddrInUseAt(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// ---------- 资产与版本（动态解析，不再写死文件名） ----------
+
+// kernelTagIn 读 <dataDir>/kernels/current；缺失时回退 config.json 的 default_kernel。
+// 内核从 6.12 升到 6.18 只需改一个文本文件，不用改代码。
+func kernelTagIn(dataDir string) string {
+	if data, err := os.ReadFile(filepath.Join(dataDir, "kernels", "current")); err == nil {
+		if tag := strings.TrimSpace(string(data)); tag != "" {
+			return tag
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(dataDir, "config.json")); err == nil {
+		var cfg struct {
+			DefaultKernel string `json:"default_kernel"`
+		}
+		if json.Unmarshal(data, &cfg) == nil && strings.TrimSpace(cfg.DefaultKernel) != "" {
+			return strings.TrimSpace(cfg.DefaultKernel)
+		}
+	}
+	return ""
+}
+
+// assetProblem 判定启动资产（initramfs + 内核）是否就绪，返回缺失说明。
+// 文件名按 kernels/current 动态拼，并在版本号变更时按通配兜底：
+// 之前写死 initramfs-6.12-lts-amd64.img，内核一升级自检就永远飘红。
+func assetProblem(dataDir string) string {
+	initrd, kernel := initramfsPathIn(dataDir), kernelPathIn(dataDir)
+	if initrd == "" {
+		return "缺少 initramfs"
+	}
+	if kernel == "" {
+		return "缺少内核"
+	}
+	return ""
+}
+
+func initramfsPathIn(dataDir string) string {
+	tag := kernelTagIn(dataDir)
+	dir := filepath.Join(dataDir, "initramfs")
+	if tag != "" {
+		for _, arch := range []string{"amd64", "arm64"} {
+			p := filepath.Join(dir, "initramfs-"+tag+"-"+arch+".img")
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
+		}
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "*.img")); len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+func kernelPathIn(dataDir string) string {
+	tag := kernelTagIn(dataDir)
+	dir := filepath.Join(dataDir, "kernels")
+	if tag != "" {
+		p := filepath.Join(dir, "vmlinuz-"+tag)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*")); len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+// imageManifestPathIn 找已导入镜像的 manifest。
+// 以前写死 pwnbox/pwn/ubuntu24.json，镜像 tag 一换就误判成「没导入」。
+func imageManifestPathIn(dataDir string) string {
+	root := filepath.Join(dataDir, "images", "manifests")
+	pattern := filepath.Join(root, "*", "*", "*.json")
+	if matches, _ := filepath.Glob(pattern); len(matches) > 0 {
+		// 目录 mtime 决定不了新旧，优先取最深层且文件名排序稳定的一个
+		return matches[0]
+	}
+	if st, err := os.Stat(root); err == nil && !st.IsDir() {
+		return ""
+	}
+	return ""
+}
+
+// setupAssetFiles 列出安装包里要释放的启动资产（initramfs + 内核，含侧车元数据文件）。
+//
+// 先按当前已知命名取，取不到再按通配兜底：内核从 6.12-lts 升到别的版本时，
+// 这里不需要跟着改（以前 initramfs-6.12-lts-amd64.img 是写死在复制逻辑里的）。
+func setupAssetFiles(assetsSrc string) []string {
+	known := []string{
+		"initramfs-6.12-lts-amd64.img",
+		"initramfs-6.12-lts-amd64.img.build-version",
+		"vmlinuz-6.12-lts-amd64",
+		"vmlinuz-6.12-lts.info",
+	}
+	out := make([]string, 0, 4)
+	for _, f := range known {
+		if fileSize(filepath.Join(assetsSrc, f)) > 0 {
+			out = append(out, f)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, pattern := range []string{"initramfs-*.img", "initramfs-*.build-version", "vmlinuz-*", "vmlinuz-*.info"} {
+		matches, _ := filepath.Glob(filepath.Join(assetsSrc, pattern))
+		for _, m := range matches {
+			out = append(out, filepath.Base(m))
+		}
+	}
+	return out
+}
+
+// kernelTagFromAssets 从 vmlinuz-<tag>-<arch> 推导 kernels/current 的值。
+func kernelTagFromAssets(files []string) string {
+	for _, f := range files {
+		if !strings.HasPrefix(f, "vmlinuz-") || strings.HasSuffix(f, ".info") {
+			continue
+		}
+		tag := strings.TrimPrefix(f, "vmlinuz-")
+		for _, arch := range []string{"-amd64", "-arm64"} {
+			tag = strings.TrimSuffix(tag, arch)
+		}
+		return tag
+	}
+	return ""
+}
+
+// qemuSearchDirs 与 runtime/pkg/paths 的 QEMUDirs() 保持同一顺序，
+// 桌面端自检因此不会出现「界面说没装、运行时却跑得好好的」。
+// 系统位置一律用 ProgramFiles 等环境变量，不写死 C:\。
+func qemuSearchDirs(exe string) []string {
+	s := loadSettings()
+	seen := map[string]struct{}{}
+	out := []string{}
+	add := func(dir string) {
+		dir = strings.TrimSpace(os.ExpandEnv(dir))
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	add(os.Getenv("PWNBOX_QEMU_DIR"))
+	add(s.QemuDir)
+	home := currentDataDir()
+	add(filepath.Join(home, "qemu", "bin"))
+	add(filepath.Join(home, "qemu"))
+	if exe != "" {
+		dir := filepath.Dir(exe)
+		add(filepath.Join(dir, "qemu", "bin"))
+		add(filepath.Join(dir, "qemu"))
+	}
+	add(filepath.Join(os.Getenv("ProgramFiles"), "qemu"))
+	add(filepath.Join(os.Getenv("ProgramFiles(x86)"), "qemu"))
+	add(filepath.Join(os.Getenv("LocalAppData"), "Programs", "qemu"))
+	return out
+}
+
+// ---------- 路径合法性 ----------
+// validateSetupPaths 在向导选目录时前置拦截，把「装完才发现起不来」变成「选的时候就说清楚」。
+//
+//   - 逗号/引号：QEMU 的 -drive/-fsdev 用逗号分隔子选项，路径带逗号会被解析成坏参数；
+//   - 可写性：Program Files 这类受控目录若当前用户不可写，后续组件落盘/自更新全部会失败；
+//   - 剩余空间：数据目录至少要放得下内核 + initramfs + 镜像（约 1.5GB）。
+func validateSetupPaths(installDir, dataDir string) error {
+	for _, p := range []string{installDir, dataDir} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if strings.ContainsAny(p, ",\"") {
+			return fmt.Errorf("路径里不能包含英文逗号或双引号（QEMU 参数解析会失败）：%s\n请换一个目录，例如 D:\\pwnbox", p)
+		}
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			return fmt.Errorf("无法创建目录 %s：%w", p, err)
+		}
+		if !dirWritable(p) {
+			return fmt.Errorf("目录不可写：%s\n如果装在 Program Files 等受保护位置，请用管理员身份运行，或改到用户目录下（例如 D:\\pwnbox）", p)
+		}
+	}
+	if free, total := diskSpace(dataDir); total > 0 {
+		const need = 1500 << 20
+		if free < need {
+			return fmt.Errorf("数据目录所在磁盘可用空间不足：需要约 1.5 GB，当前可用 %s", humanMB(free))
+		}
+	}
+	return nil
+}
+
+// dataDirMigrationMu 串行化数据目录迁移，避免两次点击同时复制。
+var dataDirMigrationMu sync.Mutex

@@ -572,6 +572,17 @@ func runGameboxDaemon() error {
 	}
 	defer os.Remove(daemonPIDPath())
 
+	// daemon.addr 让「端口到底是几」成为数据目录内可查的事实：
+	// 桌面端多开/迁移时先读它，就不会去盲连默认端口、连到别的实例上。
+	if networkName == "tcp" {
+		addrPath := filepath.Join(pwnboxRunDir(), "daemon.addr")
+		if err := os.WriteFile(addrPath, []byte(pwnboxTCPAddr()), 0600); err != nil {
+			_ = lis.Close()
+			return err
+		}
+		defer os.Remove(addrPath)
+	}
+
 	ctx, stop := signalContext()
 	defer stop()
 	handler, ds := newDaemonHTTPServer(store, stop)
@@ -799,6 +810,7 @@ func (s *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"ready":        false,
 			"version":      version,
 			"socket":       pwnboxSockPath(),
+			"home":         gbconfig.BaseDir(),
 			"error":        err.Error(),
 			"dependencies": dependencies,
 		}
@@ -811,6 +823,9 @@ func (s *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"version":      version,
 		"socket":       pwnboxSockPath(),
 		"address":      pwnboxTCPAddr(),
+		// home 随 health 明文返回（该端点本就免鉴权，只暴露目录名），
+		// 桌面端据此判断「这个端口上应答的是不是我那个数据目录的实例」。
+		"home":         gbconfig.BaseDir(),
 		"dependencies": dependencies,
 	}
 	addVMHealthSummary(resp, vmSummary)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"os"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -12,6 +13,12 @@ import (
 var assets embed.FS
 
 func main() {
+	// 提权更新助手：由不可写安装目录下的自更新唤起，等旧进程退出后替换 exe 并重启。
+	// 必须在 Wails 初始化之前处理，否则会先弹窗、再抢单实例。
+	if from, target, waitPID := updateApplyArgs(os.Args); from != "" && target != "" {
+		os.Exit(runUpdateApplier(from, target, waitPID))
+	}
+
 	// 更新后的重启会带 --after-update=<pid>：等旧进程退出再初始化，避免抢端口
 	waitForPreviousInstance()
 

@@ -151,6 +151,8 @@ type UpdateStatus struct {
 	FullSize     int64  `json:"fullSize"`
 	Components   int    `json:"components"` // 有更新的组件数量
 	Note         string `json:"note"`
+	// CanAutoUpdate 表示安装目录可写；false 时应用更新会弹出一次管理员授权。
+	CanAutoUpdate bool `json:"canAutoUpdate"`
 }
 
 func (a *App) CheckUpdate() UpdateStatus {
@@ -158,7 +160,7 @@ func (a *App) CheckUpdate() UpdateStatus {
 }
 
 func (a *App) checkUpdateIn(dir string) UpdateStatus {
-	st := UpdateStatus{Current: appVersion}
+	st := UpdateStatus{Current: appVersion, CanAutoUpdate: dirWritable(dir)}
 	m, err := loadManifest()
 	if err != nil {
 		st.Note = err.Error()
@@ -193,6 +195,9 @@ func (a *App) checkUpdateIn(dir string) UpdateStatus {
 	}
 	if st.PatchAsset == "" {
 		st.DownloadSize = m.App.Size
+	}
+	if !st.CanAutoUpdate {
+		st.Note = "安装目录不可写，更新时会请求一次管理员授权"
 	}
 
 	// 顺带提示组件落后情况，不阻塞应用更新
@@ -253,7 +258,13 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 		return errors.New("无法定位安装目录")
 	}
 
+	// 暂存目录优先放安装目录（同卷，替换最快）；安装目录不可写（Program Files 等）时退到 %TEMP%，
+	// 后面的替换走提权助手，不再「先在这里撞个权限错误」。
+	writable := dirWritable(dir)
 	staging := filepath.Join(dir, ".update")
+	if !writable {
+		staging = filepath.Join(os.TempDir(), fmt.Sprintf("pwnbox-update-%d", os.Getpid()))
+	}
 	_ = os.RemoveAll(staging)
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return err
@@ -303,6 +314,15 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 	}
 
 	a.emitUpdate("install", 90, "替换主程序")
+	if !writable {
+		// 目标目录只读：请求一次管理员授权，由提权后的新版本自己完成替换并重启。
+		if err := applyUpdateElevated(next, dir); err != nil {
+			return fmt.Errorf("当前安装目录不可写（%s），自动更新需要管理员权限：%w", dir, err)
+		}
+		a.emitUpdate("install", 95, "已请求管理员授权，请在系统弹窗中确认")
+		// 立即退出，让提权助手能在旧进程释放文件句柄后完成替换。
+		os.Exit(0)
+	}
 	if err := replaceExe(target, next); err != nil {
 		return err
 	}

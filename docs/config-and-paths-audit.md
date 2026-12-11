@@ -106,3 +106,27 @@ type appSettings struct {
 - **P0**：当前必然复现，功能直接不可用
 - **P1**：特定（但常见）条件下复现，或让 CLI / 自动化能力整体失效
 - **P2**：设计脆弱点，平时不响，改动/迁移/多实例时咬人
+
+## 5. 落地状态（v0.1.2）
+
+以下改造已随 v0.1.2 落地，清单里对应项不再是「潜在风险」。
+
+| 原问题 | 落地方式 | 落点 |
+| --- | --- | --- |
+| 配置「写入兜底、读取不兜底」 | `loadSettings` / `saveSettings` 共用 `settingsCandidates()`：便携优先 → `%AppData%\pwnbox`；写入前判断目录可写 | `app/paths.go` |
+| `InstallTo` / `PrepareInstall` 污染下载目录 | 新增 `saveSettingsIn(installDir, …)`，只写目标安装目录（不可写才退用户配置目录） | `app/paths.go`、`app/app.go`、`app/components.go` |
+| `~/.helloctf` 静默回退 | 仅作为「无任何配置且历史目录已就绪」的一次性迁移来源，认领后立刻落盘 `DataDir` | `currentDataDir` / `adoptLegacyDataDir` |
+| 双端环境靠散落传参 | `BuildRuntimeEnv()` 单一构造器；daemon 启动、`vm stop`、安装启动全部走它 | `app/paths.go` |
+| runtime 各自拼路径 | 新增 `pkg/paths`：`env > <home>/<组件> > <exeDir>/<组件> > 系统路径`，每次解析返回命中来源与完整搜索顺序 | `runtime/pkg/paths` |
+| `EnvStatus` / `components.go` 写死版本 | 由 `kernels/current`（回退 `config.json`）+ 通配兜底解析；镜像 manifest 用 glob | `kernelTagIn` / `assetProblem` / `imageManifestPathIn` |
+| `C:\Program Files\qemu` 写死 | 改用 `ProgramFiles` / `ProgramFiles(x86)` / `LocalAppData` 环境变量 | `qemuSearchDirs`、`pkg/paths` |
+| 端口写死、多实例串台 | `daemon.addr` 落盘在 `<DataDir>/run/`；启动前用 `/v1/health` 的 `home` 判断占用者，非本实例则自动换端口；RAW 端点同样可配置 | `daemonAddress` / `ensureDaemon` |
+| 迁移后卸载脚本删旧目录 | 安装目录与数据目录解耦：`pwnbox-data-dir.txt` 记录当前数据目录，`uninstall.cmd` 运行期读取；`SetDataDir` 迁移前优雅停机、流式复制、刷新记录 | `app/uninstall_windows.go`、`switchDataDir` |
+| 不可写目录自更新必失败 | 安装目录不可写时暂存到 `%TEMP%`，以新 exe 作为提权助手（`ShellExecute runas`）等旧进程退出后替换并重启；`UpdateStatus.canAutoUpdate` 提前告知 | `app/update.go`、`app/update_windows.go` |
+| 复杂路径 | 选目录即校验：含英文逗号/引号（QEMU 参数解析）、不可写、可用空间 < 1.5GB | `validateSetupPaths` |
+| 缺少机器可读自检 | `runtime doctor --json` 输出 checks + 每条路径的 `source` / `searched` | `runtime/cmd/runtime/doctor.go` |
+
+仍未做（保留为后续）：
+
+- 设置页尚未提供 `qemuDir` / `qemuBios` / `proxyBind` / `daemonAddr` 的输入控件（后端已支持，前端待接）。
+- `uninstall.cmd` 已改读 sidecar，但注册表未额外记录 `DataDir`；如需「注册表兜底」再加一条字符串值即可。

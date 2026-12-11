@@ -14,9 +14,10 @@ import (
 	"strings"
 	"time"
 
-	gbconfig "pwnbox/runtime/pkg/config"
-	sysprocess "pwnbox/runtime/pkg/sys/process"
 	"golang.org/x/term"
+	gbconfig "pwnbox/runtime/pkg/config"
+	"pwnbox/runtime/pkg/paths"
+	sysprocess "pwnbox/runtime/pkg/sys/process"
 )
 
 // EnsureQEMU 确保 QEMU 可用，不可用时交互式引导安装
@@ -175,37 +176,11 @@ func findQEMUInWindowsProgramFiles(bin string) string {
 	return ""
 }
 
+// bundledQEMUDirs 返回随包/随 home 携带的 QEMU 目录。
+// 真正的顺序定义在 pkg/paths（唯一真源），这里只做转手，
+// 避免「app 侧按一个布局落盘、runtime 按另一个布局找」的历史问题再次出现。
 func bundledQEMUDirs() []string {
-	seen := make(map[string]struct{})
-	var dirs []string
-	add := func(dir string) {
-		dir = strings.TrimSpace(os.ExpandEnv(dir))
-		if dir == "" {
-			return
-		}
-		clean := filepath.Clean(dir)
-		if _, ok := seen[clean]; ok {
-			return
-		}
-		seen[clean] = struct{}{}
-		dirs = append(dirs, clean)
-	}
-	add(os.Getenv("PWNBOX_QEMU_DIR"))
-	if home := strings.TrimSpace(os.Getenv("PWNBOX_HOME")); home != "" {
-		// 组件安装器（app/components.go）按 manifest 的 "qemu/bin/..." 落盘，
-		// 即 <home>/qemu/bin —— 桌面端便携分发就是这个布局，必须优先命中。
-		add(filepath.Join(home, "qemu", "bin"))
-		// 兼容按平台分目录的旧布局 <home>/qemu/<goos>_<goarch>/bin。
-		add(filepath.Join(home, "qemu", runtime.GOOS+"_"+runtime.GOARCH, "bin"))
-		// 再兜一层：个别分发把可执行文件直接放在 <home>/qemu 下。
-		add(filepath.Join(home, "qemu"))
-	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		add(filepath.Join(dir, "qemu", "bin"))
-		add(filepath.Join(dir, "qemu", runtime.GOOS+"_"+runtime.GOARCH, "bin"))
-	}
-	return dirs
+	return paths.New().QEMUDirs()
 }
 
 func executableInDir(dir, bin string) string {
