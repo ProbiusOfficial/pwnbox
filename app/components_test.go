@@ -60,6 +60,24 @@ func TestSafeJoinBlocksTraversal(t *testing.T) {
 	}
 }
 
+func TestUnzipRejectsExistingSymlinkEscape(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(base, "qemu")); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "bundle.zip")
+	if err := os.WriteFile(zipPath, zipOf(t, map[string][]byte{"qemu/bin/payload": []byte("x")}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&App{}).unzipInto(zipPath, base, "test", 0, 100); err == nil {
+		t.Fatal("已有 symlink 指向根目录外时应当拒绝解压")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "bin", "payload")); !os.IsNotExist(err) {
+		t.Fatalf("payload escaped root, stat err=%v", err)
+	}
+}
+
 // ---------- 应用更新（完整 exe / 补丁）----------
 
 func newReleaseServer(t *testing.T, m ManifestV3, assets map[string][]byte) *httptest.Server {
@@ -149,7 +167,7 @@ func TestApplyUpdateFallsBackToFullExe(t *testing.T) {
 		},
 	}
 	srv := newReleaseServer(t, m, map[string][]byte{
-		"bad.bsdiff":    []byte("bad!!"),
+		"bad.bsdiff": []byte("bad!!"),
 		appExeName(): newExe,
 	})
 	defer srv.Close()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -15,6 +16,27 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		os.Exit(m.Run())
 	}
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		os.Exit(1)
+	}
+	for key, value := range map[string]string{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+		"APPDATA":         filepath.Join(home, "AppData", "Roaming"),
+		"LOCALAPPDATA":    filepath.Join(home, "AppData", "Local"),
+	} {
+		_ = os.Setenv(key, value)
+	}
+	for _, key := range []string{
+		"PWNBOX_RUNTIME", "PWNBOX_QEMU_DIR", "PWNBOX_QEMU_BIOS", "PWNBOX_PROXY",
+		"PWNBOX_OFFLINE", "PWNBOX_UPDATE_URL", "HTTPS_PROXY", "https_proxy",
+		"HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+	} {
+		_ = os.Unsetenv(key)
+	}
+
 	restore := componentRoots
 	componentRoots = func() (string, string) { return dir, dir }
 	code := m.Run()

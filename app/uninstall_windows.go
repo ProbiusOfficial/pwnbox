@@ -18,8 +18,10 @@ package main
 // 数据目录只在「注册表没有记录」时才让用户指定，且指定后仍要能验证是 pwnbox 的数据目录。
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +32,7 @@ import (
 	"unsafe"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -127,26 +130,25 @@ func writeUninstallEntry(dir, dataDir string, withSize bool) error {
 	}
 	defer k.Close()
 
-	exe := filepath.Join(dir, "pwnbox.exe")
+	exe := filepath.Join(dir, appExeName())
 	values := map[string]string{
 		"DisplayName":     "pwnbox",
 		"DisplayVersion":  appVersion,
 		"Publisher":       "探姬",
-		"DisplayIcon":     exe,
+		"DisplayIcon":     exe + ",0",
 		"InstallLocation": dir,
 		// 卸载由程序自身完成，和 NSIS/Inno 的 uninst.exe 是同一思路。
 		"UninstallString":      `"` + exe + `" --uninstall`,
 		"QuietUninstallString": `"` + exe + `" --uninstall --quiet`,
-		"InstallSource":        filepath.Dir(dir),
 		regValueDataDir:        dataDir,
-	}
-	if dataDir == "" {
-		delete(values, regValueDataDir)
 	}
 	for name, val := range values {
 		if err := k.SetStringValue(name, val); err != nil {
 			return err
 		}
+	}
+	if dataDir == "" {
+		_ = k.DeleteValue(regValueDataDir)
 	}
 	for _, dw := range []string{"NoModify", "NoRepair"} {
 		if err := k.SetDWordValue(dw, 1); err != nil {
@@ -211,7 +213,7 @@ func refreshRegistrationIfInstalled() {
 // ---------- 卸载计划（结构定义见 uninstall_plan.go） ----------
 
 // looksLikePwnboxData 判断目录是否确实是 pwnbox 的数据目录。
-// 两个证据任选其一：归属标记、initramfs 目录。删目录前的最后一道闸。
+// 两个证据任选其一：有效的归属标记、initramfs 子目录。删目录前的最后一道闸。
 func looksLikePwnboxData(dir string) bool {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -220,13 +222,78 @@ func looksLikePwnboxData(dir string) bool {
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return false
 	}
-	for _, probe := range []string{
-		filepath.Join(dir, dataDirMarker),
-		filepath.Join(dir, "initramfs"),
+	if validOwnershipMarker(filepath.Join(dir, dataDirMarker)) {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(dir, "initramfs")); err == nil && st.IsDir() {
+		return true
+	}
+	return false
+}
+
+// validOwnershipMarker 校验 .pwnbox-data 是归属标记文件本身，
+// 而不是同名目录、空文件或指向别处的符号链接。
+func validOwnershipMarker(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 64<<10 {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var m struct {
+		Marker string `json:"marker"`
+	}
+	if json.Unmarshal(raw, &m) == nil && m.Marker == "pwnbox-data" {
+		return true
+	}
+	// 兼容跨平台共享数据目录时由 Unix 端写入的 "install=<dir>" 标记。
+	return strings.HasPrefix(strings.TrimSpace(string(raw)), "install=")
+}
+
+// validatePurgeTarget 是递归删除前的硬安全闸：拒绝空路径、相对路径、卷根目录，
+// 以及 Windows 系统目录、Program Files/ProgramData 根、用户配置根等关键目录。
+func validatePurgeTarget(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("路径为空")
+	}
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) || clean == "." {
+		return fmt.Errorf("拒绝操作非绝对路径: %s", path)
+	}
+	if filepath.Dir(clean) == clean {
+		return fmt.Errorf("拒绝删除磁盘根目录: %s", clean)
+	}
+	if isProtectedDir(clean) {
+		return fmt.Errorf("拒绝删除系统或用户根目录: %s", clean)
+	}
+	return nil
+}
+
+func isProtectedDir(clean string) bool {
+	for _, env := range []string{
+		"SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)",
+		"ProgramData", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
 	} {
-		if _, err := os.Stat(probe); err == nil {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" && samePath(clean, v) {
 			return true
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("USERPROFILE")); v != "" && samePath(clean, filepath.Dir(v)) {
+		return true // C:\Users
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" && samePath(clean, home) {
+		return true
+	}
+	if configDir, err := userConfigDir(); err == nil && strings.TrimSpace(configDir) != "" && samePath(clean, configDir) {
+		return true
+	}
+	if base := userPwnboxDir(); base != "" && samePath(clean, base) {
+		return true
+	}
+	if winDir := strings.TrimSpace(os.Getenv("SystemRoot")); winDir != "" && isInside(winDir, clean) {
+		return true
 	}
 	return false
 }
@@ -267,11 +334,16 @@ func (a *App) UninstallPlan() UninstallPlan {
 			plan.Source = "没有卸载记录（便携运行），数据目录需要你指定"
 		}
 	default:
-		plan.Source = "卸载记录里没有数据目录"
+		// 注册表项存在但缺 PwnboxDataDir（如旧版写入或记录损坏）：回落到设置文件。
+		if s := loadSettings(); strings.TrimSpace(s.DataDir) != "" {
+			plan.DataDir, plan.Source = filepath.Clean(s.DataDir), "设置文件（注册表未记录数据目录）"
+		} else {
+			plan.Source = "卸载记录里没有数据目录"
+		}
 	}
 	if plan.DataDir != "" {
 		plan.Verified = looksLikePwnboxData(plan.DataDir)
-		plan.Trusted = plan.Verified || (data != "" && samePath(data, plan.DataDir))
+		plan.Trusted = plan.Verified && validatePurgeTarget(plan.DataDir) == nil
 		plan.DataInsideInstall = isInside(plan.InstallDir, plan.DataDir)
 	}
 	return plan
@@ -313,11 +385,10 @@ func (a *App) RunUninstaller(dataDir string) error {
 	purgeData := false
 	if dataDir != "" {
 		clean := filepath.Clean(dataDir)
-		_, recorded, _ := registeredState()
-		// 记录里的路径是我们自己写的，直接可信；手工选的必须能验证，
-		// 否则一个打字错误就会变成删别人的目录。
-		trusted := looksLikePwnboxData(clean) || (recorded != "" && samePath(recorded, clean))
-		if !trusted {
+		if err := validatePurgeTarget(clean); err != nil {
+			return err
+		}
+		if !looksLikePwnboxData(clean) {
 			return fmt.Errorf("未在该目录检测到 pwnbox 标记（%s 或 initramfs\\），已中止：%s\n如确认该目录为数据目录，请选择包含 initramfs\\ 的层级", dataDirMarker, clean)
 		}
 		if samePath(clean, dir) {
@@ -325,6 +396,8 @@ func (a *App) RunUninstaller(dataDir string) error {
 		}
 		purgeData, dataDir = true, clean
 	}
+	// 先优雅停容器与 VM（避免强杀 QEMU 写坏要保留的 qcow2），剩余占锁进程由清理副本兜底结束。
+	gracefulReleaseSandbox(20 * time.Second)
 	if err := spawnPurgeHelper(dir, dataDir, purgeData, os.Getpid(), false); err != nil {
 		return err
 	}
@@ -368,13 +441,38 @@ func runUninstallCommand(args []string) int {
 		}
 		return 2
 	}
+	if err := validatePurgeTarget(dir); err != nil {
+		if !quiet {
+			messageBox("卸载 pwnbox", err.Error(), mbOK|mbIconError)
+		}
+		return 2
+	}
 
 	_, data, exists := registeredState()
-	trusted := looksLikePwnboxData(data)
+	trusted := looksLikePwnboxData(data) && validatePurgeTarget(data) == nil
 	purgeData := false
 
-	// 已经确认过的路径（设置页传下来的、或管理员脚本）直接照做，不再问一遍。
+	// 已经确认过的路径（设置页传下来的、或管理员脚本）直接照做，不再问一遍，
+	// 但仍须通过路径安全闸与归属校验，防止 --data= / 相对路径 / 系统目录被当成数据目录删除。
 	if explicit := parseFlagValue(args, "data"); explicit != "" && hasFlag(args, "yes") {
+		if err := validatePurgeTarget(explicit); err != nil {
+			if !quiet {
+				messageBox("卸载 pwnbox", err.Error(), mbOK|mbIconError)
+			}
+			return 2
+		}
+		if samePath(explicit, dir) {
+			if !quiet {
+				messageBox("卸载 pwnbox", "数据目录不能与程序目录相同，已中止。", mbOK|mbIconError)
+			}
+			return 2
+		}
+		if st, err := os.Stat(explicit); err == nil && (!st.IsDir() || !looksLikePwnboxData(explicit)) {
+			if !quiet {
+				messageBox("卸载 pwnbox", "指定目录未通过 pwnbox 数据目录校验，已中止："+explicit, mbOK|mbIconError)
+			}
+			return 2
+		}
 		data, purgeData = explicit, true
 		quiet = true
 	}
@@ -405,6 +503,14 @@ func runUninstallCommand(args []string) int {
 				mbYesNoCancel|mbIconWarning|mbTopMost|mbSetForeground)
 			switch answer {
 			case idYes:
+				if err := validatePurgeTarget(data); err != nil || samePath(data, dir) {
+					msg := "数据目录未通过安全检查，已中止。"
+					if err != nil {
+						msg = err.Error()
+					}
+					messageBox("卸载 pwnbox", msg, mbOK|mbIconError)
+					return 2
+				}
 				purgeData = true
 			case idNo:
 				purgeData = false
@@ -414,7 +520,7 @@ func runUninstallCommand(args []string) int {
 		}
 	}
 
-	stopSandboxProcesses()
+	gracefulReleaseSandbox(20 * time.Second)
 	if err := spawnPurgeHelper(dir, data, purgeData, os.Getpid(), quiet); err != nil {
 		if !quiet {
 			messageBox("卸载失败", err.Error(), mbOK|mbIconError)
@@ -424,12 +530,25 @@ func runUninstallCommand(args []string) int {
 	return 0
 }
 
-// runPurge 是清理副本的主体：等父进程退出 → 删程序目录 → 删数据目录（可选）→ 清记录。
+// gracefulReleaseSandbox 在限定时间内尝试优雅停止容器与 VM；守护进程卡死时不阻塞卸载。
+func gracefulReleaseSandbox(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		(&App{}).releaseSandbox()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+// runPurge 是清理副本的主体：等父进程退出 → 停沙箱进程 → 删程序目录 → 删数据目录（可选）→ 清记录。
 func runPurge(args []string) int {
 	dir := parseFlagValue(args, "install")
 	data := parseFlagValue(args, "data")
 	quiet := hasFlag(args, "quiet")
-	waitPID, _ := strconv.Atoi(parseFlagValue(args, "wait"))
+	waitPID, _ := strconv.ParseUint(parseFlagValue(args, "wait"), 10, 32)
 
 	if dir == "" {
 		if !quiet {
@@ -437,10 +556,19 @@ func runPurge(args []string) int {
 		}
 		return 2
 	}
+	if err := validatePurgeTarget(dir); err != nil {
+		if !quiet {
+			messageBox("卸载失败", err.Error(), mbOK|mbIconError)
+		}
+		return 2
+	}
 	if waitPID > 0 {
-		waitPIDGone(uint32(waitPID), 120*time.Second)
+		waitPIDGoneOK(uint32(waitPID), 120*time.Second)
 	}
 	cleanStaleHelpers()
+	// 无论入口是设置页、控制面板卸载还是直接 --purge，都在这里确保 runtime / 本应用 QEMU
+	// 已退出，释放 runtime_windows_amd64.exe 与 vms\*.qcow2 的文件锁。
+	stopSandboxProcesses()
 
 	var problems []string
 	deleted := []string{}
@@ -454,17 +582,21 @@ func runPurge(args []string) int {
 		deleted = append(deleted, dir)
 	}
 
-	// 程序目录删掉了，才轮到数据目录（数据在程序目录里面时这里已经是空操作）。
+	// 程序目录删掉了，才轮到数据目录（数据在程序目录里面或已不存在时这里已经是空操作）。
 	if data != "" && installErr == nil {
-		_, recorded, _ := registeredState()
-		if looksLikePwnboxData(data) || (recorded != "" && samePath(recorded, data)) {
+		switch {
+		case samePath(data, dir):
+			// 与程序目录相同，已随上面一并删除
+		case dirNotExist(data):
+			// 已不存在（例如位于程序目录内被连带删除），无需重复删除或误报校验失败
+		case validatePurgeTarget(data) != nil || !looksLikePwnboxData(data):
+			problems = append(problems, fmt.Sprintf("数据目录未通过归属/安全检查，已跳过（如确认无用请手动删除）：%s", data))
+		default:
 			if err := removeDirWithRetry(data, 60*time.Second); err != nil {
 				problems = append(problems, fmt.Sprintf("数据目录未删干净：%s\n  %v", data, err))
 			} else {
 				deleted = append(deleted, data)
 			}
-		} else {
-			problems = append(problems, fmt.Sprintf("数据目录校验未通过，已跳过：%s", data))
 		}
 	} else if data != "" {
 		problems = append(problems, fmt.Sprintf("程序目录没删掉，数据目录按约定保留未动：%s", data))
@@ -472,11 +604,11 @@ func runPurge(args []string) int {
 
 	// 仅在卸载对象与登记记录一致时才清理注册表与 %APPDATA%\pwnbox，
 	// 避免误删另一份安装的记录与配置（隔离目录中的卸载测试同样依赖此判断）。
-	if regInstall, _, _ := registeredState(); regInstall != "" && samePath(regInstall, dir) {
-		if err := removeUninstallEntry(); err != nil {
+	if regInstall, _, exists := registeredState(); exists && (regInstall == "" || samePath(regInstall, dir)) {
+		if err := removeUninstallEntry(); err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 			problems = append(problems, "注册表卸载项未能删除")
 		}
-		if base := userPwnboxDir(); base != "" {
+		if base := userPwnboxDir(); base != "" && strings.EqualFold(filepath.Base(base), "pwnbox") {
 			_ = os.RemoveAll(base) // settings.json 与旧 sidecar 一起清掉
 		}
 	}
@@ -502,6 +634,9 @@ func runPurge(args []string) int {
 // spawnPurgeHelper 把自身复制到 %TEMP% 再拉起：运行中的 exe 删不掉自己，
 // 这是安装器的通行做法（Inno 的 _iu*.tmp、NSIS 的 $TEMP 副本同理）。
 func spawnPurgeHelper(dir, data string, purgeData bool, waitPID int, quiet bool) error {
+	if err := validatePurgeTarget(dir); err != nil {
+		return err
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -523,11 +658,12 @@ func spawnPurgeHelper(dir, data string, purgeData bool, waitPID int, quiet bool)
 	}
 	cmd := exec.Command(copyPath, args...)
 	cmd.Dir = os.TempDir()
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	cmd.SysProcAttr = procAttrs(true)
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(copyPath)
 		return fmt.Errorf("启动卸载组件失败: %w", err)
 	}
+	_ = cmd.Process.Release()
 	return nil
 }
 
@@ -548,14 +684,103 @@ func cleanStaleHelpers() {
 
 // stopSandboxProcesses 只结束沙箱侧进程。绝不按名字杀 pwnbox.exe：
 // 卸载程序自己就是 pwnbox.exe，另一实例也可能正在跑（由这里的重试循环兜住）。
+// QEMU 按 VM 状态文件 PID 与命令行归属精确结束，不再全机通杀 qemu-system-x86_64.exe。
 func stopSandboxProcesses() {
-	for _, name := range []string{runtimeFileName(), "qemu-system-x86_64.exe"} {
-		cmd := exec.Command("taskkill", "/f", "/im", name)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	qemuPIDs := pwnboxQEMUPIDs()
+	cmd := exec.Command("taskkill", "/f", "/t", "/im", runtimeFileName())
+	cmd.SysProcAttr = procAttrs(true)
+	_ = cmd.Run()
+	for _, pid := range qemuPIDs {
+		cmd := exec.Command("taskkill", "/f", "/t", "/pid", strconv.FormatUint(uint64(pid), 10))
+		cmd.SysProcAttr = procAttrs(true)
 		_ = cmd.Run()
 	}
 	// 等句柄真的释放，否则 vms\ 下的磁盘镜像还在被占用
 	time.Sleep(700 * time.Millisecond)
+}
+
+func pwnboxQEMUPIDs() []uint32 {
+	seen := map[uint32]bool{}
+	add := func(pid uint32) {
+		if pid == 0 || pid == uint32(os.Getpid()) || seen[pid] {
+			return
+		}
+		// 状态文件里的 PID 可能已被系统复用，杀之前必须核实镜像名仍是 qemu-system-*。
+		if isQEMUProcess(pid) {
+			seen[pid] = true
+		}
+	}
+
+	if dataDir := currentDataDir(); dataDir != "" {
+		matches, _ := filepath.Glob(filepath.Join(dataDir, "vms", "*.json"))
+		for _, m := range matches {
+			raw, err := os.ReadFile(m)
+			if err != nil {
+				continue
+			}
+			var st struct {
+				PID int64 `json:"pid"`
+			}
+			if json.Unmarshal(raw, &st) == nil && st.PID > 0 && st.PID <= math.MaxUint32 {
+				add(uint32(st.PID))
+			}
+		}
+	}
+	for _, pid := range qemuPIDsByCommandLine() {
+		add(pid)
+	}
+
+	out := make([]uint32, 0, len(seen))
+	for pid := range seen {
+		out = append(out, pid)
+	}
+	return out
+}
+
+func isQEMUProcess(pid uint32) bool {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]uint16, windows.MAX_PATH)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return false
+	}
+	name := strings.ToLower(filepath.Base(windows.UTF16ToString(buf[:size])))
+	return strings.HasPrefix(name, "qemu-system-")
+}
+
+// qemuPIDsByCommandLine 兜底抓取「状态文件已丢但进程还在」的孤儿 QEMU：
+// 只认命令行带 pwnbox 数据目录或 gamebox 特征的 qemu-system-* 进程。
+func qemuPIDsByCommandLine() []uint32 {
+	home := strings.TrimSpace(currentDataDir())
+	cond := `$_.CommandLine -match 'opt/gamebox/agent_token' -or $_.CommandLine -match 'gamebox\.host_registry_port'`
+	if home != "" {
+		cond += ` -or $_.CommandLine.IndexOf($env:PWNBOX_QEMU_HOME, [System.StringComparison]::OrdinalIgnoreCase) -ge 0`
+	}
+	script := `Get-CimInstance Win32_Process -Filter "Name LIKE 'qemu-system-%'" | ` +
+		`Where-Object { $_.CommandLine -and (` + cond + `) } | ForEach-Object { $_.ProcessId }`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Env = append(os.Environ(), "PWNBOX_QEMU_HOME="+home)
+	cmd.SysProcAttr = procAttrs(true)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var pids []uint32
+	for _, line := range strings.Split(string(out), "\n") {
+		if pid, err := strconv.ParseUint(strings.TrimSpace(line), 10, 32); err == nil && pid > 0 {
+			pids = append(pids, uint32(pid))
+		}
+	}
+	return pids
+}
+
+func dirNotExist(path string) bool {
+	_, err := os.Stat(path)
+	return os.IsNotExist(err)
 }
 
 // removeDirWithRetry 反复尝试删除：Windows 上文件句柄释放有延迟，
@@ -564,11 +789,14 @@ func removeDirWithRetry(path string, timeout time.Duration) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
+	if err := validatePurgeTarget(path); err != nil {
+		return err
+	}
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
 		// 目录已经不在了也算成功（可能被父目录连带删掉）
-		if _, err := os.Stat(path); err != nil && os.IsNotExist(err) {
+		if dirNotExist(path) {
 			return nil
 		}
 		lastErr = os.RemoveAll(path)
@@ -585,15 +813,15 @@ func removeDirWithRetry(path string, timeout time.Duration) error {
 // ---------- 参数与对话框 ----------
 
 func hasFlag(args []string, name string) bool {
-	prefix := "--" + name
+	prefix := "--" + strings.ToLower(name)
 	for _, a := range args {
-		a = strings.Trim(a, `"`)
+		a = strings.ToLower(unquoteOuter(a))
 		if a == prefix {
 			return true
 		}
 		// --name=值 形式也算带上这个开关（--purge=true 之类不常见，但别误判）
 		if strings.HasPrefix(a, prefix+"=") {
-			if v := strings.Trim(strings.TrimPrefix(a, prefix+"="), `"`); v != "false" && v != "0" {
+			if v := strings.TrimPrefix(a, prefix+"="); v != "false" && v != "0" {
 				return true
 			}
 		}
@@ -602,21 +830,23 @@ func hasFlag(args []string, name string) bool {
 }
 
 // parseFlagValue 取 --name=值。路径里可能带空格、结尾反斜杠，
-// Go 会按 CommandLineToArgvW 规则加引号，这里先剥掉外层引号再取值。
+// Go 会按 CommandLineToArgvW 规则加引号，这里剥掉单层外层引号再取值。
+// 注意：空值（--data=）必须返回 ""，不能经 filepath.Clean 变成 "." 误删当前目录。
 func parseFlagValue(args []string, name string) string {
-	prefix := "--" + name + "="
+	prefix := "--" + strings.ToLower(name) + "="
 	for _, a := range args {
-		a = strings.Trim(a, `"`)
-		if !strings.HasPrefix(a, prefix) {
+		a = unquoteOuter(a)
+		if len(a) < len(prefix) || !strings.EqualFold(a[:len(prefix)], prefix) {
 			continue
 		}
-		return filepath.Clean(strings.Trim(strings.Trim(a[len(prefix):], `"`), `"`))
+		v := unquoteOuter(a[len(prefix):])
+		if v == "" {
+			return ""
+		}
+		return filepath.Clean(v)
 	}
 	return ""
 }
-
-// createNoWindow = CREATE_NO_WINDOW，避免清理副本闪出一个黑框。
-const createNoWindow = 0x08000000
 
 var (
 	user32DLL       = syscall.NewLazyDLL("user32.dll")

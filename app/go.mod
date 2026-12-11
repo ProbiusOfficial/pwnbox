@@ -2,6 +2,8 @@ module pwnbox
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/wailsapp/wails/v2 v2.17.2
 	golang.org/x/sys v0.48.0

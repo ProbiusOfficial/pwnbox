@@ -449,8 +449,9 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
   overflow:hidden; margin:6px 0 10px;
 }
 .setup-fill { height:100%; width:0; background:var(--primary); transition:width .18s linear; }
-.setup-phase { margin:0; font:10.5px var(--font-mono); color:var(--muted); }
-.setup-msg { margin:0 0 6px; font-size:12px; color:var(--ink); }
+.setup-phase { margin:0; font:10.5px var(--font-mono); color:var(--muted); overflow-wrap:anywhere; }
+.setup-msg { margin:0 0 6px; font-size:12px; color:var(--ink); overflow-wrap:anywhere; }
+#setupImportText { overflow-wrap:anywhere; }
 .setup-actions {
   display:flex; justify-content:flex-end; gap:8px; margin-top:18px;
   padding-top:14px; border-top:1px solid var(--line);
@@ -502,8 +503,8 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
 .comp-row[data-state="ok"] .comp-dot { background:var(--success); }
 .comp-row[data-state="missing"] .comp-dot,
 .comp-row[data-state="outdated"] .comp-dot { background:var(--primary); }
-.comp-row .comp-name { font-size:11.5px; color:var(--ink); }
-.comp-row .comp-name i { display:block; font-style:normal; font-size:9.5px; color:var(--muted); }
+.comp-row .comp-name { flex:1; min-width:0; font-size:11.5px; color:var(--ink); }
+.comp-row .comp-name i { display:block; font-style:normal; font-size:9.5px; color:var(--muted); overflow-wrap:anywhere; }
 .comp-row .comp-size { margin-left:auto; font:9.5px var(--font-mono); color:var(--faint); }
 .comp-row .comp-state { font:9.5px var(--font-mono); color:var(--muted); min-width:60px; text-align:right; }
 .comp-row[data-state="ok"] .comp-state { color:var(--success); }

@@ -55,10 +55,21 @@ func detectProxy() string {
 		return v
 	}
 
-	// 常见本地代理端口：Clash / v2rayN / SS / Fiddler
-	for _, port := range []string{"7890", "7891", "10809", "10808", "1080", "8888"} {
-		if portOpen("127.0.0.1:" + port) {
-			return "http://127.0.0.1:" + port
+	// 常见本地代理端口：Clash / v2rayN / SS / Fiddler。SOCKS 端口不能
+	// 标成 HTTP，否则 Transport 会向其发送 HTTP CONNECT。
+	for _, candidate := range []struct {
+		port   string
+		scheme string
+	}{
+		{port: "7890", scheme: "http"},
+		{port: "7891", scheme: "socks5"},
+		{port: "10809", scheme: "http"},
+		{port: "10808", scheme: "socks5"},
+		{port: "1080", scheme: "socks5"},
+		{port: "8888", scheme: "http"},
+	} {
+		if portOpen("127.0.0.1:" + candidate.port) {
+			return candidate.scheme + "://127.0.0.1:" + candidate.port
 		}
 	}
 	return ""

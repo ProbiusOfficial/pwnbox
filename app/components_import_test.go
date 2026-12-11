@@ -121,6 +121,45 @@ func TestImportComponentZip(t *testing.T) {
 }
 
 // 包里的文件与清单对不上时要给出警告，但仍然装进去（别的版本也能用）。
+func TestImportBundleVerifiesRuntimeBeforeInstall(t *testing.T) {
+	official := []byte("official runtime")
+	local := []byte("locally rebuilt runtime with different bytes")
+	manifest := &ManifestV3{
+		Schema: 3,
+		Components: []ManifestComponent{{
+			ID: "runtime", Version: "1.0.0", Tier: 1, Required: true,
+			Asset: "runtime.zip", Kind: "zip", Target: "install",
+			Files: []ManifestFile{{Path: runtimeFileName(), Size: int64(len(official)), Sha256: sumOf(official)}},
+		}},
+	}
+	installRoot, dataRoot := setupImportEnv(t, manifest)
+	bundle := zipWith(t, map[string][]byte{runtimeFileName(): local})
+
+	note, err := (&App{}).ImportBundle(bundle)
+	if err != nil {
+		t.Fatalf("ImportBundle: %v", err)
+	}
+	if !strings.Contains(note, "runtime") || !strings.Contains(note, "不同") {
+		t.Fatalf("应明确提示 runtime 构建不同，实际 %q", note)
+	}
+	got, err := os.ReadFile(filepath.Join(installRoot, runtimeFileName()))
+	if err != nil || !bytes.Equal(got, local) {
+		t.Fatalf("runtime 未正确安装: %v", err)
+	}
+	if rec := loadComponentState().Components["runtime"]; rec.Sha256 != "" {
+		t.Fatalf("不同构建不应登记成官方 sha256: %+v", rec)
+	}
+	entries, err := os.ReadDir(dataRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".bundle-import-") {
+			t.Fatalf("暂存目录未清理: %s", entry.Name())
+		}
+	}
+}
+
 func TestImportComponentMismatchWarns(t *testing.T) {
 	real := []byte("v1 content")
 	other := []byte("v2 content, different length")

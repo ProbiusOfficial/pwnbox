@@ -7,11 +7,14 @@ package main
 // 装在 Program Files（或任何当前用户没有写权限的目录）时，applyUpdateTo 里的
 // 「在 installDir 建 .update 再替换 exe」必然失败 —— 这不是网络问题，用户只会看到
 // 莫名其妙的报错。这里的做法是：把已校验的新 exe 当提权助手，
-// 通过 ShellExecute("runas") 请求一次管理员授权，由它以管理员身份等旧进程退出、
-// 完成替换、再拉起新版本。
+// 通过 ShellExecuteEx("runas") 请求一次管理员授权，由它以管理员身份等旧进程退出、
+// 校验暂存文件哈希、完成替换，再以普通用户权限拉起新版本。
 
 import (
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,12 +23,45 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
+const (
+	seeMaskNoCloseProcess = 0x00000040 // SEE_MASK_NOCLOSEPROCESS
+	seErrAccessDenied     = 5          // SE_ERR_ACCESSDENIED
+	swShowNormal          = 1
+)
+
+// shellExecuteInfoW 对应 Win32 SHELLEXECUTEINFOW。
+// 字段按指针宽度与 32 位整数声明，由编译器在 x86/x64 上自动对齐（分别为 60 / 112 字节）。
+type shellExecuteInfoW struct {
+	cbSize       uint32
+	fMask        uint32
+	hwnd         uintptr
+	lpVerb       *uint16
+	lpFile       *uint16
+	lpParameters *uint16
+	lpDirectory  *uint16
+	nShow        int32
+	hInstApp     uintptr
+	lpIDList     uintptr
+	lpClass      *uint16
+	hkeyClass    uintptr
+	dwHotKey     uint32
+	hIcon        uintptr
+	hProcess     windows.Handle
+}
+
 var (
-	shell32DLL         = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteW  = shell32DLL.NewProc("ShellExecuteW")
-	errElevationDenied = fmt.Errorf("用户取消了管理员授权")
+	shell32DLL          = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteExW = shell32DLL.NewProc("ShellExecuteExW")
+	errElevationDenied  = errors.New("用户取消了管理员授权")
+	// applierErrorDialog 在单测中关闭：提权助手是 GUI 子系统进程，失败时 stderr 无人可见，
+	// 真实运行需要弹窗告知原因，测试里只返回退出码。
+	applierErrorDialog = true
+	// launchUpdatedApp 抽成变量：单测替换暂存 exe 后不能真的拉起 Explorer/无效二进制。
+	launchUpdatedApp = defaultLaunchUpdatedApp
 )
 
 // shellExecuteRunAs 以管理员身份启动一个程序；用户点「否」时返回 errElevationDenied。
@@ -38,41 +74,70 @@ func shellExecuteRunAs(file, params, workDir string) error {
 	if err != nil {
 		return err
 	}
-	paramPtr, err := syscall.UTF16PtrFromString(params)
+	paramPtr, err := utf16PtrOrNil(params)
 	if err != nil {
 		return err
 	}
-	dirPtr, err := syscall.UTF16PtrFromString(workDir)
+	dirPtr, err := utf16PtrOrNil(workDir)
 	if err != nil {
 		return err
 	}
-	const swShowNormal = 1
-	// 返回值 > 32 表示成功；SE_ERR_ACCESSDENIED(5) / 0 通常是用户点了「否」
-	ret, _, _ := procShellExecuteW.Call(
-		0,
-		uintptr(unsafe.Pointer(verb)),
-		uintptr(unsafe.Pointer(filePtr)),
-		uintptr(unsafe.Pointer(paramPtr)),
-		uintptr(unsafe.Pointer(dirPtr)),
-		uintptr(swShowNormal),
-	)
-	if ret <= 32 {
-		if ret == 5 || ret == 0 {
+	info := shellExecuteInfoW{
+		fMask:        seeMaskNoCloseProcess,
+		lpVerb:       verb,
+		lpFile:       filePtr,
+		lpParameters: paramPtr,
+		lpDirectory:  dirPtr,
+		nShow:        swShowNormal,
+	}
+	info.cbSize = uint32(unsafe.Sizeof(info))
+	ret, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
+	if ret == 0 || info.hInstApp <= 32 {
+		// ShellExecuteW 只能拿到 SE_ERR_ACCESSDENIED(5)，无法区分「用户取消 UAC」
+		// 与「组策略/杀软拦截」；ShellExecuteExW 在用户取消时返回 ERROR_CANCELLED(1223)。
+		if errors.Is(callErr, windows.ERROR_CANCELLED) ||
+			errors.Is(callErr, windows.ERROR_ACCESS_DENIED) ||
+			info.hInstApp == seErrAccessDenied {
 			return errElevationDenied
 		}
-		return fmt.Errorf("ShellExecute(runas) 失败，错误码 %d", ret)
+		if info.hInstApp > 0 && info.hInstApp <= 32 {
+			return fmt.Errorf("ShellExecuteEx(runas) 失败，错误码 %d", info.hInstApp)
+		}
+		if callErr != nil && !errors.Is(callErr, syscall.Errno(0)) {
+			return fmt.Errorf("ShellExecuteEx(runas) 失败: %w", callErr)
+		}
+		return errors.New("ShellExecuteEx(runas) 失败")
+	}
+	if info.hProcess != 0 {
+		_ = windows.CloseHandle(info.hProcess)
 	}
 	return nil
 }
 
-// applyUpdateElevated 用提权助手完成替换：调用后当前进程应当立即退出。
+func utf16PtrOrNil(s string) (*uint16, error) {
+	if s == "" {
+		return nil, nil
+	}
+	return syscall.UTF16PtrFromString(s)
+}
+
+// applyUpdateElevated 用提权助手完成替换：调用成功后当前进程应当立即退出。
 func applyUpdateElevated(next, dir string) error {
+	if strings.TrimSpace(next) == "" || strings.TrimSpace(dir) == "" {
+		return errors.New("更新参数不完整")
+	}
+	// 在请求 UAC 前记录暂存文件哈希；提权助手在授权完成后、替换之前重新校验，
+	// 防止 %TEMP% 中的暂存 exe 在 UAC 等待期间被同用户低权限进程篡改（TOCTOU）。
+	sum, err := fileSHASum(next)
+	if err != nil {
+		return fmt.Errorf("读取待更新程序失败: %w", err)
+	}
 	params := fmt.Sprintf(
-		`--apply-update-from=%s --apply-update-target=%s --apply-update-wait=%d`,
-		quoteArg(next), quoteArg(dir), os.Getpid(),
+		`--apply-update-from=%s --apply-update-target=%s --apply-update-wait=%d --apply-update-sha256=%s`,
+		quoteArg(next), quoteArg(dir), os.Getpid(), sum,
 	)
 	if err := shellExecuteRunAs(next, params, filepath.Dir(next)); err != nil {
-		if err == errElevationDenied {
+		if errors.Is(err, errElevationDenied) {
 			return fmt.Errorf("安装目录不可写，需要管理员权限完成更新，但授权已被取消")
 		}
 		return err
@@ -80,48 +145,215 @@ func applyUpdateElevated(next, dir string) error {
 	return nil
 }
 
-func quoteArg(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+// quoteArg 按 CommandLineToArgvW 规则引用参数：
+// 引号前的反斜杠与结尾反斜杠必须翻倍，字面双引号转义为 \"。
+// 旧实现用 "" 转义且不处理结尾反斜杠，路径以 \ 结尾（如 D:\）时会吞掉后一个参数。
+func quoteArg(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	backslashes := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '\\':
+			backslashes++
+		case '"':
+			for j := 0; j < backslashes*2+1; j++ {
+				b.WriteByte('\\')
+			}
+			b.WriteByte('"')
+			backslashes = 0
+		default:
+			for j := 0; j < backslashes; j++ {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(c)
+			backslashes = 0
+		}
+	}
+	for j := 0; j < backslashes*2; j++ {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+type updateApplyRequest struct {
+	from    string
+	target  string
+	waitPID uint32
+	sha256  string
+}
 
 // updateApplyArgs 解析提权助手命令行，返回 (新 exe, 目标目录, 等待的父进程 PID)。
 func updateApplyArgs(args []string) (from, target string, waitPID int) {
-	for _, a := range args {
-		switch {
-		case strings.HasPrefix(a, "--apply-update-from="):
-			from = strings.Trim(strings.TrimPrefix(a, "--apply-update-from="), `"`)
-		case strings.HasPrefix(a, "--apply-update-target="):
-			target = strings.Trim(strings.TrimPrefix(a, "--apply-update-target="), `"`)
-		case strings.HasPrefix(a, "--apply-update-wait="):
-			waitPID, _ = strconv.Atoi(strings.Trim(strings.TrimPrefix(a, "--apply-update-wait="), `"`))
-		}
-	}
-	return
+	req := parseUpdateApplyRequest(args)
+	return req.from, req.target, int(req.waitPID)
 }
 
-// runUpdateApplier 是提权助手的主体：等父进程退出 → 替换 exe → 拉起新版本。
+func parseUpdateApplyRequest(args []string) updateApplyRequest {
+	var req updateApplyRequest
+	for _, a := range args {
+		a = unquoteOuter(a)
+		switch {
+		case strings.HasPrefix(a, "--apply-update-from="):
+			req.from = cleanUpdateArgValue(strings.TrimPrefix(a, "--apply-update-from="))
+		case strings.HasPrefix(a, "--apply-update-target="):
+			req.target = cleanUpdateArgValue(strings.TrimPrefix(a, "--apply-update-target="))
+		case strings.HasPrefix(a, "--apply-update-wait="):
+			v := unquoteOuter(strings.TrimPrefix(a, "--apply-update-wait="))
+			if pid, err := strconv.ParseUint(v, 10, 32); err == nil {
+				req.waitPID = uint32(pid)
+			}
+		case strings.HasPrefix(a, "--apply-update-sha256="):
+			req.sha256 = strings.ToLower(unquoteOuter(strings.TrimPrefix(a, "--apply-update-sha256=")))
+		}
+	}
+	return req
+}
+
+func unquoteOuter(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func cleanUpdateArgValue(v string) string {
+	v = unquoteOuter(v)
+	if v == "" {
+		return ""
+	}
+	return filepath.Clean(v)
+}
+
+// runUpdateApplier 是提权助手的主体：等父进程退出 → 校验哈希 → 替换 exe → 拉起新版本。
 func runUpdateApplier(from, target string, waitPID int) int {
-	if from == "" || target == "" {
-		fmt.Fprintln(os.Stderr, "apply-update: 参数不完整")
-		return 2
+	req := parseUpdateApplyRequest(os.Args)
+	if from == "" {
+		from = req.from
 	}
-	if waitPID > 0 {
-		// 复用 procwait_windows.go 的等待实现：Windows 上 Process.Signal(0) 不成立，
-		// 必须用 WaitForSingleObject 才算真的「等到退出」。
-		waitPIDGone(uint32(waitPID), 90*time.Second)
+	if target == "" {
+		target = req.target
 	}
-	exePath := filepath.Join(target, "pwnbox.exe")
+	if waitPID <= 0 {
+		waitPID = int(req.waitPID)
+	}
+	if waitPID < 0 || uint64(waitPID) > math.MaxUint32 {
+		waitPID = 0
+	}
+	return runUpdateApplierWithHash(from, target, uint32(waitPID), req.sha256)
+}
+
+func runUpdateApplierWithHash(from, target string, waitPID uint32, expectedSHA256 string) int {
+	// 提权路径下父进程已 os.Exit(0)，update.go 里的 defer 不会执行，暂存目录由这里收尾。
+	defer cleanupUpdateStaging(from)
+	fail := func(format string, args ...any) int {
+		msg := fmt.Sprintf(format, args...)
+		fmt.Fprintln(os.Stderr, "apply-update: "+msg)
+		if applierErrorDialog {
+			messageBox("pwnbox 更新失败", msg, mbOK|mbIconError|mbTopMost|mbSetForeground)
+		}
+		return 1
+	}
+
+	if from == "" || target == "" || !filepath.IsAbs(from) || !filepath.IsAbs(target) {
+		return fail("参数不完整或路径不是绝对路径")
+	}
+	if !isHexSHA256(expectedSHA256) {
+		return fail("缺少有效的更新包 SHA256 校验值，已中止")
+	}
+	exePath := filepath.Join(target, appExeName())
+	if samePath(from, exePath) {
+		return fail("更新源与目标程序相同，已中止")
+	}
+	if waitPID > 0 && !waitPIDGoneOK(waitPID, 90*time.Second) {
+		return fail("等待旧版本退出超时（PID %d），请手动关闭 pwnbox 后重试更新", waitPID)
+	}
+	if err := verifyUpdateSource(from, expectedSHA256); err != nil {
+		return fail("更新包校验未通过，已中止：%v", err)
+	}
+	// 校验与 replaceExe 再次打开源文件之间仍有竞态。先在管理员可控的目标目录
+	// 生成副本，再校验副本；低权限进程无法在替换前篡改它。
+	verified := filepath.Join(target, fmt.Sprintf(".pwnbox-update-verified-%d.exe", os.Getpid()))
+	defer os.Remove(verified)
+	if err := copyFile(from, verified, 0o600); err != nil {
+		return fail("复制已验证更新包失败：%v", err)
+	}
+	if err := verifyUpdateSource(verified, expectedSHA256); err != nil {
+		return fail("更新包副本校验未通过，已中止：%v", err)
+	}
+
 	var lastErr error
 	for i := 0; i < 150; i++ { // 最多 30 秒，等旧进程把文件句柄彻底放掉
-		if lastErr = replaceExe(exePath, from); lastErr == nil {
-			cmd := exec.Command(exePath)
-			cmd.Dir = target
-			if err := cmd.Start(); err != nil {
-				fmt.Fprintf(os.Stderr, "apply-update: 启动新版本失败: %v\n", err)
-				return 1
-			}
+		if lastErr = replaceExe(exePath, verified); lastErr == nil {
+			launchUpdatedApp(exePath, target)
 			return 0
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	fmt.Fprintf(os.Stderr, "apply-update: 替换失败: %v\n", lastErr)
-	return 1
+	return fail("替换主程序失败: %v", lastErr)
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func verifyUpdateSource(from, expectedSHA256 string) error {
+	st, err := os.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("更新源不是普通文件: %s", from)
+	}
+	got, err := fileSHASum(from)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(got, expectedSHA256) {
+		return fmt.Errorf("SHA256 不匹配（实际 %s）", got)
+	}
+	return nil
+}
+
+// cleanupUpdateStaging 只清理 %TEMP% 下由更新流程创建的 pwnbox-update-* 目录，
+// 绝不触碰其它位置（防止命令行传入任意路径时误删目录）。
+func cleanupUpdateStaging(from string) {
+	if from == "" {
+		return
+	}
+	dir := filepath.Dir(from)
+	if !strings.HasPrefix(strings.ToLower(filepath.Base(dir)), "pwnbox-update-") {
+		return
+	}
+	if !samePath(filepath.Dir(dir), os.TempDir()) {
+		return
+	}
+	_ = os.RemoveAll(dir)
+}
+
+func defaultLaunchUpdatedApp(exePath, target string) {
+	// 提权助手持有管理员令牌，直接 exec 会让日常使用的 GUI（含终端与 QEMU）
+	// 一直以管理员身份运行。优先交给用户会话中的 Explorer 以普通权限启动。
+	if cmd := exec.Command("explorer.exe", exePath); cmd.Start() == nil {
+		_ = cmd.Process.Release()
+		return
+	}
+	cmd := exec.Command(exePath)
+	cmd.Dir = target
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "apply-update: 启动新版本失败: %v\n", err)
+		if applierErrorDialog {
+			messageBox("pwnbox 更新", "新版本已就位，但自动启动失败，请手动打开：\n"+exePath,
+				mbOK|mbIconWarning|mbTopMost)
+		}
+		return
+	}
+	_ = cmd.Process.Release()
 }

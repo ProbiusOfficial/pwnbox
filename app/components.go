@@ -254,7 +254,7 @@ type ComponentStatus struct {
 
 // componentRoots 返回组件落地的两个根目录；测试里可替换成临时目录。
 var componentRoots = func() (installRoot, dataRoot string) {
-	return installDir(), currentDataDir()
+	return configuredInstallDir(), currentDataDir()
 }
 
 func componentBaseDir(target string) string {
@@ -272,6 +272,35 @@ func componentBaseDir(target string) string {
 func isWindowsOnlyAsset(asset string) bool {
 	lower := strings.ToLower(strings.TrimSpace(asset))
 	return strings.Contains(lower, "win64") || strings.Contains(lower, "win32") || strings.HasSuffix(lower, ".exe")
+}
+
+func runtimeManifestFile(files []ManifestFile) *ManifestFile {
+	if len(files) == 0 {
+		return nil
+	}
+	for i := range files {
+		if filepath.Base(filepath.FromSlash(files[i].Path)) == runtimeFileName() {
+			return &files[i]
+		}
+	}
+	return &files[0]
+}
+
+func localComponentDiff(path string, files []ManifestFile) bool {
+	expected := runtimeManifestFile(files)
+	if expected == nil {
+		return false
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || expected.Size <= 0 || st.Size() == expected.Size {
+		return false
+	}
+	if expected.Sha256 != "" {
+		if sum, err := fileSHASum(path); err == nil && strings.EqualFold(sum, expected.Sha256) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkComponentFiles 检查组件文件是否齐备。
@@ -296,8 +325,12 @@ func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why strin
 	if goruntime.GOOS != "windows" {
 		switch comp.ID {
 		case "runtime":
-			if _, err := runtimePath(); err == nil {
-				return true, false, ""
+			local := safeJoin(base, runtimeFileName())
+			if local != "" && isExecutableFile(local) {
+				return true, localComponentDiff(local, comp.Files), ""
+			}
+			if path, err := runtimePath(); err == nil {
+				return true, localComponentDiff(path, comp.Files), ""
 			}
 			return false, false, "未找到 " + runtimeFileName()
 		case "qemu":
@@ -307,7 +340,7 @@ func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why strin
 			}
 			return false, false, "未找到 " + qemuBinaryName() + "（请用系统包管理器安装 QEMU）"
 		case "kernel":
-			if note := assetProblem(base); note != "" {
+			if note := assetProblemForArch(base, desktopVMArch); note != "" {
 				return false, false, note
 			}
 			return true, false, ""
@@ -347,10 +380,13 @@ func runtimeDiffNote(path string) string {
 		return ""
 	}
 	c := m.component("runtime")
-	if c == nil || len(c.Files) == 0 {
+	if c == nil {
 		return ""
 	}
-	f := c.Files[0]
+	f := runtimeManifestFile(c.Files)
+	if f == nil {
+		return ""
+	}
 	st, err := os.Stat(path)
 	if err != nil || st.IsDir() || f.Size <= 0 || st.Size() == f.Size {
 		return ""
@@ -458,9 +494,9 @@ func (a *App) FetchComponent(id string) error {
 	if goruntime.GOOS != "windows" && isWindowsOnlyAsset(comp.Asset) {
 		switch id {
 		case "runtime":
-			return fmt.Errorf("当前发布包仅提供 Windows 运行时，Linux 请从源码编译 %s", runtimeFileName())
+			return fmt.Errorf("当前发布包仅提供 Windows 运行时，当前平台请从源码编译 %s", runtimeFileName())
 		case "qemu":
-			return errors.New("当前发布包仅提供 Windows QEMU，Linux 请通过系统包管理器安装 QEMU")
+			return errors.New("当前发布包仅提供 Windows QEMU，当前平台请通过系统包管理器安装 QEMU")
 		default:
 			return fmt.Errorf("组件 %s 仅提供 Windows 安装包", id)
 		}
@@ -592,6 +628,9 @@ func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error 
 		return err
 	}
 	defer zr.Close()
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return err
+	}
 
 	var totalBytes uint64
 	files := 0
@@ -605,15 +644,19 @@ func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error 
 
 	var doneBytes uint64
 	var last time.Time
+	lastPct := -1
 	emit := func(force bool) {
-		if !force && time.Since(last) < 150*time.Millisecond {
-			return
-		}
-		last = time.Now()
 		pct := startPct
 		if totalBytes > 0 {
 			pct = startPct + int(float64(doneBytes)/float64(totalBytes)*float64(spanPct))
 		}
+		// 快盘上大文件可能在 150ms 内解完。百分比前进时必须立即发一帧，
+		// 同百分比内才按时间节流，否则测试和 UI 都只能看到 65% 与 90%。
+		if !force && pct == lastPct && time.Since(last) < 150*time.Millisecond {
+			return
+		}
+		last = time.Now()
+		lastPct = pct
 		a.emitComp(tag, "install", pct,
 			fmt.Sprintf("解压 %d 个文件 · %s / %s", files, humanMB(int64(doneBytes)), humanMB(int64(totalBytes))))
 	}
@@ -628,6 +671,9 @@ func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error 
 		if dst == "" {
 			return fmt.Errorf("压缩包条目路径非法：%s", f.Name)
 		}
+		if err := ensureResolvedPathWithin(base, dst); err != nil {
+			return fmt.Errorf("压缩包条目 %s: %w", f.Name, err)
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
@@ -638,6 +684,11 @@ func (a *App) unzipInto(zipPath, base, tag string, startPct, spanPct int) error 
 		out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 		if err != nil {
 			rc.Close()
+			return err
+		}
+		if err := out.Chmod(0o755); err != nil {
+			rc.Close()
+			out.Close()
 			return err
 		}
 		for {
@@ -690,6 +741,47 @@ func safeJoin(base, rel string) string {
 		return ""
 	}
 	return dst
+}
+
+// ensureResolvedPathWithin 在词法 safeJoin 之外再解析目标已有的祖先目录，防止
+// data/qemu 等符号链接把解压/复制穿透到根目录之外。
+func ensureResolvedPathWithin(base, target string) error {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	if !isInside(absBase, absTarget) {
+		return fmt.Errorf("目标不在根目录内")
+	}
+	resolvedBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return fmt.Errorf("无法解析根目录: %w", err)
+	}
+	probe := absTarget
+	for {
+		if _, err := os.Lstat(probe); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(probe)
+		if samePath(parent, probe) {
+			break
+		}
+		probe = parent
+	}
+	resolvedProbe, err := filepath.EvalSymlinks(probe)
+	if err != nil {
+		return fmt.Errorf("无法解析目标祖先: %w", err)
+	}
+	if !isInside(resolvedBase, resolvedProbe) {
+		return fmt.Errorf("目标祖先链接到根目录之外：%s", resolvedProbe)
+	}
+	return nil
 }
 
 func moveFile(src, dst string) error {
@@ -775,8 +867,8 @@ func (a *App) ExportComponents(dst string) error {
 
 // ---------- 裸 exe 在线安装 ----------
 
-// PrepareInstall 只做目录创建与设置登记，不释放任何文件。
-// 裸 pwnbox.exe（12.6MB）走这条路：目录先备好，组件随后从网上拉。
+// PrepareInstall 做目录创建、应用归位与设置登记，组件随后从网上拉取。
+// 裸程序与不含 payload 的 macOS .app 都走这条路。
 func (a *App) PrepareInstall(installDir, dataDir string) error {
 	installDir = strings.TrimSpace(installDir)
 	dataDir = strings.TrimSpace(dataDir)
@@ -784,7 +876,12 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 		return errors.New("安装位置与数据目录都必须填写")
 	}
 	// 目录选择阶段的硬校验：逗号/不可写/空间不足，一律提前说清楚。
-	if err := validateSetupPaths(installDir, dataDir); err != nil {
+	// .app 已在当前目录时只使用现有 bundle，不要求 /Applications 可写。
+	validateInstallDir := installDir
+	if bundle := appBundlePath(); bundle != "" && samePath(installDir, filepath.Dir(bundle)) {
+		validateInstallDir = ""
+	}
+	if err := validateSetupPaths(validateInstallDir, dataDir); err != nil {
 		return err
 	}
 	for _, sub := range []string{"initramfs", "kernels", "images", "run", "incoming"} {
@@ -802,10 +899,20 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 	if err != nil {
 		return err
 	}
-	destExe := filepath.Join(installDir, appExeName())
-	if !samePath(exe, destExe) {
-		if err := copyFile(exe, destExe, 0o755); err != nil {
-			return fmt.Errorf("复制主程序到安装目录失败: %w", err)
+	if bundle := appBundlePath(); bundle != "" {
+		destBundle := filepath.Join(installDir, filepath.Base(bundle))
+		if !samePath(bundle, destBundle) {
+			var copied int64
+			if err := copyTreeProgress(bundle, destBundle, &copied, func(string, int64) {}); err != nil {
+				return fmt.Errorf("复制应用包到安装目录失败: %w", err)
+			}
+		}
+	} else {
+		destExe := filepath.Join(installDir, appExeName())
+		if !samePath(exe, destExe) {
+			if err := copyFile(exe, destExe, 0o755); err != nil {
+				return fmt.Errorf("复制主程序到安装目录失败: %w", err)
+			}
 		}
 	}
 	_ = registerInstall(installDir, dataDir)
@@ -1011,47 +1118,148 @@ func (a *App) ImportBundleDialog() (string, error) {
 	return a.ImportBundle(path)
 }
 
-// ImportBundle 把离线包解开到数据目录。
-// 包内结构就是导出时的 data/ 结构（qemu/、initramfs/、kernels/、incoming/），
-// 所以不必逐个组件判断，解完重新扫一遍状态即可。
+// ImportBundle 先解到独立暂存区并核对，再合并进数据目录。这样外部整包不会
+// 未经检查直接覆盖正在使用的 runtime，也不会把“文件不同”登记成官方原包。
 func (a *App) ImportBundle(path string) (string, error) {
 	installRoot, dataRoot := componentRoots()
-	if dataRoot == "" {
-		return "", errors.New("无法定位数据目录")
+	if dataRoot == "" || installRoot == "" {
+		return "", errors.New("无法定位安装或数据目录")
 	}
-	a.emitComp("bundle", "install", 5, "解压离线包")
-	if err := a.unzipInto(path, dataRoot, "bundle", 5, 62); err != nil {
+	if err := os.MkdirAll(dataRoot, 0o755); err != nil {
+		return "", err
+	}
+	staging, err := os.MkdirTemp(dataRoot, ".bundle-import-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(staging)
+
+	a.emitComp("bundle", "install", 5, "解压离线包到暂存区")
+	if err := a.unzipInto(path, staging, "bundle", 5, 62); err != nil {
 		return "", err
 	}
 
 	var notes []string
-
-	// 运行时不属于数据目录，包里放在根上，得挪到安装目录才认
-	rtSrc := filepath.Join(dataRoot, runtimeFileName())
-	if _, err := os.Stat(rtSrc); err == nil {
-		a.emitComp("bundle", "install", 70, "安放运行时")
-		if err := moveFile(rtSrc, filepath.Join(installRoot, runtimeFileName())); err != nil {
-			notes = append(notes, "运行时没能落到安装目录："+err.Error())
-		}
+	manifest, manifestErr := loadManifest()
+	if manifestErr != nil {
+		notes = append(notes, "组件清单不可用，运行时不会自动覆盖")
 	}
 
-	// 文件都已就位，按清单核对一遍再登记，状态立刻能变绿。
-	// 核对不上的要说明原因——否则用户只看到「未安装」，不知道缺什么。
-	if m, err := loadManifest(); err == nil {
-		a.emitComp("bundle", "install", 75, "核对文件")
-		var incomplete []string
-		for i := range m.Components {
-			c := &m.Components[i]
+	var runtimeSrc string
+	if manifestErr == nil {
+		a.emitComp("bundle", "install", 68, "核对暂存文件")
+		for i := range manifest.Components {
+			c := &manifest.Components[i]
 			if c.Kind != "zip" {
 				continue
 			}
-			ok, _, why := checkComponentFiles(c)
+			if c.ID == "runtime" {
+				candidates := []string{filepath.Join(staging, runtimeFileName())}
+				if len(c.Files) > 0 {
+					candidates = append(candidates, safeJoin(staging, c.Files[0].Path))
+				}
+				for _, candidate := range candidates {
+					if candidate != "" && isExecutableFile(candidate) {
+						runtimeSrc = candidate
+						break
+					}
+				}
+				if runtimeSrc != "" && localComponentDiff(runtimeSrc, c.Files) {
+					notes = append(notes, "runtime 与清单构建不同，将按本地构建登记")
+				}
+				continue
+			}
+			var missing, mismatched []string
+			for _, f := range c.Files {
+				p := safeJoin(staging, f.Path)
+				if p == "" {
+					missing = append(missing, f.Path)
+					continue
+				}
+				got, err := fileSHASum(p)
+				if err != nil {
+					missing = append(missing, f.Path)
+					continue
+				}
+				if f.Sha256 != "" && !strings.EqualFold(got, f.Sha256) {
+					mismatched = append(mismatched, f.Path)
+				}
+			}
+			if len(missing) > 0 {
+				notes = append(notes, fmt.Sprintf("%s 未完整包含（缺 %s）", c.ID, strings.Join(shortList(missing), "、")))
+			} else if len(mismatched) > 0 {
+				notes = append(notes, fmt.Sprintf("%s 有 %d 个文件与清单不同", c.ID, len(mismatched)))
+			}
+		}
+	}
+
+	if runtimeSrc != "" {
+		a.emitComp("bundle", "install", 70, "安放运行时")
+		if goruntime.GOOS == "darwin" && appBundlePath() != "" {
+			notes = append(notes, "macOS .app 使用包内 runtime，未覆盖签名内容")
+		} else {
+			if err := os.MkdirAll(installRoot, 0o755); err != nil {
+				return "", err
+			}
+			runtimeDst := filepath.Join(installRoot, runtimeFileName())
+			if err := ensureResolvedPathWithin(installRoot, runtimeDst); err != nil {
+				return "", err
+			}
+			if err := copyFile(runtimeSrc, runtimeDst, 0o755); err != nil {
+				return "", fmt.Errorf("运行时没能落到安装目录：%w", err)
+			}
+		}
+		if err := os.Remove(runtimeSrc); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return "", err
+	}
+	a.emitComp("bundle", "install", 74, "写入数据目录")
+	for _, entry := range entries {
+		src := filepath.Join(staging, entry.Name())
+		dst := filepath.Join(dataRoot, entry.Name())
+		if err := ensureResolvedPathWithin(dataRoot, dst); err != nil {
+			return "", err
+		}
+		if entry.IsDir() {
+			if err := copyTree(src, dst); err != nil {
+				return "", fmt.Errorf("复制 %s 失败：%w", entry.Name(), err)
+			}
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return "", err
+		}
+		if info.Mode().IsRegular() {
+			if err := copyFile(src, dst, info.Mode().Perm()); err != nil {
+				return "", fmt.Errorf("复制 %s 失败：%w", entry.Name(), err)
+			}
+		}
+	}
+
+	if manifestErr == nil {
+		var incomplete []string
+		for i := range manifest.Components {
+			c := &manifest.Components[i]
+			if c.Kind != "zip" {
+				continue
+			}
+			ok, diff, why := checkComponentFiles(c)
 			if !ok {
 				incomplete = append(incomplete, fmt.Sprintf("%s（%s）", c.ID, why))
 				continue
 			}
+			recordedHash := c.Sha256
+			if diff {
+				recordedHash = ""
+			}
 			_ = saveComponentRecord(componentRecord{
-				ID: c.ID, Version: c.Version, Sha256: c.Sha256,
+				ID: c.ID, Version: c.Version, Sha256: recordedHash,
 				Installed: time.Now().Format(time.RFC3339),
 			})
 		}
@@ -1060,12 +1268,11 @@ func (a *App) ImportBundle(path string) (string, error) {
 		}
 	}
 
-	// 离线包内含镜像 tar 时自动导入，无需用户再次操作
 	matches, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.tar"))
 	matches2, _ := filepath.Glob(filepath.Join(dataRoot, "incoming", "*.oci"))
 	matches = append(matches, matches2...)
 	if len(matches) > 0 {
-		a.emitComp("bundle", "install", 80, "导入镜像（耗时取决于磁盘）")
+		a.emitComp("bundle", "install", 82, "导入镜像（耗时取决于磁盘）")
 		if _, err := a.importImageFrom(matches[0]); err != nil {
 			notes = append(notes, "镜像导入失败："+err.Error())
 		}

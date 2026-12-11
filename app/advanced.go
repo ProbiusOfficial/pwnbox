@@ -228,12 +228,16 @@ func qemuExecutableDir(exe string) string {
 
 func qemuExecutableDirIn(dir string) string {
 	for _, name := range qemuExecutableNames() {
-		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
+		if isExecutableFile(filepath.Join(dir, name)) {
 			return dir
 		}
 	}
 	if matches, _ := filepath.Glob(filepath.Join(dir, qemuExecutableGlob())); len(matches) > 0 {
-		return dir
+		for _, match := range matches {
+			if isExecutableFile(match) {
+				return dir
+			}
+		}
 	}
 	return ""
 }

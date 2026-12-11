@@ -3,6 +3,23 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const HOME = '/root';
 const WORKSPACE = '/root/workspace';
 
+const hostPlatformReady = (async () => {
+  try {
+    const info = await window.runtime?.Environment?.();
+    if (info?.platform) return info.platform;
+  } catch (_) { /* 浏览器预览等非 Wails 环境走 UA 兜底 */ }
+  const ua = navigator.userAgent || '';
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Mac OS X|Macintosh/i.test(ua)) return 'darwin';
+  return 'linux';
+})();
+let hostPlatform = '';
+hostPlatformReady.then((p) => {
+  hostPlatform = p;
+  document.documentElement.dataset.platform = p;
+  applyPlatformUI();
+});
+
 let panes = [];
 // 页签 = 一组 pane（split 树）。root 为 {k:'leaf',id,el} 或 {k:'split',dir,ratio,el,a,b,parent,slot}
 let groups = [];
@@ -108,20 +125,23 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// 以下三个是客户机（Linux 容器）内路径，固定用 POSIX 语义；宿主路径用 joinHostPath。
 function joinPath(dir, name) {
   if (!name) return dir;
   if (name.startsWith('/')) return name;
-  return (dir === '/' ? '' : dir) + '/' + name;
+  const base = String(dir || '').replace(/\/+$/, '');
+  return (base || '') + '/' + name;
 }
 
 function baseName(p) {
-  const parts = p.split('/').filter(Boolean);
+  const parts = String(p || '').split('/').filter(Boolean);
   return parts[parts.length - 1] || '/';
 }
 
 function dirName(p) {
-  const i = p.lastIndexOf('/');
-  return i <= 0 ? HOME : p.slice(0, i);
+  const s = String(p || '').replace(/\/+$/, '');
+  const i = s.lastIndexOf('/');
+  return i <= 0 ? '/' : s.slice(0, i);
 }
 
 const ICON_MAP = {
@@ -962,7 +982,7 @@ async function loadTree() {
 
 function renderTree() {
   treeEl.innerHTML = '';
-  if (currentDir !== HOME) {
+  if (currentDir !== HOME && currentDir !== '/') {
     const row = document.createElement('div');
     row.className = 'tree-row';
     row.innerHTML = '<span class="ic">◂</span><span class="nm">..</span>';
@@ -1530,7 +1550,7 @@ $('#usePortableDir').addEventListener('click', async () => {
     const dir = await api.DefaultDataDir();
     const ok = await askConfirm({
       title: '切换数据目录',
-      message: '将数据目录恢复为默认位置（用户目录下的 .helloctf）？镜像与内核会复制过去，虚拟机磁盘将重建。',
+      message: '将数据目录恢复为默认位置？镜像与内核会复制过去，虚拟机磁盘将重建。',
       detail: dir,
       okText: '继续',
     });
@@ -1696,7 +1716,7 @@ document.querySelectorAll('.adv-pick').forEach((btn) => {
     try {
       const dir = await api.PickFolder(btn.dataset.title || '选择目录', input.value.trim());
       if (!dir) return;
-      input.value = dir.replace(/[\/]+$/, '');
+      input.value = trimHostDir(dir);
       input.focus();
     } catch (err) {
       toast(err.message || String(err), 'error');
@@ -1914,9 +1934,13 @@ async function refreshSettings() {
     const raw = await api.DaemonHealth();
     const h = JSON.parse(raw);
     const dep = (h.dependencies || []).find((d) => d.name === 'Accelerator');
-    const accel = dep?.status === 'ok' ? 'WHPX' : 'TCG';
-    $('#setHealth').textContent = dep?.status === 'ok' ? '正常' : (dep?.detail || '检查中');
-    $('#setAccel').textContent = dep?.status === 'ok' ? 'WHPX 硬件加速' : 'TCG 软件模拟';
+    const hwOK = dep?.status === 'ok';
+    const reported = /^(KVM|HVF|WHPX)\b/i.exec(dep?.detail || '')?.[1]?.toUpperCase();
+    const accel = hwOK
+      ? (reported || (hostPlatform === 'darwin' ? 'HVF' : hostPlatform === 'linux' ? 'KVM' : 'WHPX'))
+      : 'TCG';
+    $('#setHealth').textContent = hwOK ? '正常' : (dep?.detail || '检查中');
+    $('#setAccel').textContent = hwOK ? `${accel} 硬件加速` : 'TCG 软件模拟';
     $('#stAccel').textContent = accel;
   } catch (err) { $('#setHealth').textContent = err.message || String(err); }
   const rawOn = await api.RawControlEnabled();
@@ -1951,7 +1975,7 @@ function renderUpdate(st) {
   $('#updSize').textContent = `${fmtBytes(st.downloadSize)}${st.patchAsset ? ' · 差分补丁' : ' · 完整程序'}`;
   $('#updHint').textContent = st.components
     ? `程序更新后再装 ${st.components} 个落后组件（见下方列表），镜像与虚拟机体不在程序更新里。`
-    : '只替换 pwnbox.exe，镜像与虚拟机体不受影响。';
+    : '只替换程序本体，镜像与虚拟机体不受影响。';
   $('#updApply').hidden = false;
 }
 
@@ -1978,10 +2002,49 @@ async function checkUpdate(quiet) {
 
 $('#updCheck').addEventListener('click', () => checkUpdate(false));
 
+// 宿主路径分隔符：盘符（C:\ 或 C:/）与 UNC（\\server\share）用反斜杠，其余按 Unix 处理。
+function hostPathSep(p) {
+  const s = String(p || '');
+  return (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(s) || (s.includes('\\') && !s.startsWith('/'))) ? '\\' : '/';
+}
+
+// 去掉目录末尾分隔符，但保留根目录（/、C:\、C:/），避免把 D:\ 裁成盘符相对路径 D:。
+function trimHostDir(p) {
+  const s = String(p || '').trim();
+  if (/^(?:[a-zA-Z]:)?[\\/]$/.test(s)) return s;
+  return s.replace(/[\\/]+$/, '');
+}
+
 function joinHostPath(base, ...parts) {
-  const b = String(base || '').replace(/[\\/]+$/, '');
-  const sep = b.includes('\\') && !b.startsWith('/') ? '\\' : '/';
-  return [b, ...parts].filter(Boolean).join(sep);
+  const raw = String(base || '').trim();
+  const tail = parts
+    .map((p) => String(p ?? '').trim().replace(/^[\\/]+|[\\/]+$/g, ''))
+    .filter(Boolean);
+  if (!raw) return tail.join('/');
+  const sep = hostPathSep(raw);
+  const stripped = sep === '\\'
+    ? raw.replace(/\//g, '\\').replace(/\\+$/, '')
+    : raw.replace(/\/+$/, '');
+  if (!stripped || /^[a-zA-Z]:$/.test(stripped)) {
+    const prefix = stripped + sep;
+    return tail.length ? prefix + tail.join(sep) : prefix;
+  }
+  return [stripped, ...tail].join(sep);
+}
+
+// macOS .app 形态：可执行文件在 <App>.app/Contents/MacOS/ 下，安装位置是 .app 的父目录，
+// 数据目录默认在 ~/Library/Application Support/pwnbox/data，不随安装位置派生。
+function isMacAppBundle(st) {
+  if (!st) return false;
+  const payloadDir = String(st.payload_dir || '').replace(/\\/g, '/');
+  if (/\.app\/Contents\/MacOS$/.test(payloadDir)) return true;
+  return hostPlatform === 'darwin' && /\/Library\/Application Support\/pwnbox\/data\/?$/.test(String(st.default_data_dir || ''));
+}
+
+function localDateStamp(d = new Date()) {
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}${m}${day}`;
 }
 
 $('#exportComp')?.addEventListener('click', async () => {
@@ -1990,11 +2053,18 @@ $('#exportComp')?.addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = '导出中…';
   try {
-    const dir = (await api.DataDir()) || '';
-    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const dst = joinHostPath(dir, 'export', `pwnbox-components-${stamp}.zip`);
+    const dir = trimHostDir(await api.DataDir());
+    if (!dir) throw new Error('无法确定数据目录，请先在「数据目录」面板确认路径');
+    const dst = joinHostPath(dir, 'export', `pwnbox-components-${localDateStamp()}.zip`);
     await api.ExportComponents(dst);
-    toast('离线包已导出：' + dst, 'ok');
+    const open = await askConfirm({
+      title: '离线包已导出',
+      message: '组件离线包已生成（不含虚拟机磁盘）。',
+      detail: dst,
+      okText: '打开数据目录',
+      cancelText: '关闭',
+    });
+    if (open) await api.OpenDataDir();
   } catch (err) {
     toast((err && err.message) || String(err), 'error');
   } finally {
@@ -2006,8 +2076,13 @@ $('#exportComp')?.addEventListener('click', async () => {
 // 导入离线包：解压到数据目录，组件状态随后自动刷新
 async function importBundle(btn) {
   const label = btn ? btn.textContent : '';
+  if (importBusy || compFetchBusy) {
+    toast('已有组件正在安装，请等待完成', 'warn');
+    return;
+  }
   if (btn) { btn.disabled = true; btn.textContent = '导入中…'; }
-  if (importBusy) { if (btn) { btn.disabled = false; btn.textContent = label; } return; }
+  document.querySelectorAll('button[data-comp], button[data-import]').forEach((b) => { b.disabled = true; });
+  compProgressTarget = $('#setupWizard')?.hidden ? 'settings' : 'wizard';
   // 离线包里带的不只是散文件，往往还有一个 500MB+ 的镜像 tar：
   // 同样要把 Go 侧的字节进度接上，否则「解压离线包」会在 5% 上钉死好几分钟。
   importBusy = true;
@@ -2015,24 +2090,33 @@ async function importBundle(btn) {
   importLast = { pct: 0, read: 0, total: 0, done: false };
   transferActive = false;
   transferSpan = [85, 96];
-  const bar = $('#setupImportBar');
+  const { bar, txt } = compProgressEls();
   if (bar) bar.hidden = false;
   const clock = setInterval(renderWizardImport, 1000);
   try {
     const note = await api.ImportBundleDialog();
     if (note !== '已取消') {
+      if (txt) {
+        txt.style.color = note ? 'var(--danger)' : '';
+        txt.textContent = note ? `离线包已导入，注意：${note}` : '离线包已导入';
+      }
+      if (!note && bar) bar.hidden = true;
       toast(note ? `离线包已导入，注意：${note}` : '离线包已导入', note ? 'error' : 'ok');
-      await renderComponents();
-      await renderSettingsComponents();
+    } else if (bar) {
+      bar.hidden = true;
     }
   } catch (err) {
-    toast((err && err.message) || String(err), 'error');
+    const msg = (err && err.message) || String(err);
+    if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = '导入失败：' + msg; }
+    toast(msg, 'error');
   } finally {
     clearInterval(clock);
     importBusy = false;
+    compProgressTarget = null;
     transferActive = false;
     transferSpan = [0, 100];
     if (btn) { btn.disabled = false; btn.textContent = label; }
+    await Promise.all([renderComponents(), renderSettingsComponents()]);
   }
 }
 
@@ -2460,6 +2544,7 @@ window.runtime.EventsOn('pwnbox:boot', (p) => {
 });
 
 async function boot() {
+  await hostPlatformReady;
   hideBootError();
   setStatus('连接中…', 'busy');
   try {
@@ -2530,17 +2615,23 @@ const wizard = { step: 1, installDir: '', dataDir: '', status: null, busy: false
 let wizardSuppressed = false;
 
 function wizRenderChecks(st) {
+  const runtimeMissing = hostPlatform === 'windows' ? '缺失（不完整的分发包）' : '未找到（可在线下载或从源码编译）';
+  const qemuMissing = hostPlatform === 'darwin'
+    ? '未找到（可执行 brew install qemu 安装）'
+    : hostPlatform === 'linux'
+      ? '未找到（请用系统包管理器安装，如 apt install qemu-system-x86）'
+      : '缺失（不完整的分发包）';
   const items = [
-    { ok: st.runtime_ok, label: '运行时', note: st.runtime_ok ? (st.runtime_note || '已找到') : (st.runtime_note || '缺失（不完整的分发包）') },
-    { ok: st.qemu_ok, label: 'QEMU', note: st.qemu_ok ? '已找到' : '缺失（不完整的分发包）' },
+    { ok: st.runtime_ok, label: '运行时', note: st.runtime_ok ? (st.runtime_note || '已找到') : (st.runtime_note || runtimeMissing) },
+    { ok: st.qemu_ok, label: 'QEMU', note: st.qemu_ok ? '已找到' : qemuMissing },
     { ok: st.assets_ok, label: '启动资产', note: st.assets_note || '缺失' },
     { ok: st.image_ok, label: '工具链镜像', note: st.image_ok ? st.image_tag : '未导入，稍后可补' },
   ];
   const el = $('#setupChecks');
   if (!el) return;
   el.innerHTML = items.map((i) => `<li data-ok="${i.ok ? 1 : 0}"><span class="mark">${i.ok ? '●' : '○'}</span><b>${esc(i.label)}</b><span>${esc(i.note)}</span></li>`).join('');
-  // 只在运行文件真缺的时候提示"安装包不完整"；已装好的环境本来就没有 assets/ 目录
-  if (!st.payload_ok && (!st.runtime_ok || !st.qemu_ok || !st.assets_ok)) {
+  // exe 同级 qemu/ 与 assets/ 是 Windows 分发包约定；macOS .app 与 Linux 用系统 QEMU 或组件下载。
+  if (hostPlatform === 'windows' && !st.payload_ok && (!st.runtime_ok || !st.qemu_ok || !st.assets_ok)) {
     el.insertAdjacentHTML('beforeend', '<li data-ok="0"><span class="mark">○</span><b>安装包</b><span>当前目录没有 qemu/ 与 assets/，请用完整安装包运行</span></li>');
   }
 }
@@ -2592,20 +2683,45 @@ function wizShow(step) {
   }
 }
 
-// 数据目录恒为 <安装位置>\data：用户仅选择安装位置，数据目录随之派生，不再二次询问。
-// 默认安装位置由后端给出（~/.helloctf\pwnbox），故默认数据目录为 ...\pwnbox\data；
-// 已有配置时沿用原值，避免重装改变位置。
+// Windows / Linux / macOS 裸二进制：数据目录默认派生为 <安装位置>/data，随安装位置联动。
+// macOS .app：安装位置是 pwnbox.app 的父目录，数据目录默认固定在 Application Support，不联动。
 function derivedDataDir(installDir) {
   return installDir ? joinHostPath(installDir, 'data') : '';
 }
 
+function renderWizardPaths() {
+  const macApp = isMacAppBundle(wizard.status);
+  const installEl = $('#setupInstallPath');
+  const dataEl = $('#setupDataPath');
+  if (installEl) {
+    installEl.textContent = wizard.installDir || '（未确定）';
+    installEl.title = wizard.installDir || '';
+  }
+  if (dataEl) {
+    dataEl.textContent = wizard.dataDir || '（未确定）';
+    dataEl.title = wizard.dataDir || '';
+  }
+  const tag = $('#setupDataTag');
+  const hint = $('#setupPathHint');
+  if (macApp) {
+    if (tag) tag.textContent = '固定位置';
+    if (hint) hint.textContent = '应用将安装为所选目录下的 pwnbox.app（已在该目录则原地安装）；macOS 应用包形态的数据目录默认位于「~/Library/Application Support/pwnbox/data」，不随安装位置变更。';
+  } else if (hostPlatform === 'windows') {
+    if (tag) tag.textContent = '自动跟随';
+    if (hint) hint.textContent = '只需选择一次安装位置：数据目录固定为「安装位置\\data」，默认位于用户目录的 .helloctf\\pwnbox 下；如需安装到其他磁盘，请修改上方路径。';
+  } else {
+    if (tag) tag.textContent = '自动跟随';
+    if (hint) hint.textContent = '只需选择一次安装位置：数据目录固定为「安装位置/data」，默认位于用户目录的 .helloctf/pwnbox 下；如需安装到其他位置，请修改上方路径。';
+  }
+}
+
 async function openWizard(st) {
+  await hostPlatformReady;
   wizard.status = st || (await api.EnvStatus());
   wizard.failed = false;
   wizard.installDir = wizard.status.install_dir || '';
-  wizard.dataDir = wizard.status.data_dir || derivedDataDir(wizard.installDir);
-  $('#setupInstallPath').textContent = wizard.installDir || '（未确定）';
-  $('#setupDataPath').textContent = wizard.dataDir || '（未确定）';
+  wizard.dataDir = wizard.status.data_dir || (isMacAppBundle(wizard.status) ? '' : derivedDataDir(wizard.installDir));
+  renderWizardPaths();
   wizRenderChecks(wizard.status);
   $('#setupWizard').hidden = false;
   const envReady = wizard.status.runtime_ok && wizard.status.qemu_ok && wizard.status.assets_ok;
@@ -2625,17 +2741,29 @@ async function pickFolder(title, def) {
 }
 
 $('#setupPickInstall')?.addEventListener('click', async () => {
-  const prevDerived = derivedDataDir(wizard.installDir);
-  const d = await pickFolder('选择安装位置', wizard.installDir);
+  const macApp = isMacAppBundle(wizard.status);
+  const prevDerived = macApp ? '' : derivedDataDir(wizard.installDir);
+  const d = await pickFolder(macApp ? '选择 pwnbox.app 安装到的目录' : '选择安装位置', wizard.installDir);
   if (!d) return;
-  wizard.installDir = d.replace(/[\\/]+$/, '');
-  $('#setupInstallPath').textContent = wizard.installDir;
-  // 数据目录仍为派生值时随安装目录更新；若已有独立配置（st.data_dir）则保持不变，
-  // 避免重装时迁移用户已有数据。
-  if (!wizard.dataDir || wizard.dataDir === prevDerived) {
-    wizard.dataDir = derivedDataDir(wizard.installDir);
-    $('#setupDataPath').textContent = wizard.dataDir;
+  let picked = trimHostDir(d);
+  if (macApp) {
+    // 目录框里直接选中 pwnbox.app（或进入 Contents/MacOS）时，归位到 .app 的父目录，
+    // 避免 PrepareInstall 把应用包嵌套复制成 pwnbox.app/pwnbox.app。
+    const marker = '.app/Contents/MacOS';
+    const idx = picked.indexOf(marker);
+    const bundlePath = idx >= 0 ? picked.slice(0, idx + 4) : (/\.app$/i.test(picked) ? picked : '');
+    if (bundlePath) {
+      picked = trimHostDir(dirName(bundlePath));
+      toast('已定位到 pwnbox.app 所在目录', 'ok');
+    }
   }
+  wizard.installDir = picked;
+  // 数据目录仍为派生值时随安装目录更新；macOS .app 或已有独立配置（st.data_dir）则保持不变，
+  // 避免重装时迁移用户已有数据。
+  if (!macApp && (!wizard.dataDir || wizard.dataDir === prevDerived)) {
+    wizard.dataDir = derivedDataDir(wizard.installDir);
+  }
+  renderWizardPaths();
 });
 
 window.runtime.EventsOn('pwnbox:install', (p) => {
@@ -2692,16 +2820,14 @@ let transferActive = false;
 let transferSpan = [0, 100];
 
 function renderWizardImport() {
-  const bar = $('#setupImportBar');
+  const { bar, fill, txt } = compProgressEls();
   if (!bar || bar.hidden) return;
   const p = importLast;
   const rawPct = Math.max(0, Math.min(100, p.pct || 0));
   const pct = transferActive
     ? transferSpan[0] + Math.round(rawPct * (transferSpan[1] - transferSpan[0]) / 100)
     : rawPct;
-  const fill = $('#setupImportFill');
   if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
-  const txt = $('#setupImportText');
   if (!txt) return;
   const secs = importStartAt ? Math.max(0, Math.round((Date.now() - importStartAt) / 1000)) : 0;
   txt.style.color = '';
@@ -2878,16 +3004,43 @@ async function renderComponents() {
 async function renderSettingsComponents() {
   const list = $('#settingsCompList');
   if (!list) return;
+  let comps = [];
+  let why = '';
   try {
-    const comps = (await api.ComponentsStatus()) || [];
-    fillComponentList(list, comps);
-    const behind = comps.filter((c) => c.state !== 'ok').length;
-    const el = $('#updComponents');
-    if (el) el.textContent = behind ? `${behind} 项待安装` : '全部就绪';
+    comps = (await api.ComponentsStatus()) || [];
   } catch (err) {
-    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
-      <span class="comp-name"><b>获取组件清单失败</b><i>${esc(err.message || String(err))}</i></span></div>`;
+    why = err.message || String(err);
   }
+  if (!comps.length && !why) {
+    try { why = await api.ComponentsError(); } catch (_) { /* 早期版本没有这个接口 */ }
+  }
+  const el = $('#updComponents');
+  if (!comps.length) {
+    list.innerHTML = `<div class="comp-row" data-state="missing"><span class="comp-dot"></span>
+      <span class="comp-name"><b>获取组件清单失败</b><i>${esc(why || '请检查网络，或使用「导入离线包」')}</i></span>
+      <button class="btn sm ghost" data-retry-settings="1" type="button">重试</button></div>`;
+    const retry = list.querySelector('button[data-retry-settings]');
+    if (retry) retry.addEventListener('click', () => renderSettingsComponents());
+    if (el) el.textContent = '读取失败';
+    return;
+  }
+  fillComponentList(list, comps);
+  const behind = comps.filter((c) => c.state !== 'ok').length;
+  if (el) el.textContent = behind ? `${behind} 项待安装` : '全部就绪';
+}
+
+// 组件/离线包进度条：操作发起时锁定在向导或设置页，避免中途收起向导后进度跳到另一块 DOM。
+let compProgressTarget = null;
+let compFetchBusy = false;
+
+function compProgressEls() {
+  const inWizard = compProgressTarget
+    ? compProgressTarget === 'wizard'
+    : !$('#setupWizard')?.hidden;
+  if (inWizard) {
+    return { bar: $('#setupImportBar'), fill: $('#setupImportFill'), txt: $('#setupImportText') };
+  }
+  return { bar: $('#updBar'), fill: $('#updFill'), txt: $('#updText') };
 }
 
 function syncComponentsNext() {
@@ -2914,19 +3067,17 @@ function syncComponentsNext() {
 
 // 本地导入：网络差或没网时，从 U 盘/网盘拿到的包直接装
 async function importComponent(id) {
-  if (importBusy) return; // 一次只导一个：连点不再排成一串 500MB 的活
-  const row = document.querySelector(`.comp-row[data-id="${id}"]`);
-  const btn = row ? row.querySelector('button[data-import]') : null;
-  if (btn) { btn.disabled = true; btn.textContent = '选择文件…'; }
-  const bar = $('#setupImportBar');
-  const fill = $('#setupImportFill');
-  const txt = $('#setupImportText');
+  if (importBusy || compFetchBusy) {
+    toast('已有组件正在安装，请等待完成', 'warn');
+    return;
+  }
+  compProgressTarget = $('#setupWizard')?.hidden ? 'settings' : 'wizard';
+  document.querySelectorAll('button[data-comp], button[data-import]').forEach((b) => { b.disabled = true; });
+  const { bar, fill, txt } = compProgressEls();
   if (bar) bar.hidden = false;
   if (fill) { fill.style.width = '0%'; fill.style.background = 'var(--primary)'; }
   if (txt) { txt.style.color = ''; txt.textContent = '等待选择文件…'; }
 
-  // 以前这条路径完全不接进度：importBusy 一直是 false，Go 侧发来的
-  // pwnbox:import（镜像字节进度）被直接丢弃，粘贴 546MB 镜像时界面一个字都不动。
   importBusy = true;
   importStartAt = Date.now();
   importLast = { pct: 0, read: 0, total: 0, done: false };
@@ -2934,43 +3085,43 @@ async function importComponent(id) {
   transferSpan = [85, 96];
   const clock = setInterval(renderWizardImport, 1000);
 
-  let note = '';
   try {
-    note = await api.ImportComponentDialog(id);
+    const note = await api.ImportComponentDialog(id);
+    if (note === '已取消') {
+      if (bar) bar.hidden = true;
+      if (txt) txt.textContent = '';
+      return;
+    }
+    if (note) {
+      if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = '已导入，注意：' + note; }
+    } else {
+      if (bar) bar.hidden = true;
+      if (txt) { txt.style.color = ''; txt.textContent = ''; }
+    }
+    toast(note ? `已导入，注意：${note}` : '组件已就绪', note ? 'error' : 'ok');
   } catch (err) {
     const msg = (err && err.message) || String(err);
     if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = '导入失败：' + msg; }
     toast(msg, 'error');
-    if (btn) { btn.disabled = false; btn.textContent = '重试'; }
-    if (bar) bar.hidden = true;
-    return;
   } finally {
     clearInterval(clock);
     importBusy = false;
+    compProgressTarget = null;
     transferActive = false;
     transferSpan = [0, 100];
+    await Promise.all([renderComponents(), renderSettingsComponents()]);
   }
-  if (btn) { btn.disabled = false; btn.textContent = '导入'; }
-
-  if (note === '已取消') {
-    if (bar) bar.hidden = true;
-    if (txt) txt.textContent = '';
-    return;
-  }
-  if (bar) bar.hidden = true;
-  if (txt) { txt.style.color = ''; txt.textContent = ''; }
-  toast(note ? `已导入，注意：${note}` : '组件已就绪', note ? 'error' : 'ok');
-  await renderComponents();
-  await renderSettingsComponents();
 }
 
 async function fetchComponent(id) {
-  const row = document.querySelector(`.comp-row[data-id="${id}"]`);
-  const btn = row ? row.querySelector('button[data-comp]') : null;
-  if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
-  const bar = $('#setupImportBar');
-  const fill = $('#setupImportFill');
-  const txt = $('#setupImportText');
+  if (compFetchBusy || importBusy) {
+    toast('已有组件正在安装，请等待完成', 'warn');
+    return;
+  }
+  compFetchBusy = true;
+  compProgressTarget = $('#setupWizard')?.hidden ? 'settings' : 'wizard';
+  document.querySelectorAll('button[data-comp], button[data-import]').forEach((b) => { b.disabled = true; });
+  const { bar, fill, txt } = compProgressEls();
   if (bar) bar.hidden = false;
   if (fill) { fill.style.width = '0%'; fill.style.background = 'var(--primary)'; }
   if (txt) { txt.style.color = ''; txt.textContent = '准备下载…'; }
@@ -2982,29 +3133,27 @@ async function fetchComponent(id) {
     const msg = (err && err.message) || String(err);
     if (txt) { txt.style.color = 'var(--danger)'; txt.textContent = '安装失败：' + msg; }
     toast(msg, 'error');
-    if (btn) { btn.disabled = false; btn.textContent = '重试'; }
-    return;
+  } finally {
+    compFetchBusy = false;
+    compProgressTarget = null;
+    await Promise.all([renderComponents(), renderSettingsComponents()]);
   }
-  if (btn) { btn.disabled = false; btn.textContent = '下载'; }
-  await renderComponents();
-  await renderSettingsComponents();
 }
 
-// 组件下载进度：和镜像导入共用同一块进度条
+// 组件下载进度：向导与设置页按发起位置各自更新
 window.runtime?.EventsOn?.('pwnbox:component', (p) => {
   if (!p) return;
-  const row = document.querySelector(`.comp-row[data-id="${p.id}"]`);
-  const bar = $('#setupImportBar');
-  const fill = $('#setupImportFill');
-  const txt = $('#setupImportText');
+  const { bar, fill, txt } = compProgressEls();
   if (bar) bar.hidden = false;
   if (fill) fill.style.width = Math.max(0, Math.min(100, p.pct || 0)) + '%';
   if (txt) {
     txt.style.color = p.phase === 'error' ? 'var(--danger)' : '';
     txt.textContent = p.msg || p.phase || '';
   }
-  if (row && p.phase === 'done') row.dataset.state = 'ok';
-  if (p.phase === 'done') renderComponents();
+  if (p.phase === 'done') {
+    renderComponents();
+    renderSettingsComponents();
+  }
 });
 
 // 裸 exe：没有本地 payload，先备目录再进组件页
@@ -3084,13 +3233,34 @@ document.addEventListener('keydown', (e) => {
 }, true);
 
 // 设置页：卸载面板。
-// 数据目录只有一个来源：Windows 卸载注册表项里的记录（设置 → 应用 读的也是它）。
-// 没有记录（便携运行）才让用户指定，且指定后仍要能验证是 pwnbox 的数据目录 —— 绝不靠猜路径去删。
+// Windows 读注册表卸载记录；macOS 读设置文件并删除 .app；Linux 无自动卸载器，仅展示目录供手动删除。
 const unLayer = $('#unLayer');
+
+function applyPlatformUI() {
+  const entry = $('#uninstallEntry');
+  const unBtn = $('#uninstallBtn');
+  const unHint = $('#uninstallHint');
+  const qemuPick = document.querySelector('.adv-pick[data-pick="advQemuDir"]');
+  const biosPick = document.querySelector('.adv-pick[data-pick="advQemuBios"]');
+  if (hostPlatform === 'darwin') {
+    if (entry) entry.textContent = '本面板卸载（或直接将 pwnbox.app 移入废纸篓）';
+    if (unBtn) unBtn.textContent = '卸载应用…';
+    if (unHint) unHint.textContent = '卸载会删除 pwnbox.app，并可选择是否删除数据目录（含虚拟机磁盘、镜像、做题文件），不可恢复。';
+    if (qemuPick) qemuPick.dataset.title = '选择 QEMU 目录（含 qemu-system-x86_64，通常是 /opt/homebrew/bin）';
+    if (biosPick) biosPick.dataset.title = '选择固件目录（含 bios-256k.bin，通常是 /opt/homebrew/share/qemu）';
+  } else if (hostPlatform === 'linux') {
+    if (entry) entry.textContent = '手动删除主程序文件与数据目录';
+    if (unBtn) unBtn.textContent = '查看卸载路径';
+    if (unHint) unHint.textContent = 'Linux 下不自动删除目录（避免误删共享目录）；面板会核对数据目录标记并列出待清理路径。';
+    if (qemuPick) qemuPick.dataset.title = '选择 QEMU 目录（含 qemu-system-x86_64，通常是 /usr/bin）';
+    if (biosPick) biosPick.dataset.title = '选择固件目录（含 bios-256k.bin，通常是 /usr/share/qemu）';
+  }
+}
 
 function closeUninstallPanel() { unLayer.hidden = true; }
 
 async function loadUninstallPlan() {
+  await hostPlatformReady;
   let plan = null;
   try {
     plan = await api.UninstallPlan();
@@ -3098,10 +3268,18 @@ async function loadUninstallPlan() {
     toast(err.message || String(err), 'error');
     return null;
   }
+  const isLinux = hostPlatform === 'linux';
+  const isMac = hostPlatform === 'darwin';
   $('#unInstall').value = plan.installDir || '';
   $('#unData').value = plan.dataDir || '';
+  setEffText('#unInstallEff', isMac && /\.app$/i.test(plan.installDir || '') ? '应用程序包（.app）' : '程序所在目录');
+  const confirmBtn = $('#unConfirm');
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = isLinux ? '查看手动清理路径' : '确认卸载';
+  }
   if (plan.trusted && plan.dataDir) {
-    setEffText('#unDataEff', `✓ 可删除（${plan.source}）`);
+    setEffText('#unDataEff', `✓ 已核对标记（${plan.source}）`);
     $('#unDataEff').dataset.ok = '1';
   } else if (plan.dataDir) {
     setEffText('#unDataEff', '⚠ 目录里没有 pwnbox 标记，请核对');
@@ -3111,24 +3289,38 @@ async function loadUninstallPlan() {
     $('#unDataEff').dataset.ok = '0';
   }
   const lines = [`记录来源：${plan.source || '—'}`];
-  if (plan.portable) {
-    lines.push('未检测到卸载记录（便携运行模式）。请手动选择数据目录，或留空以仅删除程序。');
+  if (plan.portable && !isLinux) {
+    lines.push(isMac
+      ? '未检测到安装设置记录。请核对数据目录，或留空以仅删除应用。'
+      : '未检测到卸载记录（便携运行模式）。请手动选择数据目录，或留空以仅删除程序。');
   }
   if (plan.dataInsideInstall) {
     lines.push('注意：数据目录位于安装目录内，删除安装目录将一并删除数据。');
   }
-  lines.push('确认后本应用会退出，由卸载程序完成清理；数据目录留空表示保留数据。');
+  if (isLinux) {
+    lines.push('Linux 不自动递归删除目录（避免误删 /usr/bin、~/.local/bin 等共享位置）。退出应用并停止虚拟机后，请手动删除主程序文件与数据目录。');
+  } else {
+    lines.push(isMac
+      ? '确认后本应用会退出并删除 pwnbox.app；数据目录仅在上方填写时删除。'
+      : '确认后本应用会退出，由卸载程序完成清理；数据目录留空表示保留数据。');
+  }
   $('#unFoot').textContent = lines.join('\n');
   return plan;
 }
 
 $('#uninstallBtn')?.addEventListener('click', async () => {
+  await hostPlatformReady;
+  const isLinux = hostPlatform === 'linux';
   const ok = await askConfirm({
-    title: '打开卸载面板',
-    message: '卸载会删除安装目录与数据目录（含虚拟机磁盘、已导入镜像、做题文件），不可恢复。',
+    title: isLinux ? '查看卸载路径' : '打开卸载面板',
+    message: isLinux
+      ? 'Linux 下需手动清理主程序文件与数据目录，面板会先核对数据目录标记。'
+      : hostPlatform === 'darwin'
+        ? '卸载会删除 pwnbox.app，并可选择是否删除数据目录（含虚拟机磁盘、已导入镜像、做题文件），不可恢复。'
+        : '卸载会删除安装目录与数据目录（含虚拟机磁盘、已导入镜像、做题文件），不可恢复。',
     detail: '面板里会显示检测到的目录，可以手动改数据目录。',
     okText: '继续',
-    danger: true,
+    danger: !isLinux,
   });
   if (!ok) return;
   if (!(await loadUninstallPlan())) return;
@@ -3154,6 +3346,16 @@ $('#unPick').addEventListener('click', async () => {
 $('#unConfirm').addEventListener('click', async () => {
   const dataDir = $('#unData').value.trim();
   const installDir = $('#unInstall').value.trim();
+  if (hostPlatform === 'linux') {
+    await askConfirm({
+      title: 'Linux 手动卸载',
+      message: '请退出 pwnbox 并确认虚拟机已停止，然后手动清理以下路径（若由包管理器安装，请用包管理器移除）：',
+      detail: `主程序（仅删该文件，勿删整个目录）：${installDir ? joinHostPath(installDir, 'pwnbox') : '—'}\n数据目录：${dataDir || '—'}`,
+      okText: '知道了',
+      cancelText: '关闭',
+    });
+    return;
+  }
   const ok = await askConfirm({
     title: '最后确认',
     message: '确定要删除这些目录吗？删除后无法恢复。',
