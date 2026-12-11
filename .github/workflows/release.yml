@@ -15,29 +15,50 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+# 发布串行执行且不可中途取消：避免两个运行同时 --clobber 同一 tag 或留下半套资产。
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
+  # 发版前先跑完整三端 CI（复用 ci.yml，不另抄一份检查逻辑）。
+  ci:
+    name: Pre-release CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
     name: Build & Publish Windows Release
+    needs: ci
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
     # 脚本里大量中文输出；runner 默认 ACP 是 1252，管道下 print 中文会
     # UnicodeEncodeError 直接 exit 1（表现为「Generate release components」莫名失败）。
     # 强制 Python UTF-8 模式，stdout/文件读写都用 utf-8。
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      GO_VERSION: 1.27.5
+      WAILS_VERSION: v2.17.2
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: app/go.mod
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
           cache-dependency-path: |
             app/go.sum
             runtime/go.sum
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -48,19 +69,25 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install bsdiff4
           python -c "import bsdiff4, sys; print('bsdiff4 ok on', sys.version)"
-          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+          go install github.com/wailsapp/wails/v2/cmd/wails@$env:WAILS_VERSION
 
       - name: Resolve release versions
         id: ver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_FROM: ${{ inputs.from_version }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
             $ver = $env:INPUT_VERSION.TrimStart("v")
           } else {
-            $ver = "${{ github.ref_name }}".TrimStart("v")
+            $ver = $env:REF_NAME.TrimStart("v")
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+            Write-Host "::error::非法版本号：[$ver]"
+            exit 1
           }
           $tag = "v$ver"
           echo "version=$ver" >> $env:GITHUB_OUTPUT
@@ -200,6 +227,75 @@ jobs:
           Invoke-Py @("scripts/make-installer.py", "--version", $env:VERSION) "make-installer.py"
           Invoke-Py @("scripts/gen-sums.py", "--version", $env:VERSION) "gen-sums.py"
 
+      # 多平台契约红线：顶层 app 必须是 Windows 镜像、manifest 引用的资产必须全部进入上传集合，
+      # 且 artifacts.json 里的文件真实存在、SHA256SUMS 自洽（替代旧的 Test-Path 静默过滤）。
+      - name: Verify release contract
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          version = os.environ["VERSION"]
+          with open("out/release/manifest.json", encoding="utf-8") as f:
+              manifest = json.load(f)
+          with open("out/state/artifacts.json", encoding="utf-8") as f:
+              files = json.load(f).get("files") or []
+
+          assert manifest.get("schema", 0) >= 3, f"unexpected schema: {manifest.get('schema')}"
+          app = manifest.get("app") or {}
+          assert app.get("version") == version, f"app.version={app.get('version')} != {version}"
+          assert app.get("asset") == "pwnbox.exe", f"顶层 app.asset 必须是 pwnbox.exe，实际 {app.get('asset')}"
+          comps = manifest.get("components") or []
+          assert [c.get("id") for c in comps] == ["runtime", "qemu", "kernel", "image"], (
+              f"组件顺序/ID 异常: {[c.get('id') for c in comps]}"
+          )
+
+          expected = {}
+          for item in files:
+              name = item["name"]
+              assert name not in expected, f"artifacts.json 资产重名: {name}"
+              expected[name] = item
+
+          # bundled / system provider（如未来 macOS 内置 runtime、系统 QEMU）asset 为空，跳过下载校验。
+          referenced = {app["asset"]: app}
+          for patch in app.get("patches") or []:
+              if patch.get("asset"):
+                  referenced[patch["asset"]] = patch
+          for comp in comps:
+              if comp.get("asset"):
+                  referenced[comp["asset"]] = comp
+
+          for name, node in referenced.items():
+              assert name in expected, f"manifest 引用的资产未进入上传索引: {name}"
+              assert expected[name]["size"] == node["size"], f"{name} size 与 manifest 不一致"
+              assert expected[name]["sha256"] == node["sha256"], f"{name} sha256 与 manifest 不一致"
+
+          for name, item in expected.items():
+              path = item["path"]
+              assert os.path.isfile(path), f"缺少资产文件: {name} ({path})"
+              assert os.path.getsize(path) == item["size"], f"{name} 文件大小与索引不一致"
+              digest = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(8 << 20), b""):
+                      digest.update(chunk)
+              assert digest.hexdigest() == item["sha256"], f"{name} sha256 与索引不一致"
+
+          sums = {}
+          with open("out/release/SHA256SUMS.txt", encoding="utf-8") as f:
+              for line in f.read().splitlines():
+                  if line.strip():
+                      digest, name = line.split(None, 1)
+                      sums[name.strip()] = digest
+          non_sums = {k: v["sha256"] for k, v in expected.items() if k != "SHA256SUMS.txt"}
+          assert sums == non_sums, "SHA256SUMS.txt 与上传资产集合不一致"
+
+          print(f"release contract OK: {len(expected)} assets, schema={manifest['schema']}, app={version}")
+          PY
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -226,9 +322,14 @@ jobs:
           Write-Host "TAG=[$env:TAG] VERSION=[$env:VERSION] REPO=[$env:GH_REPO]"
           if (-not $env:TAG) { Write-Host "::error::TAG 为空，无法发布"; exit 1 }
 
-          $assets = & python scripts/list-release-assets.py --version $env:VERSION
+          $assets = @(& python scripts/list-release-assets.py --version $env:VERSION)
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::list-release-assets.py 失败"; exit 1 }
-          $assetArgs = @($assets | Where-Object { $_ -and (Test-Path $_) })
+          $assetArgs = @($assets | Where-Object { $_ })
+          $missingLocal = @($assetArgs | Where-Object { -not (Test-Path $_) })
+          if ($missingLocal.Count -gt 0) {
+            Write-Host "::error::上传索引中的资产在磁盘上缺失：$($missingLocal -join ', ')"
+            exit 1
+          }
           Write-Host "待上传资产："
           $assetArgs | ForEach-Object { Write-Host ("  " + $_) }
           if ($assetArgs.Count -eq 0) { Write-Host "::error::没有找到任何可上传的资产"; exit 1 }
@@ -246,19 +347,33 @@ jobs:
             Invoke-Gh (@("release", "upload", $env:TAG, "--repo", $env:GH_REPO, "--clobber") + $assetArgs) "gh release upload"
           }
 
-          # 收尾自证：真的读回一次，确认 release 存在且资产齐全。
+          # 收尾自证：读回 release，逐一比对 artifacts.json 中的名称、状态、大小与 SHA256。
           # 上一轮「Publish 步骤 success 但页面上没有 release」就是缺了这一步：
           # gh 的某个子命令静默返回 0，流程照样往下走，发布其实没发生。
           $json = & gh release view $env:TAG --repo $env:GH_REPO --json tagName,isDraft,assets 2>&1
           if ($LASTEXITCODE -ne 0) {
-            Write-Host ("::error::发布后校验失败：读不到 v$env:TAG 的 release → " + (($json | Select-Object -Last 6) -join " || "))
+            Write-Host ("::error::发布后校验失败：读不到 $env:TAG 的 release → " + (($json | Select-Object -Last 6) -join " || "))
             exit 1
           }
           Write-Host "::notice::$($json -join ' ')"
           $info = $json | ConvertFrom-Json
+          $idx = Get-Content "out\state\artifacts.json" -Raw | ConvertFrom-Json
+          $expected = @{}
+          foreach ($f in $idx.files) { $expected[$f.name] = $f }
+
           $uploaded = @($info.assets)
-          if ($uploaded.Count -lt 8) {
-            Write-Host "::error::release $env:TAG 资产数只有 $($uploaded.Count)，应为 8 个"
+          $actualNames = @($uploaded | ForEach-Object { $_.name })
+          $missingRemote = @($expected.Keys | Where-Object { $_ -notin $actualNames })
+          $extraRemote = @($actualNames | Where-Object { -not $expected.ContainsKey($_) })
+          if ($missingRemote.Count -gt 0 -or $extraRemote.Count -gt 0) {
+            Write-Host "::error::release $env:TAG 资产集合不符：缺少 [$($missingRemote -join ', ')]，多余 [$($extraRemote -join ', ')]"
             exit 1
           }
-          Write-Host "发布完成：$($uploaded.Count) 个资产，draft=$($info.isDraft)"
+          foreach ($a in $uploaded) {
+            $exp = $expected[$a.name]
+            if ($a.state -ne "uploaded" -or $a.size -ne $exp.size -or $a.digest -ne ("sha256:" + $exp.sha256)) {
+              Write-Host "::error::release 资产校验失败：$($a.name) state=$($a.state) size=$($a.size) digest=$($a.digest)"
+              exit 1
+            }
+          }
+          Write-Host "发布完成：$($uploaded.Count) 个资产名称/大小/SHA256 全部匹配，draft=$($info.isDraft)"
