@@ -428,12 +428,25 @@ func (p *importProgressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// StartSandbox 确保 VM 与做题容器处于运行状态。
+// StartSandbox 确保 VM 与做题容器处于运行状态，并广播 pwnbox:boot 启动进度。
+// 只用于「用户可见的启动流程」（前端 boot()/reconnect()）。
 func (a *App) StartSandbox() error {
+	return a.ensureSandbox(true)
+}
+
+// ensureSandbox 与 StartSandbox 等价，progress=false 时不广播 pwnbox:boot。
+//
+// RunCommand / ListFiles / AttachTerminal 都会顺带确保沙箱可用，它们并不属于启动流程：
+// 文件树每 2 秒轮询一次 ListFiles，若也在那里广播 pwnbox:boot，前端就会每 2 秒重放一遍
+// 「daemon → ready」进度——启动遮罩反复显示/隐藏（界面闪烁），状态栏永远停在「连接中」。
+func (a *App) ensureSandbox(progress bool) error {
 	// 首次启动要「起 VM → 拉取并解包 545MB 镜像 → 起容器」，一分多钟；
 	// 把阶段透出去，前端才能显示到底卡在哪一步，而不是干转圈。
 	bootStart := time.Now()
 	emitBoot := func(stage string) {
+		if !progress {
+			return
+		}
 		runtime.EventsEmit(a.ctx, "pwnbox:boot", map[string]any{
 			"stage":   stage,
 			"elapsed": int(time.Since(bootStart).Seconds()),
@@ -573,7 +586,7 @@ func (a *App) ResetSandbox() error {
 	a.readyMu.Unlock()
 	_, _ = a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/stop", nil, 30*time.Second)
 	_, _ = a.doJSON(http.MethodDelete, "/v1/containers/"+containerID, nil, 30*time.Second)
-	if err := a.StartSandbox(); err != nil {
+	if err := a.ensureSandbox(false); err != nil {
 		return err
 	}
 	return a.waitContainerReady(40)
@@ -608,7 +621,7 @@ func (a *App) AttachTerminal(id, cwd string) error {
 	if id == "" {
 		return fmt.Errorf("session id required")
 	}
-	if err := a.StartSandbox(); err != nil {
+	if err := a.ensureSandbox(false); err != nil {
 		return err
 	}
 	_ = a.TerminalClose(id)
@@ -715,7 +728,7 @@ func (a *App) closeAllSessions() {
 
 // RunCommand 在容器里非交互执行一条 shell 命令。
 func (a *App) RunCommand(script, cwd string) (ExecResult, error) {
-	if err := a.StartSandbox(); err != nil {
+	if err := a.ensureSandbox(false); err != nil {
 		return ExecResult{}, err
 	}
 	payload := map[string]any{

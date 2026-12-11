@@ -192,7 +192,13 @@ func bundledQEMUDirs() []string {
 	}
 	add(os.Getenv("PWNBOX_QEMU_DIR"))
 	if home := strings.TrimSpace(os.Getenv("PWNBOX_HOME")); home != "" {
+		// 组件安装器（app/components.go）按 manifest 的 "qemu/bin/..." 落盘，
+		// 即 <home>/qemu/bin —— 桌面端便携分发就是这个布局，必须优先命中。
+		add(filepath.Join(home, "qemu", "bin"))
+		// 兼容按平台分目录的旧布局 <home>/qemu/<goos>_<goarch>/bin。
 		add(filepath.Join(home, "qemu", runtime.GOOS+"_"+runtime.GOARCH, "bin"))
+		// 再兜一层：个别分发把可执行文件直接放在 <home>/qemu 下。
+		add(filepath.Join(home, "qemu"))
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)

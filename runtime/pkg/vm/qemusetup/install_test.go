@@ -87,6 +87,38 @@ func TestBundledQEMUHasPriorityOverPath(t *testing.T) {
 	}
 }
 
+func TestBundledQEMUInHomeQemuBin(t *testing.T) {
+	// 回归：组件安装器把 QEMU 释放到 <PWNBOX_HOME>/qemu/bin（manifest 路径 qemu/bin/...），
+	// 解析器曾经只找 <PWNBOX_HOME>/qemu/<goos>_<goarch>/bin，导致 Windows 便携版永远报
+	// "qemu-system-x86_64 not found"。
+	bin := qemuBinaryName("amd64")
+	name := bin
+	if runtime.GOOS == "windows" {
+		name = bin + ".exe"
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, "qemu", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir qemu/bin: %v", err)
+	}
+	want := filepath.Join(binDir, name)
+	if err := os.WriteFile(want, []byte("qemu"), 0o755); err != nil {
+		t.Fatalf("write qemu: %v", err)
+	}
+
+	t.Setenv("PWNBOX_HOME", home)
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	t.Setenv("PATH", t.TempDir())
+
+	got, ok := tryFindQEMUBinary(bin)
+	if !ok {
+		t.Fatal("expected qemu found under <PWNBOX_HOME>/qemu/bin")
+	}
+	if got != want {
+		t.Fatalf("expected %s, got %s", want, got)
+	}
+}
+
 func TestDownloadFileChecksHTTPStatusAndWritesBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/missing" {

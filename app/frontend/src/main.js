@@ -2206,6 +2206,12 @@ function hideBootScreen() {
 
 window.runtime.EventsOn('pwnbox:boot', (p) => {
   bootStage = p.stage || bootStage;
+  // ready 是"启动完成"信号，不是又一个阶段：收到就收起遮罩。
+  // 否则遮罩会停在「就绪」上一直转圈，后面明明已经连上了（7277f8b 的回归）。
+  if (bootStage === 'ready') {
+    hideBootScreen();
+    return;
+  }
   paintBoot(p.elapsed == null ? 0 : p.elapsed);
 });
 
@@ -2244,6 +2250,9 @@ async function boot() {
       clearInterval(tick);
     }
     setStatus('已连接', 'ok', true);
+    // 启动成功必须收起遮罩：它 inset:0 + z-index:30 盖住整个终端区，
+    // 漏掉这一步就是"后台已经连上、界面卡在就绪转圈"。
+    hideBootScreen();
     // 启动成功：向导收起来，后续失败走启动失败面板而不是再弹向导
     wizardSuppressed = true;
     $('#setupWizard').hidden = true;
