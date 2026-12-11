@@ -121,7 +121,7 @@ type appSettings struct {
 | `EnvStatus` / `components.go` 写死版本 | 由 `kernels/current`（回退 `config.json`）+ 通配兜底解析；镜像 manifest 用 glob | `kernelTagIn` / `assetProblem` / `imageManifestPathIn` |
 | `C:\Program Files\qemu` 写死 | 改用 `ProgramFiles` / `ProgramFiles(x86)` / `LocalAppData` 环境变量 | `qemuSearchDirs`、`pkg/paths` |
 | 端口写死、多实例串台 | `daemon.addr` 落盘在 `<DataDir>/run/`；启动前用 `/v1/health` 的 `home` 判断占用者，非本实例则自动换端口；RAW 端点同样可配置 | `daemonAddress` / `ensureDaemon` |
-| 迁移后卸载脚本删旧目录 | 安装目录与数据目录解耦：`pwnbox-data-dir.txt` 记录当前数据目录，`uninstall.cmd` 运行期读取；`SetDataDir` 迁移前优雅停机、流式复制、刷新记录 | `app/uninstall_windows.go`、`switchDataDir` |
+| 迁移后卸载脚本删旧目录 | 改为注册表卸载项里的 `PwnboxDataDir` 单一记录（v0.1.3 重做，见 6.2）；`SetDataDir` 迁移前优雅停机、流式复制、刷新记录 | `app/uninstall_windows.go`、`switchDataDir` |
 | 不可写目录自更新必失败 | 安装目录不可写时暂存到 `%TEMP%`，以新 exe 作为提权助手（`ShellExecute runas`）等旧进程退出后替换并重启；`UpdateStatus.canAutoUpdate` 提前告知 | `app/update.go`、`app/update_windows.go` |
 | 复杂路径 | 选目录即校验：含英文逗号/引号（QEMU 参数解析）、不可写、可用空间 < 1.5GB | `validateSetupPaths` |
 | 缺少机器可读自检 | `runtime doctor --json` 输出 checks + 每条路径的 `source` / `searched` | `runtime/cmd/runtime/doctor.go` |
@@ -151,22 +151,62 @@ type appSettings struct {
 
 后端：`AdvancedSettings` / `SaveAdvancedSettings` / `ResetAdvancedSettings`（`app/advanced.go`）。
 
-### 6.2 卸载：有限寻找 + 标记文件 + 允许手动指定
+### 6.2 卸载：注册表单一记录 + 程序自卸载（不再生成 .cmd）
 
-数据目录不再靠「猜路径」，改为固定几处记录按序查找，且**验证过才删**：
+上一版用「5 处候选路径 + sidecar 文本 + 现写 `uninstall.cmd`」，这是在自造协议：
+路径要靠猜、记录有多份会互相打脸、批处理还不受控（编码/UAC/杀软）。现在按 Windows 安装器
+的通行做法重做：
 
-1. `<安装目录>/pwnbox-data-dir.txt`（安装时写，迁移时刷新）
-2. `%APPDATA%\pwnbox\data-dir.txt`（用户级记录，安装目录只读时也能写）
-3. 设置文件里的 `dataDir`
-4. `<exeDir>/data`、`~/.helloctf`（仅当看起来就绪）
+**记录只有一处：注册表卸载项**
 
-验证证据（任一即可）：数据目录内的 `.pwnbox-data` 标记文件、`run/admin.token`、`initramfs/` 目录。
-三者都没有 → 视为「不是 pwnbox 数据目录」：
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox` —— 「设置 → 应用 → 已安装的应用」
+读的就是这里，写在这里也就自动出现在系统卸载列表里。字段沿用约定：
 
-- App 内卸载面板会标 ⚠ 未确认，允许用目录选择器手动指定，确认时后端再拦一次；
-- `uninstall.cmd` 会提示手动输入路径，输入后仍验证不过就跳过删除（只删安装目录）。
+| 值 | 用途 |
+| --- | --- |
+| `DisplayName` / `DisplayVersion` / `Publisher` / `DisplayIcon` | 列表里显示的名称、版本、图标 |
+| `InstallLocation` | 安装目录（卸载时删哪个目录） |
+| `UninstallString` | `"<install>\pwnbox.exe" --uninstall` |
+| `QuietUninstallString` | `"<install>\pwnbox.exe" --uninstall --quiet` |
+| `PwnboxDataDir` | 本应用的数据目录（迁移/安装时刷新，唯一记录） |
+| `NoModify` / `NoRepair` / `EstimatedSize` | 标准项 |
+| `InstallSource` | 安装来源目录 |
 
-`uninstall.cmd` 本身改成**纯 ASCII**：混入中文会让 shell 在 `chcp` 之后读缓冲错位，
-实测会报「'xx装目录' is not recognized」并静默跳过若干行；中文交互全部搬到 App 内弹窗。
+**卸载器就是程序自己**（NSIS 的 `uninst.exe`、Inno 的 `unins000.exe`、MSI 的 `msiexec` 同一思路）：
 
-新增测试：`app/uninstall_windows_test.go`（脚本不含写死路径、标记/记录落盘、地址与 QEMU 路径校验）。
+```
+pwnbox.exe --uninstall            设置→应用里点卸载；系统 MessageBox 列目录并让用户选
+pwnbox.exe --uninstall --quiet    静默：保留数据
+pwnbox.exe --uninstall --data=<dir> --yes   设置页里已确认过，不再二次弹窗
+pwnbox.exe --purge --install=<dir> --data=<dir> --wait=<pid>   %TEMP% 里的清理副本
+```
+
+删除逻辑全在 Go 里（`removeDirWithRetry` 重试等句柄释放），没有任何脚本：
+
+- 只结束沙箱侧进程（`runtime_windows_amd64.exe` / `qemu-system-x86_64.exe`），
+  **绝不按名字杀 `pwnbox.exe`** —— 卸载程序自己就是它，另一个实例也可能在跑；
+- **先删程序目录，成功后才动数据目录**：程序目录删不掉（还有实例开着）就整体失败、
+  数据原封不动 —— 避免出现「数据没了、程序还在」这种最坏结果；
+- 运行中的 exe 删不掉自己，所以把自身复制到 `%TEMP%\pwnbox-uninstall-<ts>.exe`，
+  父进程退出后由副本删目录（Inno 的 `_iu*.tmp`、NSIS 的 `$TEMP` 副本同理）；
+  副本自己留在 %TEMP%，下次运行 `cleanStaleHelpers()` 顺手清掉；
+- 注册表与 `%APPDATA%\pwnbox` 只在「卸的就是登记过的那份安装」时才清，
+  否则会顺手删掉另一份安装的记录与配置（隔离目录里跑卸载测试也靠这条保命）。
+
+**数据目录只在没有记录时才让用户指定**：记录（`PwnboxDataDir`）→ 旧版本没写注册表时回落设置文件
+→ 都没有就由用户在面板里选。手工指定的路径必须能验证（`.pwnbox-data` 标记或 `initramfs/`），
+注册表里我们自己写的记录则直接可信 —— 不再扫 `<exe>/data`、`~/.helloctf` 这类「可能是」的位置。
+
+老版本遗留的 `uninstall.cmd`、`pwnbox-data-dir.txt`、`%APPDATA%\pwnbox\*.txt` 在安装/迁移/启动时
+被 `cleanupLegacyUninstallArtifacts()` 删掉；`UninstallString` 也在启动时被纠正回 exe。
+
+实测（隔离目录，删的是临时的 `C:\temp\un-e2e`）：
+
+- `--purge` 删掉 install/data 两个目录、注册表项、`%APPDATA%\pwnbox`，无关目录保留；
+- 传一个没有标记的目录 → 拒绝删除、退出码 1、目录原样保留；
+- `--uninstall --quiet`（等于「设置→应用」里那条）→ 复制副本、父进程退出、副本删掉整个安装目录；
+- 再跑一次 → 上次留在 %TEMP% 的副本被清掉；
+- 故意占住安装目录里的 DLL 模拟「实例还开着」→ 退出码 1，**安装目录与数据目录都还在**。
+
+新增/重写测试：`app/uninstall_windows_test.go`（归属证据判定、遗留产物清理、参数解析含空格与
+结尾反斜杠、包含关系判定、地址与 QEMU 路径校验）。

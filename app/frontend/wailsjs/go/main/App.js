@@ -134,10 +134,6 @@ export function OpenReleases() {
   return window['go']['main']['App']['OpenReleases']();
 }
 
-export function OpenUninstaller() {
-  return window['go']['main']['App']['OpenUninstaller']();
-}
-
 export function PickDataDir() {
   return window['go']['main']['App']['PickDataDir']();
 }

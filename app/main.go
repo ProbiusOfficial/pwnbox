@@ -19,6 +19,14 @@ func main() {
 		os.Exit(runUpdateApplier(from, target, waitPID))
 	}
 
+	// 卸载：注册表里的 UninstallString 就是 pwnbox.exe --uninstall，
+	// 由程序自身完成（和 NSIS/Inno 的 uninst.exe 同一思路，不生成 .cmd）。
+	// --purge 是 %TEMP% 里那份自我副本，等本进程退出后负责删目录。
+	// 这两件事都不该启动 Wails，所以放在最前面。
+	if handled, code := handleUninstallArgs(os.Args); handled {
+		os.Exit(code)
+	}
+
 	// 更新后的重启会带 --after-update=<pid>：等旧进程退出再初始化，避免抢端口
 	waitForPreviousInstance()
 

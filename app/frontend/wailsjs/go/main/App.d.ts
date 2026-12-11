@@ -68,8 +68,6 @@ export function OpenRawLog():Promise<void>;
 
 export function OpenReleases():Promise<void>;
 
-export function OpenUninstaller():Promise<void>;
-
 export function PickDataDir():Promise<string>;
 
 export function PickFolder(arg1:string,arg2:string):Promise<string>;

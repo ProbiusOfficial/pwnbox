@@ -2855,8 +2855,8 @@ $('#setupSkip')?.addEventListener('click', async () => {
 });
 
 // 设置页：卸载面板。
-// 数据目录靠「有限寻找」定位（安装目录记录 → 用户配置记录 → 设置文件 → 程序目录 data → 历史目录），
-// 找到后还要用标记文件验证；验证不了就让用户自己指 —— 绝不靠猜路径去删目录。
+// 数据目录只有一个来源：Windows 卸载注册表项里的记录（设置 → 应用 读的也是它）。
+// 没有记录（便携运行）才让用户指定，且指定后仍要能验证是 pwnbox 的数据目录 —— 绝不靠猜路径去删。
 const unLayer = $('#unLayer');
 
 function closeUninstallPanel() { unLayer.hidden = true; }
@@ -2871,19 +2871,24 @@ async function loadUninstallPlan() {
   }
   $('#unInstall').value = plan.installDir || '';
   $('#unData').value = plan.dataDir || '';
-  if (plan.verified && plan.dataDir) {
-    setEffText('#unDataEff', `✓ 已确认（${plan.source}）`);
+  if (plan.trusted && plan.dataDir) {
+    setEffText('#unDataEff', `✓ 可删除（${plan.source}）`);
     $('#unDataEff').dataset.ok = '1';
+  } else if (plan.dataDir) {
+    setEffText('#unDataEff', '⚠ 目录里没有 pwnbox 标记，请核对');
+    $('#unDataEff').dataset.ok = '0';
   } else {
-    setEffText('#unDataEff', '⚠ 未确认，请手动选择');
+    setEffText('#unDataEff', '⚠ 没有记录，需要你指定');
     $('#unDataEff').dataset.ok = '0';
   }
-  const others = (plan.candidates || []).filter((c) => c.path !== plan.dataDir);
-  const lines = [`检测来源：${plan.source || '—'}`];
-  if (others.length) {
-    lines.push('同时找到：' + others.map((c) => `${c.path}${c.verified ? ' ✓' : ''}`).join('；'));
+  const lines = [`记录来源：${plan.source || '—'}`];
+  if (plan.portable) {
+    lines.push('这台机器上没有卸载记录（便携运行）。数据目录要你自己选，或留空只删程序。');
   }
-  lines.push('数据目录留空只删安装目录；卸载脚本运行时还会再让你确认一次。');
+  if (plan.dataInsideInstall) {
+    lines.push('注意：数据目录在安装目录里面 —— 只删程序也会把数据一起带走。');
+  }
+  lines.push('确认后本应用会退出，由卸载程序完成清理；数据目录留空表示保留数据。');
   $('#unFoot').textContent = lines.join('\n');
   return plan;
 }
@@ -2909,8 +2914,8 @@ $('#unPick').addEventListener('click', async () => {
     const dir = await api.PickUninstallDataDir();
     if (!dir) return;
     $('#unData').value = dir;
-    // 手工选的目录要经过后端验证，这里先标「待验证」，确认卸载时后端会再拦一次
-    setEffText('#unDataEff', '待验证（确认时后端会核对标记文件）');
+    // 手工选的目录要经过后端验证：这里先标「待验证」，确认卸载时后端会再拦一次
+    setEffText('#unDataEff', '待验证（确认时后端核对标记）');
     $('#unDataEff').dataset.ok = '0';
   } catch (err) {
     toast(err.message || String(err), 'error');
@@ -2933,7 +2938,7 @@ $('#unConfirm').addEventListener('click', async () => {
   try {
     await api.RunUninstaller(dataDir);
     closeUninstallPanel();
-    toast('卸载程序已启动，请在弹出的窗口里再确认一次', 'ok');
+    toast('应用即将退出，卸载程序会接着清理目录', 'ok');
   } catch (err) {
     toast(err.message || String(err), 'error');
   } finally {

@@ -141,6 +141,9 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	// 上一轮更新留下的 .old / .update 只能等旧进程退出后才删得掉
 	cleanupUpdateLeftovers()
+	// 老版本把 UninstallString 指向 uninstall.cmd；升级后第一次启动纠正成 exe，
+	// 同时把记录里的数据目录和当前事实对齐（只对已登记过的安装生效，便携运行不写）。
+	refreshRegistrationIfInstalled()
 	if saved := strings.TrimSpace(readImagePreference()); saved != "" {
 		a.image = saved
 	}
@@ -1980,8 +1983,8 @@ func (a *App) switchDataDir(dir string) error {
 	// 新目录没有自己的 daemon.addr，清掉内存里的健康缓存重新探测
 	a.resetDaemonCache()
 
-	// 3) 卸载脚本里的数据目录跟着走
-	updateUninstallerDataDir(installDir(), dir)
+	// 3) 注册表卸载记录里的数据目录跟着走（卸载只认这一处）
+	syncInstallRegistration(installDir(), dir)
 	return nil
 }
 

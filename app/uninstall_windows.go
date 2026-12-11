@@ -2,14 +2,32 @@
 
 package main
 
+// Windows 卸载实现。
+//
+// 按 Windows 安装器的通行做法来，不自己发明协议：
+//
+//  1. 唯一真源是注册表卸载项（HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox）。
+//     「设置 → 应用 → 已安装的应用」读的就是这里；InstallLocation 与数据目录都记在这份记录里，
+//     不再靠扫描/猜 5 个候选路径。
+//  2. UninstallString 指向程序自身：pwnbox.exe --uninstall。NSIS、Inno Setup、MSI 也都是一个
+//     exe（uninst.exe / unins000.exe / msiexec），没人靠现写 .cmd 卸载 —— 批处理在 chcp、
+//     含空格/中文路径、UAC、杀软眼里都是麻烦，而且没法给用户一个正常的确认界面。
+//  3. 程序删不掉自己（运行中的镜像被锁定），所以清理由 %TEMP% 里的一份自我副本完成：父进程
+//     退出后它删目录，最后按安装器惯例把这份副本留给 %TEMP%（下次运行顺手清掉）。
+//
+// 数据目录只在「注册表没有记录」时才让用户指定，且指定后仍要能验证是 pwnbox 的数据目录。
+
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows/registry"
@@ -26,202 +44,108 @@ var appVersion = "0.1.2-dev"
 const uninstallRegKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox`
 
 const (
-	// uninstallDataDirFile 记录「当前」数据目录，放在安装目录里（跟着安装走）。
-	// 以前安装时把 dataDir 硬编码进 uninstall.cmd：用户后来迁移了数据目录，
-	// 卸载脚本仍会去删旧路径（甚至误删旧目录里别人的东西）。
-	uninstallDataDirFile = "pwnbox-data-dir.txt"
-	// dataDirMarker 放在数据目录里，是「这里确实是 pwnbox 数据目录」的铁证。
-	// 卸载时先靠它确认目标；确认不了就让用户自己指路 —— 绝不靠猜路径去 rd /s /q。
+	// regValueDataDir 是卸载项里的自定义值：记录「当前」数据目录。
+	// 装在 Program Files 这类不可写目录、或用户后来迁移过数据目录时，
+	// 卸载程序只认这一处记录，不猜路径。
+	regValueDataDir = "PwnboxDataDir"
+	// dataDirMarker 放在数据目录里，用来验证「这个目录确实是 pwnbox 的」。
+	// 只在用户手工指定目录、或记录过期时才需要 —— 删除前多一道确认，代价极小。
 	dataDirMarker = ".pwnbox-data"
-	// 用户级记录：安装目录可能不可写（Program Files 场景），这两个文件放 %APPDATA%\pwnbox，
-	// 永远可写、卸载脚本也永远读得到。
-	roamingInstallFile = "install-dir.txt"
-	roamingDataFile    = "data-dir.txt"
+	// legacy* 是旧版本留下的产物（脚本 + sidecar 文本）。现在统一走注册表，
+	// 这些文件在升级时顺手清掉，避免两套记录互相打脸。
+	legacyUninstallScript = "uninstall.cmd"
+	legacyInstallSidecar  = "pwnbox-data-dir.txt"
+	legacyRoamingInstall  = "install-dir.txt"
+	legacyRoamingData     = "data-dir.txt"
 )
 
-// registerInstall 写卸载脚本 + 标记文件 + 注册 Windows 卸载项（当前用户级，无需管理员）。
-func registerInstall(installDir, dataDir string) error {
-	if err := writeUninstaller(installDir, dataDir); err != nil {
-		return err
-	}
-	writeUninstallArtifacts(installDir, dataDir)
-	return registerUninstallEntry(installDir)
-}
-
-// userConfigDir 只是把 os.UserConfigDir 抽成变量：测试里要指到临时目录，
-// 否则跑一次单测就在真实的 %APPDATA%\pwnbox 里留下垃圾。
+// userConfigDir 抽成变量：测试里要指到临时目录，否则跑一次单测就在真实的
+// %APPDATA%\pwnbox 里留下垃圾。
 var userConfigDir = os.UserConfigDir
 
-// writeUninstallArtifacts 写数据目录标记 + 用户级路径记录。
-// 三处记录互为备份：脚本旁 sidecar（最贴近安装）、%APPDATA% 记录（不受安装目录权限影响）、
-// 数据目录内 .pwnbox-data（用来验证「这个目录真是我的」）。
-func writeUninstallArtifacts(installDir, dataDir string) {
+// ---------- 注册（安装 / 迁移后同步） ----------
+
+// registerInstall 同步注册表卸载项 + 数据目录标记，并清掉旧版遗留的脚本/记录文件。
+// 安装/迁移时走完整版（顺带算一次占用体积）。
+func registerInstall(dir, dataDir string) error {
+	return registerInstallEx(dir, dataDir, true)
+}
+
+// syncInstallRegistration 是「每次启动刷新记录」用的轻量版：不算体积。
+func syncInstallRegistration(dir, dataDir string) {
+	_ = registerInstallEx(dir, dataDir, false)
+}
+
+func registerInstallEx(dir, dataDir string, withSize bool) error {
+	dir = resolveInstallDir(dir)
+	if dir == "" {
+		return errors.New("无法定位安装目录")
+	}
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = currentDataDir()
+	}
+	dataDir = filepath.Clean(dataDir)
+
+	cleanupLegacyUninstallArtifacts(dir)
+	if dataDir != "" {
+		writeOwnershipMarker(dir, dataDir)
+	}
+	return writeUninstallEntry(dir, dataDir, withSize)
+}
+
+// cleanupLegacyUninstallArtifacts 删除旧版本生成的 uninstall.cmd 与几处 sidecar 文本记录。
+// 只删我们自己造的文件名，不碰目录里其它东西。
+func cleanupLegacyUninstallArtifacts(dir string) {
+	for _, p := range []string{
+		filepath.Join(dir, legacyUninstallScript),
+		filepath.Join(dir, legacyInstallSidecar),
+	} {
+		_ = os.Remove(p)
+	}
+	if base := userPwnboxDir(); base != "" {
+		_ = os.Remove(filepath.Join(base, legacyRoamingInstall))
+		_ = os.Remove(filepath.Join(base, legacyRoamingData))
+	}
+}
+
+// writeOwnershipMarker 在数据目录里落一个归属标记。
+// 它不是卸载时找目录的线索（线索在注册表），只是删除前「这里真是我的」的证据。
+func writeOwnershipMarker(dir, dataDir string) {
 	if dataDir == "" {
 		return
 	}
-	_ = os.MkdirAll(dataDir, 0o755)
-	marker := fmt.Sprintf(`{"marker":"pwnbox-data","version":%q,"dataDir":%q,"installDir":%q,"updated":%q}`+"\n",
-		appVersion, dataDir, installDir, time.Now().Format(time.RFC3339))
-	_ = os.WriteFile(filepath.Join(dataDir, dataDirMarker), []byte(marker), 0o644)
-
-	if dir, err := userConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
-		base := filepath.Join(dir, "pwnbox")
-		if err := os.MkdirAll(base, 0o755); err == nil {
-			_ = os.WriteFile(filepath.Join(base, roamingInstallFile), []byte(installDir), 0o644)
-			_ = os.WriteFile(filepath.Join(base, roamingDataFile), []byte(dataDir), 0o644)
-		}
-	}
-}
-
-// uninstallScriptTemplate 卸载脚本本体。
-//
-// 数据目录不再在安装时写死，而是运行期按
-//
-//	脚本旁 sidecar → %APPDATA% 记录 → 让用户手动输入
-//
-// 顺序解析，并且**验证过才删**（标记文件 / admin.token / initramfs 三者有其一）。
-// 用 strings.NewReplacer 填值而不是 fmt.Sprintf：脚本里 %VAR% 太多，
-// 走格式化字符串要成对写 %% ，极易漏。
-const uninstallScriptTemplate = `@echo off
-rem ASCII-only on purpose: mixing non-ASCII text into a .cmd makes the shell
-rem desync its read buffer after a mid-file code page switch, which shows up as
-rem a stray "not recognized as an internal or external command" and silently
-rem skipped lines. All Chinese
-rem interaction lives in the app UI; this script only has to be correct.
-chcp 65001 >nul
-setlocal EnableExtensions
-title pwnbox uninstall
-
-set "PWNBOX_INSTALL=%~dp0"
-if "%PWNBOX_INSTALL:~-1%"=="\" set "PWNBOX_INSTALL=%PWNBOX_INSTALL:~0,-1%"
-
-set "PWNBOX_DATA="
-if exist "%~dp0{{DATA_FILE}}" set /p PWNBOX_DATA=<"%~dp0{{DATA_FILE}}"
-if not defined PWNBOX_DATA if exist "%APPDATA%\pwnbox\{{ROAM_DATA}}" set /p PWNBOX_DATA=<"%APPDATA%\pwnbox\{{ROAM_DATA}}"
-
-call :checkdata
-if "%PWNBOX_DATA_OK%"=="0" goto prompt
-
-:confirm
-echo.
-echo   [1] install dir : %PWNBOX_INSTALL%
-echo   [2] data dir    : %PWNBOX_DATA%
-echo       (VM disks, imported images and your files will be deleted - cannot be undone)
-echo.
-choice /c YN /m "Delete BOTH directories?"
-if errorlevel 2 goto cancel
-goto remove
-
-:prompt
-echo.
-echo   No trusted data-dir record found (or it does not look like a pwnbox data dir).
-echo   Type the full data dir path, e.g. D:\pwnbox\data. Press Enter to keep data.
-set "PWNBOX_DATA="
-set /p PWNBOX_DATA=Data dir: 
-call :checkdata
-if "%PWNBOX_DATA_OK%"=="0" goto skip_data
-goto confirm
-
-:remove
-echo Stopping pwnbox processes...
-taskkill /f /im pwnbox.exe >nul 2>&1
-taskkill /f /im runtime_windows_amd64.exe >nul 2>&1
-taskkill /f /im qemu-system-x86_64.exe >nul 2>&1
-timeout /t 2 >nul
-
-rem Deletion is handed to a delayed temp script: this exe is still locked by itself.
-set "PWNBOX_TMPBAT=%TEMP%\pwnbox-uninstall-%RANDOM%.cmd"
-> "%PWNBOX_TMPBAT%" echo @echo off
->>"%PWNBOX_TMPBAT%" echo timeout /t 2 ^>nul
-if "%PWNBOX_DATA_OK%"=="1" >>"%PWNBOX_TMPBAT%" echo rd /s /q "%PWNBOX_DATA%"
->>"%PWNBOX_TMPBAT%" echo rd /s /q "%PWNBOX_INSTALL%"
->>"%PWNBOX_TMPBAT%" echo rd /s /q "%APPDATA%\pwnbox"
->>"%PWNBOX_TMPBAT%" echo reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox" /f ^>nul 2^>^&1
-start "" /min cmd /c "%PWNBOX_TMPBAT%"
-echo Removing in background, this window will close.
-timeout /t 3 >nul
-exit /b 0
-
-:skip_data
-echo.
-echo Data dir not verified - skipped (install dir is still removed).
-echo Delete that directory manually if you find data left behind.
-pause
-exit /b 1
-
-:cancel
-echo Cancelled, nothing changed.
-timeout /t 3 >nul
-exit /b 1
-
-:checkdata
-rem Only trust paths that really look like a pwnbox data dir, so a stale record
-rem can never rd /s /q somebody else's folder.
-set "PWNBOX_DATA_OK=0"
-if not defined PWNBOX_DATA goto :eof
-if not exist "%PWNBOX_DATA%\" goto :eof
-if exist "%PWNBOX_DATA%\{{MARKER}}" set "PWNBOX_DATA_OK=1"
-if exist "%PWNBOX_DATA%\run\admin.token" set "PWNBOX_DATA_OK=1"
-if exist "%PWNBOX_DATA%\initramfs" set "PWNBOX_DATA_OK=1"
-goto :eof
-`
-
-// writeUninstaller 生成 uninstall.cmd + 安装目录旁的 data 记录。
-func writeUninstaller(installDir, dataDir string) error {
-	if err := os.MkdirAll(installDir, 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(installDir, uninstallDataDirFile), []byte(dataDir), 0o644); err != nil {
-		return err
-	}
-	script := strings.NewReplacer(
-		"{{DATA_FILE}}", uninstallDataDirFile,
-		"{{ROAM_DATA}}", roamingDataFile,
-		"{{MARKER}}", dataDirMarker,
-	).Replace(uninstallScriptTemplate)
-	return os.WriteFile(filepath.Join(installDir, "uninstall.cmd"), []byte(script), 0o644)
-}
-
-// updateUninstallerDataDir 在数据目录迁移后刷新全套卸载记录（脚本缺失时顺手补一份）。
-func updateUninstallerDataDir(installDir, dataDir string) {
-	installDir = resolveInstallDir(installDir)
-	if installDir == "" || dataDir == "" {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return
 	}
-	if _, err := os.Stat(filepath.Join(installDir, "uninstall.cmd")); err != nil {
-		_ = writeUninstaller(installDir, dataDir)
-	} else {
-		_ = os.WriteFile(filepath.Join(installDir, uninstallDataDirFile), []byte(dataDir), 0o644)
-	}
-	writeUninstallArtifacts(installDir, dataDir)
+	marker := fmt.Sprintf(`{"marker":"pwnbox-data","version":%q,"dataDir":%q,"installDir":%q,"updated":%q}`+"\n",
+		appVersion, dataDir, dir, time.Now().Format(time.RFC3339))
+	_ = os.WriteFile(filepath.Join(dataDir, dataDirMarker), []byte(marker), 0o644)
 }
 
-// resolveInstallDir 兜底：调用方没给安装目录时用当前 exe 所在目录。
-func resolveInstallDir(dir string) string {
-	if dir != "" {
-		return dir
-	}
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Dir(exe)
-	}
-	return ""
-}
-
-// registerUninstallEntry 让 pwnbox 出现在 设置 → 应用 → 已安装的应用。
-func registerUninstallEntry(installDir string) error {
+// writeUninstallEntry 写「设置 → 应用」里的那一条。
+// 数值名与含义全部按 Windows 的约定来，不自造字段（自定义值只多一个 PwnboxDataDir）。
+func writeUninstallEntry(dir, dataDir string, withSize bool) error {
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, uninstallRegKey, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
 
+	exe := filepath.Join(dir, "pwnbox.exe")
 	values := map[string]string{
 		"DisplayName":     "pwnbox",
 		"DisplayVersion":  appVersion,
 		"Publisher":       "探姬",
-		"DisplayIcon":     filepath.Join(installDir, "pwnbox.exe"),
-		"InstallLocation": installDir,
-		"UninstallString": `"` + filepath.Join(installDir, "uninstall.cmd") + `"`,
+		"DisplayIcon":     exe,
+		"InstallLocation": dir,
+		// 卸载由程序自身完成，和 NSIS/Inno 的 uninst.exe 是同一思路。
+		"UninstallString":      `"` + exe + `" --uninstall`,
+		"QuietUninstallString": `"` + exe + `" --uninstall --quiet`,
+		"InstallSource":        filepath.Dir(dir),
+		regValueDataDir:        dataDir,
+	}
+	if dataDir == "" {
+		delete(values, regValueDataDir)
 	}
 	for name, val := range values {
 		if err := k.SetStringValue(name, val); err != nil {
@@ -233,53 +157,82 @@ func registerUninstallEntry(installDir string) error {
 			return err
 		}
 	}
-	// 估算占用体积，Windows 会显示在应用列表里（单位 KB）
-	if size := dirSize(installDir); size > 0 {
-		_ = k.SetDWordValue("EstimatedSize", uint32(size/1024))
+	// 估算占用体积，Windows 会显示在应用列表里（单位 KB）。
+	// 只在安装/升级时扫一次：启动时刷新记录若也扫，每次开应用都要遍历 545MB 的镜像。
+	if withSize {
+		if size := dirSize(dir); size > 0 {
+			_ = k.SetDWordValue("EstimatedSize", uint32(size/1024))
+		}
 	}
 	return nil
 }
 
-// OpenUninstaller 从设置页唤起卸载脚本（用户仍需在脚本里确认一次）。
-func (a *App) OpenUninstaller() error {
-	exe, err := os.Executable()
+// removeUninstallEntry 删除「设置 → 应用」里的那一条。
+func removeUninstallEntry() error {
+	return registry.DeleteKey(registry.CURRENT_USER, uninstallRegKey)
+}
+
+// registeredState 读注册表记录。exists 为 false 表示这台机器上没登记过
+// （便携运行 / 从未通过安装向导部署），此时卸载只能靠用户指定数据目录。
+func registeredState() (installDir, dataDir string, exists bool) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, uninstallRegKey, registry.QUERY_VALUE)
 	if err != nil {
-		return err
+		return "", "", false
 	}
-	path := filepath.Join(filepath.Dir(exe), "uninstall.cmd")
-	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("未找到卸载脚本，可能不是通过安装向导部署的")
+	defer k.Close()
+	if v, _, err := k.GetStringValue("InstallLocation"); err == nil {
+		installDir = filepath.Clean(v)
 	}
-	cmd := exec.Command("cmd", "/c", "start", "", path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	return cmd.Start()
+	if v, _, err := k.GetStringValue(regValueDataDir); err == nil {
+		dataDir = filepath.Clean(v)
+	}
+	return installDir, dataDir, true
 }
 
-// ---------- 卸载前的「有限寻找」 ----------
-//
-// 不扫盘、不猜路径：只在固定的几处记录里找数据目录，找到后还要用标记文件验证
-// 「这里确实是 pwnbox 的数据目录」，验证不过就交给用户在界面里手动指路。
-// 卸载脚本（Win 设置 → 应用 → 卸载）走同一套判断，规则写在 .cmd 的 :checkdata 里。
-
-// UninstallCandidate 是一条候选记录（来源 + 是否通过验证）。
-type UninstallCandidate struct {
-	Path     string `json:"path"`
-	Source   string `json:"source"`
-	Verified bool   `json:"verified"`
+func uninstallEntryExists() bool {
+	_, _, ok := registeredState()
+	return ok
 }
 
-// UninstallPlan 是卸载面板的数据：要删哪两个目录、数据目录是从哪找到的。
+// refreshRegistrationIfInstalled 在应用启动时把记录刷一遍：
+// 老版本留下的 UninstallString 还指向 .cmd，升级后第一次启动就该被纠正；
+// 数据目录若在别处被改过，这里也会重新对齐。
+func refreshRegistrationIfInstalled() {
+	inst, data, exists := registeredState()
+	if !exists {
+		return // 便携运行：不往「已安装的应用」里塞条目
+	}
+	cur := installDir()
+	if cur == "" || !samePath(inst, cur) {
+		return // 记录指向另一个安装位置，别替别人改
+	}
+	if data == "" {
+		data = currentDataDir()
+	}
+	syncInstallRegistration(cur, data)
+}
+
+// ---------- 卸载计划（给界面看） ----------
+
+// UninstallPlan 是卸载面板的数据：要删哪两个目录、数据目录是从哪来的。
 type UninstallPlan struct {
-	InstallDir string               `json:"installDir"`
-	DataDir    string               `json:"dataDir"`
-	Source     string               `json:"source"`
-	Verified   bool                 `json:"verified"`
-	Candidates []UninstallCandidate `json:"candidates"`
+	InstallDir string `json:"installDir"`
+	DataDir    string `json:"dataDir"`
+	Source     string `json:"source"`
+	Verified   bool   `json:"verified"`
+	// Trusted 表示「这个路径可以删」：要么有归属标记，要么就是注册表里那条我们自己写的记录。
+	// 面板据此决定显示 ✓ 还是 ⚠（Verified 只反映标记文件）。
+	Trusted bool `json:"trusted"`
+	// Portable 为 true 表示没有注册表记录（便携运行或从未安装过），
+	// 数据目录只能由用户指定。
+	Portable bool `json:"portable"`
+	// DataInsideInstall 提醒「数据目录在安装目录里面」——
+	// 这种情况下「只删程序、保留数据」其实保不住数据。
+	DataInsideInstall bool `json:"dataInsideInstall"`
 }
 
-// looksLikePwnboxData 判断目录是否真的是 pwnbox 数据目录。
-// 三个证据任选其一：标记文件、daemon 令牌、initramfs 目录。
-// 这是「能删」的唯一前提 —— 宁可让用户多点一次，也不能删错目录。
+// looksLikePwnboxData 判断目录是否确实是 pwnbox 的数据目录。
+// 两个证据任选其一：归属标记、initramfs 目录。删目录前的最后一道闸。
 func looksLikePwnboxData(dir string) bool {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -290,7 +243,6 @@ func looksLikePwnboxData(dir string) bool {
 	}
 	for _, probe := range []string{
 		filepath.Join(dir, dataDirMarker),
-		filepath.Join(dir, "run", "admin.token"),
 		filepath.Join(dir, "initramfs"),
 	} {
 		if _, err := os.Stat(probe); err == nil {
@@ -300,17 +252,6 @@ func looksLikePwnboxData(dir string) bool {
 	return false
 }
 
-func readTrimmedFile(path string) string {
-	if path == "" {
-		return ""
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
 func userPwnboxDir() string {
 	if dir, err := userConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
 		return filepath.Join(dir, "pwnbox")
@@ -318,66 +259,58 @@ func userPwnboxDir() string {
 	return ""
 }
 
-// uninstallCandidates 有限寻找：安装目录旁记录 → 用户级记录 → 设置文件 → 程序目录 data → 历史目录。
-func uninstallCandidates(installDir string) []UninstallCandidate {
-	type probe struct {
-		path   string
-		source string
+// resolveInstallDir 兜底：调用方没给安装目录时用当前 exe 所在目录。
+func resolveInstallDir(dir string) string {
+	if strings.TrimSpace(dir) != "" {
+		return filepath.Clean(dir)
 	}
-	var probes []probe
-	if installDir != "" {
-		probes = append(probes, probe{
-			readTrimmedFile(filepath.Join(installDir, uninstallDataDirFile)), "安装目录记录"})
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Dir(exe)
 	}
-	if dir := userPwnboxDir(); dir != "" {
-		probes = append(probes, probe{readTrimmedFile(filepath.Join(dir, roamingDataFile)), "用户配置记录"})
-	}
-	if s := loadSettings(); strings.TrimSpace(s.DataDir) != "" {
-		probes = append(probes, probe{strings.TrimSpace(s.DataDir), "设置文件"})
-	}
-	probes = append(probes,
-		probe{PortableDataDir(), "程序目录下的 data"},
-		probe{legacyDataDir(), "历史目录 ~/.helloctf"},
-	)
-
-	seen := map[string]struct{}{}
-	out := make([]UninstallCandidate, 0, len(probes))
-	for _, p := range probes {
-		path := strings.TrimSpace(p.path)
-		if path == "" {
-			continue
-		}
-		clean := filepath.Clean(path)
-		if _, dup := seen[strings.ToLower(clean)]; dup {
-			continue
-		}
-		seen[strings.ToLower(clean)] = struct{}{}
-		out = append(out, UninstallCandidate{
-			Path:     clean,
-			Source:   p.source,
-			Verified: looksLikePwnboxData(clean),
-		})
-	}
-	return out
+	return ""
 }
 
-// UninstallPlan 给界面看的卸载预检结果。
+// UninstallPlan 给界面看的卸载预检结果。数据目录只有一个来源：注册表记录；
+// 记录缺失时回落到设置文件（老版本没写注册表），再没有就交给用户指定。
 func (a *App) UninstallPlan() UninstallPlan {
-	idir := installDir()
-	plan := UninstallPlan{InstallDir: idir, Candidates: uninstallCandidates(idir)}
-	for _, c := range plan.Candidates {
-		if c.Verified {
-			plan.DataDir, plan.Source, plan.Verified = c.Path, c.Source, true
-			break
-		}
+	inst, data, exists := registeredState()
+	plan := UninstallPlan{InstallDir: installDir(), Portable: !exists}
+	if plan.InstallDir == "" {
+		plan.InstallDir = inst
 	}
-	if !plan.Verified {
-		plan.Source = "未找到可信记录，请手动指定"
+	switch {
+	case data != "":
+		plan.DataDir, plan.Source = data, "注册表卸载记录"
+	case !exists:
+		if s := loadSettings(); strings.TrimSpace(s.DataDir) != "" {
+			plan.DataDir, plan.Source = filepath.Clean(s.DataDir), "设置文件（旧版本未写注册表）"
+		} else {
+			plan.Source = "没有卸载记录（便携运行），数据目录需要你指定"
+		}
+	default:
+		plan.Source = "卸载记录里没有数据目录"
+	}
+	if plan.DataDir != "" {
+		plan.Verified = looksLikePwnboxData(plan.DataDir)
+		plan.Trusted = plan.Verified || (data != "" && samePath(data, plan.DataDir))
+		plan.DataInsideInstall = isInside(plan.InstallDir, plan.DataDir)
 	}
 	return plan
 }
 
-// PickUninstallDataDir 让用户手动指定数据目录（找不到记录时的兜底）。
+// isInside 判断 child 是否在 parent 里面（含相等）。
+func isInside(parent, child string) bool {
+	if parent == "" || child == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != "..")
+}
+
+// PickUninstallDataDir 让用户手动指定数据目录（没有记录时的兜底）。
 func (a *App) PickUninstallDataDir() (string, error) {
 	dir, err := wailsRuntime.OpenDirectoryDialog(a.ctx, wailsRuntime.OpenDialogOptions{
 		Title:                "选择 pwnbox 数据目录（含 initramfs / run / images 的那个目录）",
@@ -390,22 +323,361 @@ func (a *App) PickUninstallDataDir() (string, error) {
 	return strings.TrimSpace(dir), nil
 }
 
-// RunUninstaller 用指定数据目录唤起卸载脚本。
-// dataDir 为空表示「只删安装目录，保留数据」；非空但验证不过则拒绝执行。
+// RunUninstaller 从设置页发起卸载：校验目录 → 拉起 %TEMP% 的清理副本 → 退出应用。
+// dataDir 为空表示只删程序、保留数据。
 func (a *App) RunUninstaller(dataDir string) error {
-	idir := installDir()
-	if idir == "" {
-		return fmt.Errorf("无法定位安装目录")
+	dir := installDir()
+	if dir == "" {
+		return errors.New("无法定位安装目录")
 	}
 	dataDir = strings.TrimSpace(dataDir)
+	purgeData := false
 	if dataDir != "" {
-		if !looksLikePwnboxData(dataDir) {
-			return fmt.Errorf("这个目录不像 pwnbox 数据目录（缺 .pwnbox-data / admin.token / initramfs），已中止：%s", dataDir)
+		clean := filepath.Clean(dataDir)
+		_, recorded, _ := registeredState()
+		// 记录里的路径是我们自己写的，直接可信；手工选的必须能验证，
+		// 否则一个打字错误就会变成删别人的目录。
+		trusted := looksLikePwnboxData(clean) || (recorded != "" && samePath(recorded, clean))
+		if !trusted {
+			return fmt.Errorf("这个目录里没有 pwnbox 的标记（%s 或 initramfs\\），已中止：%s\n如果你确认它是数据目录，请选到含 initramfs\\ 的那一层", dataDirMarker, clean)
 		}
-		writeUninstallArtifacts(idir, dataDir)
+		if samePath(clean, dir) {
+			return errors.New("数据目录与安装目录是同一个，请留空（只删程序）或分别指定")
+		}
+		purgeData, dataDir = true, clean
 	}
-	return a.OpenUninstaller()
+	if err := spawnPurgeHelper(dir, dataDir, purgeData, os.Getpid(), false); err != nil {
+		return err
+	}
+	// 让前端把提示显示完再退出：这个进程不退出，安装目录里的 exe 就删不掉。
+	go func() {
+		time.Sleep(800 * time.Millisecond)
+		wailsRuntime.Quit(a.ctx)
+	}()
+	return nil
 }
 
 // AppVersion 供设置页显示，与卸载项里的版本号同源。
 func (a *App) AppVersion() string { return appVersion }
+
+// ---------- 命令行入口 ----------
+//
+// 三种身份共用同一个 exe：
+//
+//	pwnbox.exe --uninstall [--quiet]                 用户在「设置 → 应用」里点卸载
+//	pwnbox.exe --uninstall --data=<dir> --yes        设置页里已确认过，不再重复弹窗
+//	pwnbox.exe --purge --install=<dir> --data=<dir> --wait=<pid>   %TEMP% 里的清理副本
+
+// handleUninstallArgs 在 Wails 初始化前处理卸载相关命令行，返回 (是否已处理, 退出码)。
+func handleUninstallArgs(args []string) (bool, int) {
+	if hasFlag(args, "purge") {
+		return true, runPurge(args)
+	}
+	if hasFlag(args, "uninstall") {
+		return true, runUninstallCommand(args)
+	}
+	return false, 0
+}
+
+// runUninstallCommand 是 UninstallString 的入口：用系统对话框确认一次，然后交给清理副本。
+func runUninstallCommand(args []string) int {
+	quiet := hasFlag(args, "quiet")
+	dir := parseFlagValue(args, "install")
+	if dir == "" {
+		dir = resolveInstallDir("")
+	}
+	if dir == "" {
+		if !quiet {
+			messageBox("卸载 pwnbox", "无法定位程序目录，卸载已中止。", mbOK|mbIconError)
+		}
+		return 2
+	}
+
+	_, data, exists := registeredState()
+	trusted := looksLikePwnboxData(data)
+	purgeData := false
+
+	// 已经确认过的路径（设置页传下来的、或管理员脚本）直接照做，不再问一遍。
+	if explicit := parseFlagValue(args, "data"); explicit != "" && hasFlag(args, "yes") {
+		data, purgeData = explicit, true
+		quiet = true
+	}
+
+	if !quiet {
+		if !exists {
+			answer := messageBox("卸载 pwnbox",
+				fmt.Sprintf("没有找到安装记录（可能是便携运行）。\n\n将只删除程序目录：\n%s\n\n如果还有数据目录，请稍后手动删除。\n\n继续卸载？", dir),
+				mbYesNo|mbIconWarning|mbTopMost|mbSetForeground)
+			if answer != idYes {
+				return 1
+			}
+		} else if data == "" {
+			answer := messageBox("卸载 pwnbox",
+				fmt.Sprintf("将删除程序目录：\n%s\n\n没有记录数据目录，数据需要你稍后手动删除。\n\n继续卸载？", dir),
+				mbYesNo|mbIconWarning|mbTopMost|mbSetForeground)
+			if answer != idYes {
+				return 1
+			}
+		} else {
+			note := ""
+			if !trusted {
+				note = "\n\n（这个目录里没有 pwnbox 标记，记录可能已过期；拿不准就选「否」保留数据）"
+			}
+			answer := messageBox("卸载 pwnbox",
+				fmt.Sprintf("程序目录：\n%s\n\n数据目录：\n%s%s\n\n「是」= 连数据一起删（虚拟机磁盘、已导入镜像、做题文件，不可恢复）\n「否」= 保留数据，只删程序\n「取消」= 什么都不做",
+					dir, data, note),
+				mbYesNoCancel|mbIconWarning|mbTopMost|mbSetForeground)
+			switch answer {
+			case idYes:
+				purgeData = true
+			case idNo:
+				purgeData = false
+			default:
+				return 1
+			}
+		}
+	}
+
+	stopSandboxProcesses()
+	if err := spawnPurgeHelper(dir, data, purgeData, os.Getpid(), quiet); err != nil {
+		if !quiet {
+			messageBox("卸载失败", err.Error(), mbOK|mbIconError)
+		}
+		return 1
+	}
+	return 0
+}
+
+// runPurge 是清理副本的主体：等父进程退出 → 删程序目录 → 删数据目录（可选）→ 清记录。
+func runPurge(args []string) int {
+	dir := parseFlagValue(args, "install")
+	data := parseFlagValue(args, "data")
+	quiet := hasFlag(args, "quiet")
+	waitPID, _ := strconv.Atoi(parseFlagValue(args, "wait"))
+
+	if dir == "" {
+		if !quiet {
+			messageBox("卸载失败", "缺少程序目录参数，卸载已中止。", mbOK|mbIconError)
+		}
+		return 2
+	}
+	if waitPID > 0 {
+		waitPIDGone(uint32(waitPID), 120*time.Second)
+	}
+	cleanStaleHelpers()
+
+	var problems []string
+	deleted := []string{}
+
+	// 先删程序目录：还开着另一个实例时它会失败，此时数据原封不动，
+	// 用户能「退出应用后再试一次」，而不是「数据没了、程序还在」。
+	installErr := removeDirWithRetry(dir, 90*time.Second)
+	if installErr != nil {
+		problems = append(problems, fmt.Sprintf("程序目录未删干净：%s\n  %v\n  （如果 pwnbox 还开着，请退出后再运行卸载）", dir, installErr))
+	} else {
+		deleted = append(deleted, dir)
+	}
+
+	// 程序目录删掉了，才轮到数据目录（数据在程序目录里面时这里已经是空操作）。
+	if data != "" && installErr == nil {
+		_, recorded, _ := registeredState()
+		if looksLikePwnboxData(data) || (recorded != "" && samePath(recorded, data)) {
+			if err := removeDirWithRetry(data, 60*time.Second); err != nil {
+				problems = append(problems, fmt.Sprintf("数据目录未删干净：%s\n  %v", data, err))
+			} else {
+				deleted = append(deleted, data)
+			}
+		} else {
+			problems = append(problems, fmt.Sprintf("数据目录校验未通过，已跳过：%s", data))
+		}
+	} else if data != "" {
+		problems = append(problems, fmt.Sprintf("程序目录没删掉，数据目录按约定保留未动：%s", data))
+	}
+
+	// 只有「卸的就是登记过的那份安装」时才清注册表与 %APPDATA%\pwnbox：
+	// 否则顺手会删掉另一份安装的记录与配置（隔离目录里跑卸载测试也靠这条保命）。
+	if regInstall, _, _ := registeredState(); regInstall != "" && samePath(regInstall, dir) {
+		if err := removeUninstallEntry(); err != nil {
+			problems = append(problems, "注册表卸载项未能删除")
+		}
+		if base := userPwnboxDir(); base != "" {
+			_ = os.RemoveAll(base) // settings.json 与旧 sidecar 一起清掉
+		}
+	}
+
+	if !quiet {
+		msg := "pwnbox 已卸载。\n\n已删除：\n  " + strings.Join(deleted, "\n  ")
+		if len(problems) > 0 {
+			msg += "\n\n需要注意：\n  " + strings.Join(problems, "\n  ")
+		}
+		msg += "\n\n（卸载程序自身留在 %TEMP%，系统会定期清理；下次运行会自动删除旧副本。）"
+		flags := uint32(mbOK | mbIconInformation | mbTopMost)
+		if len(problems) > 0 {
+			flags = mbOK | mbIconWarning | mbTopMost
+		}
+		messageBox("卸载 pwnbox", msg, flags)
+	}
+	if len(problems) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// spawnPurgeHelper 把自身复制到 %TEMP% 再拉起：运行中的 exe 删不掉自己，
+// 这是安装器的通行做法（Inno 的 _iu*.tmp、NSIS 的 $TEMP 副本同理）。
+func spawnPurgeHelper(dir, data string, purgeData bool, waitPID int, quiet bool) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	copyPath := filepath.Join(os.TempDir(), fmt.Sprintf("pwnbox-uninstall-%d.exe", time.Now().UnixNano()))
+	if err := copyFile(self, copyPath, 0o755); err != nil {
+		return fmt.Errorf("准备卸载组件失败: %w", err)
+	}
+	args := []string{
+		"--purge",
+		"--install=" + dir,
+		"--wait=" + strconv.Itoa(waitPID),
+	}
+	if purgeData && data != "" {
+		args = append(args, "--data="+data)
+	}
+	if quiet {
+		args = append(args, "--quiet")
+	}
+	cmd := exec.Command(copyPath, args...)
+	cmd.Dir = os.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	if err := cmd.Start(); err != nil {
+		_ = os.Remove(copyPath)
+		return fmt.Errorf("启动卸载组件失败: %w", err)
+	}
+	return nil
+}
+
+// cleanStaleHelpers 清掉上一次留在 %TEMP% 的卸载副本（当前这份跳过）。
+func cleanStaleHelpers() {
+	self, _ := os.Executable()
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "pwnbox-uninstall-*.exe"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		if self != "" && samePath(m, self) {
+			continue
+		}
+		_ = os.Remove(m)
+	}
+}
+
+// stopSandboxProcesses 只结束沙箱侧进程。绝不按名字杀 pwnbox.exe：
+// 卸载程序自己就是 pwnbox.exe，另一实例也可能正在跑（由这里的重试循环兜住）。
+func stopSandboxProcesses() {
+	for _, name := range []string{"runtime_windows_amd64.exe", "qemu-system-x86_64.exe"} {
+		cmd := exec.Command("taskkill", "/f", "/im", name)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+		_ = cmd.Run()
+	}
+	// 等句柄真的释放，否则 vms\ 下的磁盘镜像还在被占用
+	time.Sleep(700 * time.Millisecond)
+}
+
+// removeDirWithRetry 反复尝试删除：Windows 上文件句柄释放有延迟，
+// 一次性 RemoveAll 失败很常见，重试到超时再报错。
+func removeDirWithRetry(path string, timeout time.Duration) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		// 目录已经不在了也算成功（可能被父目录连带删掉）
+		if _, err := os.Stat(path); err != nil && os.IsNotExist(err) {
+			return nil
+		}
+		lastErr = os.RemoveAll(path)
+		if lastErr == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+}
+
+// ---------- 参数与对话框 ----------
+
+func hasFlag(args []string, name string) bool {
+	prefix := "--" + name
+	for _, a := range args {
+		a = strings.Trim(a, `"`)
+		if a == prefix {
+			return true
+		}
+		// --name=值 形式也算带上这个开关（--purge=true 之类不常见，但别误判）
+		if strings.HasPrefix(a, prefix+"=") {
+			if v := strings.Trim(strings.TrimPrefix(a, prefix+"="), `"`); v != "false" && v != "0" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseFlagValue 取 --name=值。路径里可能带空格、结尾反斜杠，
+// Go 会按 CommandLineToArgvW 规则加引号，这里先剥掉外层引号再取值。
+func parseFlagValue(args []string, name string) string {
+	prefix := "--" + name + "="
+	for _, a := range args {
+		a = strings.Trim(a, `"`)
+		if !strings.HasPrefix(a, prefix) {
+			continue
+		}
+		return filepath.Clean(strings.Trim(strings.Trim(a[len(prefix):], `"`), `"`))
+	}
+	return ""
+}
+
+// createNoWindow = CREATE_NO_WINDOW，避免清理副本闪出一个黑框。
+const createNoWindow = 0x08000000
+
+var (
+	user32DLL       = syscall.NewLazyDLL("user32.dll")
+	procMessageBoxW = user32DLL.NewProc("MessageBoxW")
+)
+
+// MessageBox 按钮/图标常量（WinUser.h）
+const (
+	mbOK              = 0x00000000
+	mbYesNo           = 0x00000004
+	mbYesNoCancel     = 0x00000003
+	mbIconError       = 0x00000010
+	mbIconWarning     = 0x00000030
+	mbIconInformation = 0x00000040
+	mbTopMost         = 0x00040000
+	mbSetForeground   = 0x00010000
+
+	idYes = 6
+	idNo  = 7
+)
+
+// messageBox 弹一个系统对话框并返回用户的选择。
+// 卸载程序不启动 Wails（那不是卸载该干的事），所以这里直接用 Win32。
+func messageBox(title, text string, flags uint32) int {
+	t, err := syscall.UTF16PtrFromString(title)
+	if err != nil {
+		return 0
+	}
+	m, err := syscall.UTF16PtrFromString(text)
+	if err != nil {
+		return 0
+	}
+	ret, _, _ := procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(m)),
+		uintptr(unsafe.Pointer(t)),
+		uintptr(flags),
+	)
+	return int(int32(ret))
+}

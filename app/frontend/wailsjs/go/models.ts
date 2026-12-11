@@ -148,28 +148,14 @@ export namespace main {
 	        this.size = source["size"];
 	    }
 	}
-	export class UninstallCandidate {
-	    path: string;
-	    source: string;
-	    verified: boolean;
-	
-	    static createFrom(source: any = {}) {
-	        return new UninstallCandidate(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.path = source["path"];
-	        this.source = source["source"];
-	        this.verified = source["verified"];
-	    }
-	}
 	export class UninstallPlan {
 	    installDir: string;
 	    dataDir: string;
 	    source: string;
 	    verified: boolean;
-	    candidates: UninstallCandidate[];
+	    trusted: boolean;
+	    portable: boolean;
+	    dataInsideInstall: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new UninstallPlan(source);
@@ -181,26 +167,10 @@ export namespace main {
 	        this.dataDir = source["dataDir"];
 	        this.source = source["source"];
 	        this.verified = source["verified"];
-	        this.candidates = this.convertValues(source["candidates"], UninstallCandidate);
+	        this.trusted = source["trusted"];
+	        this.portable = source["portable"];
+	        this.dataInsideInstall = source["dataInsideInstall"];
 	    }
-	
-		convertValues(a: any, classs: any, asMap: boolean = false): any {
-		    if (!a) {
-		        return a;
-		    }
-		    if (a.slice && a.map) {
-		        return (a as any[]).map(elem => this.convertValues(elem, classs));
-		    } else if ("object" === typeof a) {
-		        if (asMap) {
-		            for (const key of Object.keys(a)) {
-		                a[key] = new classs(a[key]);
-		            }
-		            return a;
-		        }
-		        return new classs(a);
-		    }
-		    return a;
-		}
 	}
 	export class UpdateStatus {
 	    current: string;
