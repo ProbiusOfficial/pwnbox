@@ -1589,8 +1589,119 @@ $('#openAdvanced') && $('#openAdvanced').addEventListener('click', async () => {
   if (!ok) return;
   if (!(await loadAdvancedSettings())) return;
   advLayer.hidden = false;
+  loadVMs();
   $('#advQemuDir').focus();
   $('#advQemuDir').select();
+});
+
+/* ---------- 运行中的虚拟机 ----------
+   装过几份、或上次被强杀/崩溃退出后，QEMU 可能还在后台占着端口与磁盘镜像，
+   下次启动就会失败。这里如实列出来（区分「本数据目录的」和「认不出来源的」），
+   关闭一律走 daemon 的优雅停机（先 sync 再让来宾自己关机）。 */
+
+let vmBusy = false;
+
+function vmRow(v) {
+  const who = v.ours
+    ? '<span class="who ours">本数据目录</span>'
+    : '<span class="who foreign">来源不明</span>';
+  const name = v.name ? `<code>${esc(v.name)}</code>` : '<code>（无状态记录）</code>';
+  const pid = `<span>PID ${v.pid}</span>`;
+  const extra = [];
+  if (v.alive === false) extra.push('进程已退出，状态未清');
+  if (v.agentPort) extra.push(`agent ${v.agentPort}`);
+  if (!v.name && v.exe) extra.push(esc(v.exe));
+  if (v.startedAt) extra.push(`启动于 ${esc(v.startedAt)}`);
+  return `<div class="adv-vm-row">${who}${name}${pid}<span>${extra.join(' · ')}</span></div>`;
+}
+
+async function loadVMs() {
+  const list = $('#advVmList');
+  if (!list) return null;
+  setEffText('#advVmMeta', '读取中…');
+  try {
+    const rep = await api.VMProcesses();
+    const vms = (rep.vms || []);
+    const orphans = (rep.orphans || []);
+    const alive = vms.filter((v) => v.alive !== false).length;
+    if (!vms.length && !orphans.length) {
+      list.innerHTML = '<div class="adv-vm-empty">没有正在运行的虚拟机。</div>';
+      setEffText('#advVmMeta', `0 台 · ${rep.home || ''}`);
+    } else {
+      list.innerHTML = vms.map(vmRow).concat(orphans.map(vmRow)).join('');
+      const parts = [`${alive} 台在跑`];
+      if (orphans.length) parts.push(`${orphans.length} 个来源不明`);
+      setEffText('#advVmMeta', parts.join(' · '));
+    }
+    return { vms, orphans };
+  } catch (err) {
+    list.innerHTML = '';
+    setEffText('#advVmMeta', '读取失败');
+    toast(err.message || String(err), 'error');
+    return null;
+  }
+}
+
+$('#advVmRefresh') && $('#advVmRefresh').addEventListener('click', () => { loadVMs(); });
+
+$('#advVmStop') && $('#advVmStop').addEventListener('click', async () => {
+  if (vmBusy) return;
+  const rep = await loadVMs();
+  if (!rep) return;
+  // 只停确认属于本数据目录的；来源不明的要用户明确同意才动
+  const names = rep.vms.filter((v) => v.alive !== false && v.name).map((v) => v.name);
+  const orphanPids = rep.orphans.map((v) => v.pid);
+  if (!names.length && !orphanPids.length) {
+    toast('没有需要关闭的虚拟机', 'ok');
+    return;
+  }
+  let foreign = false;
+  if (orphanPids.length) {
+    foreign = await askConfirm({
+      title: '还有来源不明的 QEMU',
+      message: `扫到 ${orphanPids.length} 个没有状态记录的 QEMU 进程（可能来自旧安装、旧数据目录，或别的程序）。`,
+      detail: '它们同样占着端口和磁盘镜像。确定一起关闭吗？拿不准就选「取消」，只关本数据目录里的虚拟机。',
+      okText: '一起关',
+      danger: true,
+    });
+    // 选取消：只关本数据目录的，不动来源不明的
+  }
+  vmBusy = true;
+  const btn = $('#advVmStop');
+  btn.disabled = true;
+  try {
+    const pids = foreign ? orphanPids : [];
+    const res = await api.StopVMProcesses(names, pids, foreign);
+    const failed = (res.failed || []);
+    if (failed.length) {
+      toast(`关闭了 ${res.stopped} 台，${failed.length} 台失败：${failed[0].error}`, 'error');
+    } else {
+      toast(`已关闭 ${res.stopped} 台虚拟机`, 'ok');
+    }
+    await loadVMs();
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  } finally {
+    vmBusy = false;
+    btn.disabled = false;
+  }
+});
+
+/* 专业设置里的路径行带「浏览…」：能用选择器就别让人手打路径。
+   选完不立刻保存，保存时后端仍会校验（缺 exe / 缺 bios / 含逗号都会被拦）。 */
+document.querySelectorAll('.adv-pick').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const input = $('#' + btn.dataset.pick);
+    if (!input) return;
+    try {
+      const dir = await api.PickFolder(btn.dataset.title || '选择目录', input.value.trim());
+      if (!dir) return;
+      input.value = dir.replace(/[\/]+$/, '');
+      input.focus();
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+    }
+  });
 });
 
 $('#advCancel').addEventListener('click', closeAdvanced);
@@ -2457,12 +2568,17 @@ function wizShow(step) {
   }
 }
 
+// 数据目录只有一个规则：跟着安装位置走（<安装位置>\helloctf），用户只选一次。
+// 已有配置/历史目录就沿用（老用户重装不能悄悄换地方），否则才用派生值。
+function derivedDataDir(installDir) {
+  return installDir ? installDir + '\\helloctf' : '';
+}
+
 async function openWizard(st) {
   wizard.status = st || (await api.EnvStatus());
   wizard.failed = false;
   wizard.installDir = wizard.status.install_dir || '';
-  // 默认数据目录：安装位置旁边的 data，方便整体拷走
-  wizard.dataDir = wizard.installDir ? wizard.installDir + '\\data' : (wizard.status.data_dir || '');
+  wizard.dataDir = wizard.status.data_dir || derivedDataDir(wizard.installDir);
   $('#setupInstallPath').textContent = wizard.installDir || '（未确定）';
   $('#setupDataPath').textContent = wizard.dataDir || '（未确定）';
   wizRenderChecks(wizard.status);
@@ -2484,23 +2600,15 @@ async function pickFolder(title, def) {
 }
 
 $('#setupPickInstall')?.addEventListener('click', async () => {
-  const prevDefault = wizard.installDir ? wizard.installDir + '\\data' : '';
+  const prevDerived = derivedDataDir(wizard.installDir);
   const d = await pickFolder('选择安装位置', wizard.installDir);
-  if (d) {
-    wizard.installDir = d.replace(/[\\/]+$/, '');
-    $('#setupInstallPath').textContent = wizard.installDir;
-    // 数据目录还停在旧的默认值（旧安装位置\data）时跟着改；用户手动选过就不动
-    if (!wizard.dataDir || wizard.dataDir === prevDefault) {
-      wizard.dataDir = wizard.installDir + '\\data';
-      $('#setupDataPath').textContent = wizard.dataDir;
-    }
-  }
-});
-
-$('#setupPickData')?.addEventListener('click', async () => {
-  const d = await pickFolder('选择运行数据目录（虚拟机磁盘与镜像存放于此）', wizard.dataDir);
-  if (d) {
-    wizard.dataDir = d.replace(/[\\/]+$/, '');
+  if (!d) return;
+  wizard.installDir = d.replace(/[\\/]+$/, '');
+  $('#setupInstallPath').textContent = wizard.installDir;
+  // 数据目录还停在派生值就跟着改；已有独立配置（st.data_dir）则保持不动，
+  // 免得老用户换个安装盘就把数据目录一起搬走了。
+  if (!wizard.dataDir || wizard.dataDir === prevDerived) {
+    wizard.dataDir = derivedDataDir(wizard.installDir);
     $('#setupDataPath').textContent = wizard.dataDir;
   }
 });

@@ -74,10 +74,10 @@
         </div>
         <div class="setup-row">
           <label for="setupDataPath">运行数据目录</label>
-          <code id="setupDataPath"></code>
-          <button class="btn sm" id="setupPickData" type="button">选择</button>
+          <code id="setupDataPath" class="derived"></code>
+          <span class="setup-tag">自动跟随</span>
         </div>
-        <p class="setup-hint">数据目录存放虚拟机磁盘、镜像与启动文件。放在安装位置旁边可以整体拷走，换机器继续用。</p>
+        <p class="setup-hint">只选一次安装位置就够了：数据目录固定为「安装位置\helloctf」，整体拷走即可换机器。想换到别的盘，装完去设置页改。</p>
         <ul class="setup-check" id="setupChecks"></ul>
       </div>
 
@@ -320,14 +320,16 @@
     <div class="modal-head"><span class="modal-dot danger"></span><span id="advTitle">专业设置</span></div>
     <p class="modal-msg">留空表示自动探测；右侧灰字是当前实际生效的值。保存时会做校验，改不动的组合会直接报错。</p>
     <div class="adv-form">
-      <div class="adv-row">
+      <div class="adv-row pick">
         <label for="advQemuDir">QEMU 目录</label>
         <input id="advQemuDir" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝自动探测"/>
+        <button class="btn sm ghost adv-pick" type="button" data-pick="advQemuDir" data-title="选择 QEMU 目录（含 qemu-system-*.exe，通常是 ...\qemu\bin）">浏览…</button>
         <span class="adv-eff" id="advQemuEff">—</span>
       </div>
-      <div class="adv-row">
+      <div class="adv-row pick">
         <label for="advQemuBios">固件目录</label>
         <input id="advQemuBios" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝自动探测"/>
+        <button class="btn sm ghost adv-pick" type="button" data-pick="advQemuBios" data-title="选择固件目录（含 bios-256k.bin，通常是 ...\qemu\share）">浏览…</button>
         <span class="adv-eff" id="advBiosEff">—</span>
       </div>
       <div class="adv-row">
@@ -341,6 +343,18 @@
         <span class="adv-eff" id="advDaemonEff">—</span>
       </div>
     </div>
+    <div class="adv-sep"></div>
+    <div class="adv-vm-head">
+      <span>运行中的虚拟机</span>
+      <span class="adv-eff" id="advVmMeta">读取中…</span>
+      <button class="btn sm ghost" id="advVmRefresh" type="button">刷新</button>
+    </div>
+    <div class="adv-vm-list" id="advVmList"></div>
+    <div class="adv-vm-actions">
+      <button class="btn sm solid-danger" id="advVmStop" type="button">关闭全部</button>
+      <span class="adv-eff" id="advVmHint">残留的虚拟机占着端口与磁盘镜像，会让下次启动失败。</span>
+    </div>
+
     <p class="adv-foot" id="advFoot"></p>
     <div class="modal-actions">
       <button class="btn sm ghost" id="advReset" type="button">全部恢复默认</button>

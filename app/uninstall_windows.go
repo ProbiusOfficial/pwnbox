@@ -51,8 +51,12 @@ const (
 	// dataDirMarker 放在数据目录里，用来验证「这个目录确实是 pwnbox 的」。
 	// 只在用户手工指定目录、或记录过期时才需要 —— 删除前多一道确认，代价极小。
 	dataDirMarker = ".pwnbox-data"
-	// legacy* 是旧版本留下的产物（脚本 + sidecar 文本）。现在统一走注册表，
-	// 这些文件在升级时顺手清掉，避免两套记录互相打脸。
+	// legacy* are leftovers from v0.1.2 (a generated batch file plus sidecar text records).
+	// This build never writes .cmd files: the uninstaller is the exe itself.
+	// If a .cmd ever has to be emitted again, keep its CONTENT pure ASCII -- mixing
+	// non-ASCII text into a batch file makes cmd.exe desync its buffer after chcp,
+	// printing "not recognized as an internal or external command" and silently
+	// skipping lines. All localized text belongs in the app UI, not in the script.
 	legacyUninstallScript = "uninstall.cmd"
 	legacyInstallSidecar  = "pwnbox-data-dir.txt"
 	legacyRoamingInstall  = "install-dir.txt"

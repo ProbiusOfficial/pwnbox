@@ -666,6 +666,9 @@ func newDaemonHTTPServer(store *container.StateStore, shutdown ...context.Cancel
 	mux.HandleFunc("/v1/vm/config", ds.handleVMConfig)
 	mux.HandleFunc("/v1/vm/ensure", ds.handleVMEnsure)
 	mux.HandleFunc("/v1/vm/snapshot", ds.handleVMSnapshot)
+	// 虚拟机管理：列运行中的 QEMU、关掉残留（多次安装/异常退出后最常见的「起不来」原因）
+	mux.HandleFunc("/v1/vm/processes", ds.handleVMProcesses)
+	mux.HandleFunc("/v1/vm/kill", ds.handleVMKill)
 	return mux, ds
 }
 

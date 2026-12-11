@@ -112,6 +112,8 @@ export function StartRuntime():Promise<void>;
 
 export function StartSandbox():Promise<void>;
 
+export function StopVMProcesses(arg1:Array<string>,arg2:Array<number>,arg3:boolean):Promise<main.VMStopResult>;
+
 export function TerminalClose(arg1:string):Promise<void>;
 
 export function TerminalInput(arg1:string,arg2:string):Promise<void>;
@@ -123,5 +125,7 @@ export function UninstallPlan():Promise<main.UninstallPlan>;
 export function UploadFile(arg1:string,arg2:string):Promise<void>;
 
 export function UseImage(arg1:string):Promise<void>;
+
+export function VMProcesses():Promise<main.VMProcessReport>;
 
 export function WriteTextFile(arg1:string,arg2:string):Promise<void>;

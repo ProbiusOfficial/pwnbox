@@ -202,6 +202,116 @@ export namespace main {
 	        this.canAutoUpdate = source["canAutoUpdate"];
 	    }
 	}
+	export class VMProcess {
+	    name: string;
+	    pid: number;
+	    exe: string;
+	    startedAt: string;
+	    source: string;
+	    ours: boolean;
+	    alive: boolean;
+	    arch: string;
+	    agentPort: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new VMProcess(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.pid = source["pid"];
+	        this.exe = source["exe"];
+	        this.startedAt = source["startedAt"];
+	        this.source = source["source"];
+	        this.ours = source["ours"];
+	        this.alive = source["alive"];
+	        this.arch = source["arch"];
+	        this.agentPort = source["agentPort"];
+	    }
+	}
+	export class VMProcessReport {
+	    home: string;
+	    vms: VMProcess[];
+	    orphans: VMProcess[];
+	
+	    static createFrom(source: any = {}) {
+	        return new VMProcessReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.home = source["home"];
+	        this.vms = this.convertValues(source["vms"], VMProcess);
+	        this.orphans = this.convertValues(source["orphans"], VMProcess);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class VMStopFailure {
+	    target: string;
+	    error: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new VMStopFailure(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.target = source["target"];
+	        this.error = source["error"];
+	    }
+	}
+	export class VMStopResult {
+	    stopped: number;
+	    failed: VMStopFailure[];
+	    reported: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new VMStopResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.stopped = source["stopped"];
+	        this.failed = this.convertValues(source["failed"], VMStopFailure);
+	        this.reported = source["reported"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class diskUsage {
 	    dataDir: string;
 	    vmBytes: number;

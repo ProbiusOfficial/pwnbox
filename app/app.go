@@ -1436,10 +1436,24 @@ func readAdminToken() (string, error) {
 	return token, nil
 }
 
+// dataDirName 是安装目录下的默认数据目录名。
+// 叫 helloctf 而不是 data：历史版本的数据在 ~/.helloctf，名字对齐后用户认得出来，
+// 也能一眼看出这个目录是「整套数据」而不是某个临时缓存。
+const dataDirName = "helloctf"
+
+// derivedDataDir 是向导里「数据目录跟着安装位置走」的规则：只选一次安装目录，
+// 数据目录自动是 <安装位置>\helloctf。想换位置去设置页改，不在这里选两遍。
+func derivedDataDir(installDir string) string {
+	if strings.TrimSpace(installDir) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(installDir), dataDirName)
+}
+
 // PortableDataDir 返回 exe 同目录下的默认数据目录（全新安装时使用）。
 func PortableDataDir() string {
 	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "data")
+		return derivedDataDir(filepath.Dir(exe))
 	}
 	return filepath.Join(os.TempDir(), "pwnbox-data")
 }

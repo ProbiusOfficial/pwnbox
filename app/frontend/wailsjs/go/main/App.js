@@ -222,6 +222,10 @@ export function StartSandbox() {
   return window['go']['main']['App']['StartSandbox']();
 }
 
+export function StopVMProcesses(arg1, arg2, arg3) {
+  return window['go']['main']['App']['StopVMProcesses'](arg1, arg2, arg3);
+}
+
 export function TerminalClose(arg1) {
   return window['go']['main']['App']['TerminalClose'](arg1);
 }
@@ -244,6 +248,10 @@ export function UploadFile(arg1, arg2) {
 
 export function UseImage(arg1) {
   return window['go']['main']['App']['UseImage'](arg1);
+}
+
+export function VMProcesses() {
+  return window['go']['main']['App']['VMProcesses']();
 }
 
 export function WriteTextFile(arg1, arg2) {
