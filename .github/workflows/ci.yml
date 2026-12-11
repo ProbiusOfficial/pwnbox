@@ -18,168 +18,215 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GO_VERSION: 1.27.5
-  WAILS_VERSION: v2.17.2
+  GO_VERSION: "1.27.5"
+  WAILS_VERSION: "v2.17.2"
+  GOFLAGS: "-mod=readonly"
+
+# Windows runner 也提供 Git Bash；统一 shell 可避免同一命令维护两套语法。
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  app-windows:
-    name: App & Runtime (Windows)
-    runs-on: windows-latest
-    timeout-minutes: 15
+  # App 契约：Windows/Linux 原生检查固定为 amd64；macOS 在宿主架构原生测试，
+  # 并额外打包/签名另一架构。Linux arm64 app 需要对应架构的 WebKitGTK 宿主，
+  # 不在 amd64 runner 上声称已完成原生 Wails 测试。runtime 六目标由下方矩阵覆盖。
+  native:
+    name: Native ${{ matrix.contract }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - contract: Windows amd64
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            app_mode: wails
+            app_tags: desktop,production
+            cache_scope: native-windows-amd64
+          - contract: Linux amd64 (WebKitGTK 4.1)
+            runner: ubuntu-22.04
+            goos: linux
+            goarch: amd64
+            app_mode: go
+            app_tags: desktop,production,webkit2_41
+            cache_scope: native-linux-amd64
+          - contract: macOS (native host + both app architectures)
+            runner: macos-latest
+            goos: darwin
+            goarch: host
+            app_mode: wails
+            app_tags: desktop,production
+            cache_scope: native-darwin-host
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            app/go.sum
-            runtime/go.sum
+          cache: false
 
-      - name: Vet app (Windows)
-        working-directory: app
-        run: go vet -tags "desktop,production" ./...
-
-      - name: Test app (Windows)
-        shell: bash
-        working-directory: app
+      # GOMODCACHE 可跨架构复用；GOCACHE 按目标与 github.sha 分隔，并仅通过
+      # restore-keys 复用同一目标的历史缓存。
+      - name: Resolve Go cache directories
+        id: go_cache
         run: |
-          set +e
-          out=$(go test -tags "desktop,production" ./... 2>&1)
-          code=$?
-          echo "$out"
-          if [ "$code" -ne 0 ]; then
-            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
-            echo "::error::go test (Windows) 失败（exit ${code}）：${fails}"
-          fi
-          exit "$code"
+          printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
-
-      - name: Build app (Wails)
-        working-directory: app
-        run: wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.0.0-ci"
-
-      - name: Vet runtime (Windows)
-        working-directory: runtime
-        run: go vet ./...
-
-      - name: Test runtime (Windows)
-        working-directory: runtime
-        run: go test ./...
-
-      - name: Build runtime (Windows amd64)
-        working-directory: runtime
-        env:
-          CGO_ENABLED: "0"
-        run: go build -ldflags="-s -w" -trimpath -o runtime_windows_amd64.exe ./cmd/runtime
-
-  app-linux:
-    name: App (Linux)
-    # 固定 22.04（glibc 2.35 + webkit2gtk-4.1），对齐最低支持基线，不随 ubuntu-latest 漂移。
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          persist-credentials: false
+          path: ${{ steps.go_cache.outputs.gomodcache }}
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Restore Go build cache (${{ matrix.cache_scope }})
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: app/go.sum
+          path: ${{ steps.go_cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ matrix.cache_scope }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ matrix.cache_scope }}-
 
-      # 先装 WebKitGTK 4.1，让 vet / test / build 共用 desktop,production,webkit2_41 编译缓存。
-      - name: Install WebKitGTK deps
+      - name: Verify native host contract
+        if: ${{ matrix.goos != 'darwin' }}
+        run: |
+          test "$(go env GOOS)" = "${{ matrix.goos }}"
+          test "$(go env GOARCH)" = "${{ matrix.goarch }}"
+
+      - name: Install WebKitGTK 4.1 dependencies
+        if: ${{ matrix.goos == 'linux' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
-      - name: Vet app (Linux)
-        working-directory: app
-        run: go vet -tags "desktop,production,webkit2_41" ./...
-
-      - name: Test app (Linux)
-        shell: bash
-        working-directory: app
+      - name: Verify Go modules and readonly package loading
+        if: ${{ matrix.goos == 'linux' }}
         run: |
-          set +e
-          out=$(go test -tags "desktop,production,webkit2_41" ./... 2>&1)
-          code=$?
-          echo "$out"
-          if [ "$code" -ne 0 ]; then
-            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
-            echo "::error::go test (Linux) 失败（exit ${code}）：${fails}"
-          fi
-          exit "$code"
+          set -euo pipefail
+          for module in app runtime; do
+            (
+              cd "$module"
+              go mod verify
+              go list -mod=readonly ./... >/dev/null
+            )
+          done
+          (
+            cd runtime/guest-agent
+            verify_mod="${RUNNER_TEMP}/pwnbox-guest-agent.mod"
+            cp go.mod "$verify_mod"
+            cp go.sum "${verify_mod%.mod}.sum"
+            trap 'rm -f "$verify_mod" "${verify_mod%.mod}.sum"' EXIT
+            go mod edit -modfile="$verify_mod" \
+              -dropreplace=pwnbox/runtime -droprequire=pwnbox/runtime
+            go mod verify -modfile="$verify_mod"
+            go list -mod=readonly ./... >/dev/null
+          )
 
-      - name: Build app (Linux)
+      # -vet=all 在同一次测试构建中执行 vet，避免先 vet 再 test 重复走编译链。
+      # 这里运行的是各 runner 的原生测试；交叉编译矩阵只负责 build，不冒充测试。
+      - name: Test and vet app (native)
         working-directory: app
-        run: go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o /dev/null .
+        env:
+          APP_TAGS: ${{ matrix.app_tags }}
+        run: go test -vet=all -tags "$APP_TAGS" ./...
 
-  app-macos:
-    name: App & Runtime (macOS)
-    # 使用 GitHub 当前 GA 的 macOS arm64 标签，避免固定版本 runner 长时间排队。
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            app/go.sum
-            runtime/go.sum
-
-      - name: Vet app (macOS)
-        working-directory: app
-        run: go vet -tags "desktop,production" ./...
-
-      - name: Test app (macOS)
-        shell: bash
-        working-directory: app
-        run: |
-          set +e
-          out=$(go test -tags "desktop,production" ./... 2>&1)
-          code=$?
-          echo "$out"
-          if [ "$code" -ne 0 ]; then
-            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
-            echo "::error::go test (macOS) 失败（exit ${code}）：${fails}"
-          fi
-          exit "$code"
-
-      - name: Vet runtime (macOS)
+      - name: Test and vet runtime (native)
         working-directory: runtime
-        run: go vet ./...
+        run: go test -vet=all ./...
 
-      - name: Test runtime (macOS)
-        working-directory: runtime
-        run: go test ./...
+      - name: Test and vet guest-agent (native Linux)
+        if: ${{ matrix.goos == 'linux' }}
+        working-directory: runtime/guest-agent
+        run: go test -vet=all ./...
 
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
+      # Wails 只在需要 Wails 的原生作业准备一次；macOS 的两个架构共用它。
+      - name: Restore Wails CLI cache
+        if: ${{ matrix.app_mode == 'wails' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup_go.outputs.go-bin-path }}
+          key: wails-${{ env.WAILS_VERSION }}-go-${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
-      # 直接走 scripts/build-macos.sh：验证 .app 打包、Info.plist 版本、runtime 内嵌与 ad-hoc 签名。
-      - name: Build & verify .app bundle (host architecture)
-        shell: bash
+      - name: Install Wails CLI when absent
+        if: ${{ matrix.app_mode == 'wails' }}
         run: |
-          bash scripts/build-macos.sh 0.0.0-ci
+          installed_version=""
+          if command -v wails >/dev/null 2>&1; then
+            installed_version="$(wails version 2>&1 || true)"
+          fi
+          if [[ "$installed_version" != *"${WAILS_VERSION}"* ]]; then
+            go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          fi
+          installed_version="$(wails version 2>&1)"
+          printf '%s\n' "$installed_version"
+          [[ "$installed_version" == *"${WAILS_VERSION}"* ]]
+
+      - name: Verify generated Wails bindings
+        if: ${{ matrix.goos == 'darwin' }}
+        working-directory: app
+        run: |
+          set -euo pipefail
+          wails generate module -nocolour
+          find frontend/wailsjs -type f -exec chmod 0644 {} +
+          git diff --exit-code -- frontend/wailsjs
+          test -z "$(git ls-files --others --exclude-standard frontend/wailsjs)"
+
+      - name: Build Windows app (native Wails)
+        if: ${{ matrix.goos == 'windows' }}
+        working-directory: app
+        run: |
+          wails build -clean -m -s -o pwnbox.exe -ldflags "-X main.appVersion=0.0.0-ci"
+          test -s build/bin/pwnbox.exe
+
+      - name: Build Linux app (WebKitGTK 4.1)
+        if: ${{ matrix.goos == 'linux' }}
+        working-directory: app
+        run: |
+          output="${RUNNER_TEMP}/pwnbox-linux-amd64"
+          go build -buildvcs=false -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o "$output" .
+          test -x "$output"
+
+      # build-macos.sh 每次只生成一个架构的 .app；原生架构先跑测试，
+      # 另一个架构仅做 Wails/package/sign 检查，不把它描述成原生测试。
+      - name: Build and verify macOS app bundles (native + cross)
+        if: ${{ matrix.goos == 'darwin' }}
+        run: |
+          set -euo pipefail
           host_arch="$(go env GOARCH)"
+          case "$host_arch" in
+            amd64) other_arch=arm64 ;;
+            arm64) other_arch=amd64 ;;
+            *) echo "unsupported macOS host architecture: $host_arch" >&2; exit 1 ;;
+          esac
+          printf 'macOS contract: native test/build=%s; cross package/sign=%s\n' "$host_arch" "$other_arch"
+
+          bash scripts/build-macos.sh 0.0.0-ci
           test -x app/build/bin/pwnbox.app/Contents/MacOS/pwnbox
           test -x "app/build/bin/pwnbox.app/Contents/MacOS/runtime_darwin_${host_arch}"
           codesign --verify --deep --strict app/build/bin/pwnbox.app
 
-  runtime-linux:
-    name: Runtime & Guest Agent (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+          GOARCH="$other_arch" bash scripts/build-macos.sh 0.0.0-ci
+          test -x app/build/bin/pwnbox.app/Contents/MacOS/pwnbox
+          test -x "app/build/bin/pwnbox.app/Contents/MacOS/runtime_darwin_${other_arch}"
+          codesign --verify --deep --strict app/build/bin/pwnbox.app
+
+  runtime-cross:
+    name: Runtime compile-only (${{ matrix.target_os }}/${{ matrix.target_arch }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target_os: [darwin, linux, windows]
+        target_arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,51 +235,107 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            runtime/go.sum
-            runtime/guest-agent/go.sum
+          cache: false
 
-      - name: Vet guest-agent
-        working-directory: runtime/guest-agent
-        run: go vet ./...
-
-      - name: Test guest-agent
-        shell: bash
-        working-directory: runtime/guest-agent
+      - name: Resolve Go cache directories
+        id: go_cache
         run: |
-          set +e
-          out=$(go test ./... 2>&1)
-          code=$?
-          echo "$out"
-          if [ "$code" -ne 0 ]; then
-            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
-            echo "::error::guest-agent go test 失败（exit ${code}）：${fails}"
-          fi
-          exit "$code"
+          printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Vet runtime
-        working-directory: runtime
-        run: go vet ./...
+      - name: Restore Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gomodcache }}
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
 
-      - name: Test runtime
-        shell: bash
-        working-directory: runtime
-        run: |
-          set +e
-          out=$(go test ./... 2>&1)
-          code=$?
-          echo "$out"
-          if [ "$code" -ne 0 ]; then
-            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
-            echo "::error::runtime go test 失败（exit ${code}）：${fails}"
-          fi
-          exit "$code"
+      - name: Restore Go build cache (runtime ${{ matrix.target_os }}/${{ matrix.target_arch }})
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-runtime-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ hashFiles('runtime/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-runtime-${{ matrix.target_os }}-${{ matrix.target_arch }}-
 
-      - name: Build runtime (Linux amd64)
+      # 只编译并检查目标元数据；不在 Linux runner 上执行 darwin/windows 二进制。
+      - name: Build runtime (compile-only)
         working-directory: runtime
         env:
-          CGO_ENABLED: "0"
-        run: go build -ldflags="-s -w" -trimpath -o /dev/null ./cmd/runtime
+          TARGET_OS: ${{ matrix.target_os }}
+          TARGET_ARCH: ${{ matrix.target_arch }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [[ "$TARGET_OS" == "windows" ]]; then suffix=.exe; fi
+          output="${RUNNER_TEMP}/runtime_${TARGET_OS}_${TARGET_ARCH}${suffix}"
+          CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" \
+            go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w" -o "$output" ./cmd/runtime
+          test -s "$output"
+          metadata="$(go version -m "$output")"
+          grep -F "GOOS=${TARGET_OS}" <<< "$metadata"
+          grep -F "GOARCH=${TARGET_ARCH}" <<< "$metadata"
+
+  guest-agent-cross:
+    name: Guest Agent rebuild (linux/${{ matrix.target_arch }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target_arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Resolve Go cache directories
+        id: go_cache
+        run: |
+          printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gomodcache }}
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: Restore Go build cache (guest-agent linux/${{ matrix.target_arch }})
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-guest-agent-linux-${{ matrix.target_arch }}-${{ hashFiles('runtime/go.sum', 'runtime/guest-agent/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-guest-agent-linux-${{ matrix.target_arch }}-
+
+      - name: Rebuild guest-agent and verify embedded zstd drift
+        working-directory: runtime
+        env:
+          TARGET_ARCH: ${{ matrix.target_arch }}
+        run: |
+          set -euo pipefail
+          binary="${RUNNER_TEMP}/guest_agent_linux_${TARGET_ARCH}"
+          compressed="${binary}.zst"
+          (
+            cd guest-agent
+            CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_ARCH" \
+              go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w" -o "$binary" .
+          )
+          test -s "$binary"
+          metadata="$(go version -m "$binary")"
+          grep -F "GOOS=linux" <<< "$metadata"
+          grep -F "GOARCH=${TARGET_ARCH}" <<< "$metadata"
+          go run ./cmd/embedcompress -input "$binary" -output "$compressed"
+          cmp "$compressed" "embed/guest_agent_linux_${TARGET_ARCH}.zst"
 
   scripts-validate:
     name: Scripts & Manifest Snapshot
@@ -245,39 +348,78 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.16"
 
-      - name: Syntax check Python & shell scripts
+      - name: Syntax check Python and shell scripts
         run: |
           python -m py_compile scripts/*.py
           bash -n scripts/*.sh
 
-      - name: Validate components.json and manifest_snapshot.json
+      - name: Run script unit tests
+        run: python -m unittest discover -s scripts -p "test*.py" -v
+
+      - name: Validate schema 4 snapshot compatibility
         run: |
           python - <<'PY'
+          import copy
           import json
+          import re
+          from pathlib import Path, PurePosixPath
 
-          with open("scripts/components.json", encoding="utf-8") as f:
-              versions = json.load(f)
-          with open("app/manifest_snapshot.json", encoding="utf-8") as f:
-              snap = json.load(f)
-
-          assert snap.get("schema") == 3, f"unexpected schema: {snap.get('schema')}"
-          # 快照嵌进 exe：带 app/generated 会造成自引用哈希，每次启动都误判有更新。
-          assert "app" not in snap, "manifest_snapshot.json must not embed app node (self-referential hash)"
-          assert "generated" not in snap, "manifest_snapshot.json must not embed generated timestamp"
-          comps = {c["id"]: c for c in snap.get("components", [])}
+          versions = json.loads(Path("scripts/components.json").read_text(encoding="utf-8"))
+          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
           expected_ids = ["runtime", "qemu", "kernel", "image"]
-          assert list(comps.keys()) == expected_ids, f"unexpected components: {list(comps.keys())}"
 
-          for cid in expected_ids:
-              assert cid in versions and versions[cid], f"missing version for {cid} in components.json"
-              assert comps[cid]["version"] == versions[cid], (
-                  f"version mismatch for {cid}: components.json={versions[cid]} "
-                  f"vs manifest_snapshot.json={comps[cid]['version']}"
-              )
-              for field in ("asset", "kind", "target", "size", "sha256", "files"):
-                  assert field in comps[cid], f"component {cid} missing field {field}"
-              assert comps[cid]["size"] > 0, f"component {cid} has empty size"
-          print("components.json and manifest_snapshot.json are in sync.")
+          def validate_components(components, require_platform):
+              assert [node.get("id") for node in components] == expected_ids
+              for node in components:
+                  cid = node["id"]
+                  assert node.get("version") == versions[cid]
+                  for field in ("asset", "kind", "target", "size", "sha256", "files"):
+                      assert field in node, f"{cid} missing {field}"
+                  assert isinstance(node["size"], int) and node["size"] > 0
+                  assert re.fullmatch(r"[0-9a-f]{64}", node["sha256"] or "")
+                  assert isinstance(node["files"], list) and node["files"]
+                  seen = set()
+                  for item in node["files"]:
+                      name = item.get("path") or ""
+                      pure = PurePosixPath(name)
+                      assert (name and "\\" not in name and not pure.is_absolute()
+                              and ".." not in pure.parts and pure.as_posix() == name
+                              and name not in seen)
+                      seen.add(name)
+                      assert isinstance(item.get("size"), int) and item["size"] >= 0
+                      assert re.fullmatch(r"[0-9a-f]{64}", item.get("sha256") or "")
+                  if require_platform:
+                      assert "windows-amd64" in (node.get("platforms") or [])
+              return components
+
+          def validate_schema4(value):
+              assert value.get("schema") == 4
+              assert "app" not in value and "generated" not in value
+              channels = value.get("channels") or {}
+              assert set(channels) == {"windows-amd64"}
+              channel = channels["windows-amd64"]
+              assert "app" not in channel and "generated" not in channel
+              assert channel.get("components") == value.get("components")
+              validate_components(channel["components"], require_platform=True)
+
+          schema = snapshot.get("schema")
+          if schema == 3:
+              assert "app" not in snapshot and "generated" not in snapshot
+              components = validate_components(snapshot.get("components") or [], False)
+              projected = copy.deepcopy(components)
+              for node in projected:
+                  node["platforms"] = ["windows-amd64"]
+              validate_schema4({
+                  "schema": 4,
+                  "channels": {"windows-amd64": {"components": projected}},
+                  "components": projected,
+              })
+              print("schema 3 snapshot projects to the schema 4 Windows channel contract")
+          elif schema == 4:
+              validate_schema4(snapshot)
+              print("schema 4 Windows snapshot contract verified")
+          else:
+              raise AssertionError(f"unexpected snapshot schema: {schema}")
           PY

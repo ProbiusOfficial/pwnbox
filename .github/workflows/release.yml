@@ -2,378 +2,1128 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.2)"
+        description: "Release version without leading v (for example 0.1.2)"
         required: true
+        type: string
       from_version:
-        description: "Previous version for bsdiff patch (optional, auto-detected if empty)"
+        description: "Previous Windows release used for component reuse and bsdiff (auto-detected when empty)"
         required: false
         default: ""
+        type: string
+      republish:
+        description: "Demote and replace a published release only when its verified asset set differs"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
-# 发布串行执行且不可中途取消：避免两个运行同时 --clobber 同一 tag 或留下半套资产。
 concurrency:
   group: release-${{ github.repository }}
   cancel-in-progress: false
 
+env:
+  GO_VERSION: "1.27.5"
+  WAILS_VERSION: "v2.17.2"
+  GOFLAGS: "-mod=readonly"
+
 jobs:
-  # 发版前先跑完整三端 CI（复用 ci.yml，不另抄一份检查逻辑）。
   ci:
     name: Pre-release CI
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] local reusable workflow
     permissions:
       contents: read
 
-  release:
-    name: Build & Publish Windows Release
+  macos:
+    name: Package macOS ${{ matrix.arch }}
     needs: ci
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+      - name: Resolve version and source epoch
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          raw="$REF_NAME"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then raw="$INPUT_VERSION"; fi
+          version="${raw#v}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Install pinned Wails CLI
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          [[ "$(wails version 2>&1)" == *"${WAILS_VERSION}"* ]]
+      - name: Build and package .app
+        run: |
+          GOARCH="${{ matrix.arch }}" bash scripts/build-macos.sh "$VERSION"
+          python scripts/make-platform-package.py \
+            --version "$VERSION" --platform "darwin-${{ matrix.arch }}" \
+            --input "app/build/bin/pwnbox-${{ matrix.arch }}.app"
+          rm -rf out/verify-macos
+          mkdir -p out/verify-macos
+          ditto -x -k "out/release/pwnbox-${VERSION}-darwin-${{ matrix.arch }}.zip" out/verify-macos
+          codesign --verify --deep --strict out/verify-macos/pwnbox.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-darwin-${{ matrix.arch }}
+          path: out/release/pwnbox-*-darwin-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: true
+
+  linux:
+    name: Package Linux amd64
+    needs: ci
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Resolve version and source epoch
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          raw="$REF_NAME"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then raw="$INPUT_VERSION"; fi
+          version="${raw#v}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Install pinned Wails CLI
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          [[ "$(wails version 2>&1)" == *"${WAILS_VERSION}"* ]]
+      - name: Build and package Linux desktop
+        run: |
+          scripts/build-linux.sh "$VERSION" --arch amd64
+          python scripts/make-platform-package.py \
+            --version "$VERSION" --platform linux-amd64 \
+            --input out/stage/pwnbox_linux_amd64 \
+            --runtime out/stage/runtime_linux_amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-linux-amd64
+          path: out/release/pwnbox-*-linux-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: true
+
+  release:
+    name: Assemble and publish multi-platform release
+    needs: [ci, macos, linux]
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
-    # 脚本里大量中文输出；runner 默认 ACP 是 1252，管道下 print 中文会
-    # UnicodeEncodeError 直接 exit 1（表现为「Generate release components」莫名失败）。
-    # 强制 Python UTF-8 模式，stdout/文件读写都用 utf-8。
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
-      GO_VERSION: 1.27.5
-      WAILS_VERSION: v2.17.2
+      RELEASE_PLATFORM: "windows-amd64"
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: platform-*
+          path: out/platform
+          merge-multiple: true
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-          cache-dependency-path: |
-            app/go.sum
-            runtime/go.sum
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.16"
 
-      - name: Install Python & Wails build dependencies
+      - name: Install pinned build dependencies
         run: |
-          # 必须用 python -m pip：runner 上的 `pip` 可能指向另一个解释器，
-          # 装完 `python` 里 import 不到（表现为 make-release.py 以 exit 1 退出）。
-          python -m pip install --upgrade pip
-          python -m pip install bsdiff4
-          python -c "import bsdiff4, sys; print('bsdiff4 ok on', sys.version)"
-          go install github.com/wailsapp/wails/v2/cmd/wails@$env:WAILS_VERSION
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --require-hashes \
+            -r scripts/requirements-release-windows.lock
+          go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          installed_version="$(wails version 2>&1)"
+          printf '%s\n' "$installed_version"
+          [[ "$installed_version" == *"${WAILS_VERSION}"* ]]
 
-      - name: Resolve release versions
-        id: ver
+      - name: Resolve release and previous Windows version
+        id: version
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_FROM: ${{ inputs.from_version }}
-        run: |
-          if ($env:EVENT_NAME -eq "workflow_dispatch") {
-            $ver = $env:INPUT_VERSION.TrimStart("v")
-          } else {
-            $ver = $env:REF_NAME.TrimStart("v")
-          }
-          if ($ver -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
-            Write-Host "::error::非法版本号：[$ver]"
-            exit 1
-          }
-          $tag = "v$ver"
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-
-          $prevVer = $env:INPUT_FROM.TrimStart("v")
-          if (-not $prevVer) {
-            $releases = gh release list --limit 20 --json tagName,isDraft | ConvertFrom-Json
-            foreach ($r in $releases) {
-              if (-not $r.isDraft -and $r.tagName -ne $tag) {
-                $prevVer = $r.tagName.TrimStart("v")
-                break
-              }
-            }
-          }
-          if ($prevVer) {
-            echo "prev_version=$prevVer" >> $env:GITHUB_OUTPUT
-            echo "prev_tag=v$prevVer" >> $env:GITHUB_OUTPUT
-          } else {
-            echo "prev_version=" >> $env:GITHUB_OUTPUT
-            echo "prev_tag=" >> $env:GITHUB_OUTPUT
-          }
-          Write-Host "Target: $tag (previous: $prevVer)"
-
-      - name: Fetch base component assets from previous release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PREV_TAG: ${{ steps.ver.outputs.prev_tag }}
-        run: |
-          New-Item -ItemType Directory -Force -Path "out\stage\assets", "out\components", "out\state\tmp-fetch" | Out-Null
-          Copy-Item "LICENSE", "NOTICE" -Destination "out\stage\"
-
-          if (-not $env:PREV_TAG) {
-            throw "No previous release found to supply qemu/kernel/image base assets."
-          }
-
-          $comp = Get-Content "scripts\components.json" -Raw | ConvertFrom-Json
-          $qemuZip = "pwnbox-qemu-$($comp.qemu)-win64.zip"
-          $kernelZip = "pwnbox-kernel-$($comp.kernel).zip"
-          $imageTar = "pwnbox-pwn-ubuntu24.oci.tar"
-
-          gh release download $env:PREV_TAG -p "pwnbox.exe" -D "out\state\tmp-fetch"
-          if ($LASTEXITCODE -eq 0 -and (Test-Path "out\state\tmp-fetch\pwnbox.exe")) {
-            Move-Item "out\state\tmp-fetch\pwnbox.exe" "out\state\old-pwnbox.exe" -Force
-          }
-
-          gh release download $env:PREV_TAG -p $qemuZip -D "out\state\tmp-fetch"
-          if ($LASTEXITCODE -ne 0) { throw "Missing $qemuZip in $env:PREV_TAG" }
-          Expand-Archive -Path "out\state\tmp-fetch\$qemuZip" -DestinationPath "out\stage" -Force
-
-          gh release download $env:PREV_TAG -p $kernelZip -D "out\state\tmp-fetch"
-          if ($LASTEXITCODE -ne 0) { throw "Missing $kernelZip in $env:PREV_TAG" }
-          Expand-Archive -Path "out\state\tmp-fetch\$kernelZip" -DestinationPath "out\state\tmp-fetch\kernel-extract" -Force
-          Get-ChildItem "out\state\tmp-fetch\kernel-extract\initramfs\*" | Copy-Item -Destination "out\stage\assets\" -Force
-          Get-ChildItem "out\state\tmp-fetch\kernel-extract\kernels\*" -Exclude "current" | Copy-Item -Destination "out\stage\assets\" -Force
-
-          gh release download $env:PREV_TAG -p $imageTar -D "out\stage\assets"
-          if ($LASTEXITCODE -ne 0) { throw "Missing $imageTar in $env:PREV_TAG" }
-
-          Remove-Item -Recurse -Force "out\state\tmp-fetch"
-
-      - name: Build runtime
-        working-directory: runtime
-        run: |
-          $env:CGO_ENABLED = "0"
-          go build -ldflags="-s -w" -trimpath -o ..\out\stage\runtime_windows_amd64.exe ./cmd/runtime
-
-      - name: Build app (Wails)
-        working-directory: app
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=$env:VERSION"
-          Copy-Item "build\bin\pwnbox.exe" "..\out\stage\pwnbox.exe" -Force
-
-      - name: Generate release components, bsdiff patch, and manifest
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-          PREV_VERSION: ${{ steps.ver.outputs.prev_version }}
-        run: |
-          # 先把环境事实打出来：出错时只看日志就能定位，不用猜是缺文件还是缺模块。
-          python -c "import sys; print('python', sys.executable, sys.version)"
-          python -c "import bsdiff4; print('bsdiff4', getattr(bsdiff4, '__version__', '?'))"
-          Write-Host "out\stage:"
-          Get-ChildItem "out\stage" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
-          Write-Host "out\stage\assets:"
-          Get-ChildItem "out\stage\assets" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
-
-          # 失败时把错误尾行写进 ::error:: 注解：无需登录也能从公开 annotations API 看到原因。
-          function Invoke-Py([string[]]$PyArgs, [string]$Label) {
-            $out = & python @PyArgs 2>&1
-            $code = $LASTEXITCODE
-            $out | ForEach-Object { Write-Host $_ }
-            if ($code -ne 0) {
-              $tail = (($out | Select-Object -Last 6) -join " || ")
-              Write-Host "::error::$Label 失败（exit $code）：$tail"
-              exit $code
-            }
-          }
-
-          $argsList = @("scripts/make-release.py", "--version", $env:VERSION)
-          if ($env:PREV_VERSION -and ($env:PREV_VERSION -ne $env:VERSION) -and (Test-Path "out\state\old-pwnbox.exe")) {
-            $argsList += @("--from", $env:PREV_VERSION, "--from-exe", "out/state/old-pwnbox.exe")
-          }
-          Write-Host ("running: python " + ($argsList -join " "))
-          Invoke-Py $argsList "make-release.py"
-
-          # If manifest_snapshot.json changed, rebuild pwnbox.exe so embedded snapshot matches,
-          # then refresh only the app node & bsdiff in manifest.json.
-          $snapDiff = git status --porcelain app/manifest_snapshot.json
-          if ($snapDiff) {
-            Write-Host "app/manifest_snapshot.json updated; rebuilding pwnbox.exe to embed latest snapshot..."
-            Push-Location app
-            wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=$env:VERSION"
-            Copy-Item "build\bin\pwnbox.exe" "..\out\stage\pwnbox.exe" -Force
-            Pop-Location
-            $argsList += @("--only", "app")
-            Invoke-Py $argsList "make-release.py --only app"
-          }
-
-      - name: Build single-file installer and SHA256SUMS
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          # 脚本会打印中文；失败时把最后几行塞进 ::error:: 注解，
-          # 这样不登录、只看公开 annotations API 也能知道挂在哪。
-          function Invoke-Py([string[]]$PyArgs, [string]$Label) {
-            $out = & python @PyArgs 2>&1
-            $code = $LASTEXITCODE
-            $out | ForEach-Object { Write-Host $_ }
-            if ($code -ne 0) {
-              $tail = (($out | Select-Object -Last 6) -join " || ")
-              Write-Host "::error::$Label 失败（exit $code）：$tail"
-              exit $code
-            }
-          }
-          Invoke-Py @("scripts/make-installer.py", "--version", $env:VERSION) "make-installer.py"
-          Invoke-Py @("scripts/gen-sums.py", "--version", $env:VERSION) "gen-sums.py"
-
-      # 多平台契约红线：顶层 app 必须是 Windows 镜像、manifest 引用的资产必须全部进入上传集合，
-      # 且 artifacts.json 里的文件真实存在、SHA256SUMS 自洽（替代旧的 Test-Path 静默过滤）。
-      - name: Verify release contract
-        shell: bash
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
+          INPUT_REPUBLISH: ${{ inputs.republish }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           python - <<'PY'
-          import hashlib
           import json
           import os
+          import re
+          import subprocess
 
-          version = os.environ["VERSION"]
-          with open("out/release/manifest.json", encoding="utf-8") as f:
-              manifest = json.load(f)
-          with open("out/state/artifacts.json", encoding="utf-8") as f:
-              files = json.load(f).get("files") or []
+          semver = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
+          event = os.environ["EVENT_NAME"]
+          raw_version = os.environ["INPUT_VERSION"] if event == "workflow_dispatch" else os.environ["REF_NAME"]
+          version = raw_version.strip().lstrip("vV")
+          previous = os.environ["INPUT_FROM"].strip().lstrip("vV")
+          republish = event == "workflow_dispatch" and os.environ["INPUT_REPUBLISH"].lower() == "true"
+          target_sha = os.environ["TARGET_SHA"].lower()
 
-          assert manifest.get("schema", 0) >= 3, f"unexpected schema: {manifest.get('schema')}"
-          app = manifest.get("app") or {}
-          assert app.get("version") == version, f"app.version={app.get('version')} != {version}"
-          assert app.get("asset") == "pwnbox.exe", f"顶层 app.asset 必须是 pwnbox.exe，实际 {app.get('asset')}"
-          comps = manifest.get("components") or []
-          assert [c.get("id") for c in comps] == ["runtime", "qemu", "kernel", "image"], (
-              f"组件顺序/ID 异常: {[c.get('id') for c in comps]}"
+          if not semver.fullmatch(version):
+              raise SystemExit(f"invalid release version: {raw_version!r}")
+          if previous and not semver.fullmatch(previous):
+              raise SystemExit(f"invalid previous version: {previous!r}")
+          if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
+              raise SystemExit(f"invalid target commit: {target_sha!r}")
+
+          if not previous:
+              result = subprocess.run([
+                  "gh", "release", "list", "--repo", os.environ["GH_REPO"],
+                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
+              ], check=True, text=True, capture_output=True)
+              for release in json.loads(result.stdout):
+                  candidate = str(release.get("tagName") or "").strip().lstrip("vV")
+                  if (not release.get("isDraft") and not release.get("isPrerelease")
+                          and candidate != version and semver.fullmatch(candidate)):
+                      previous = candidate
+                      break
+          if not previous:
+              raise SystemExit("no published stable release is available for Windows component reuse")
+          if previous == version:
+              raise SystemExit("previous and target versions must differ")
+
+          epoch_result = subprocess.run(
+              ["git", "show", "-s", "--format=%ct", target_sha],
+              check=True, text=True, capture_output=True,
           )
-
-          expected = {}
-          for item in files:
-              name = item["name"]
-              assert name not in expected, f"artifacts.json 资产重名: {name}"
-              expected[name] = item
-
-          # bundled / system provider（如未来 macOS 内置 runtime、系统 QEMU）asset 为空，跳过下载校验。
-          referenced = {app["asset"]: app}
-          for patch in app.get("patches") or []:
-              if patch.get("asset"):
-                  referenced[patch["asset"]] = patch
-          for comp in comps:
-              if comp.get("asset"):
-                  referenced[comp["asset"]] = comp
-
-          for name, node in referenced.items():
-              assert name in expected, f"manifest 引用的资产未进入上传索引: {name}"
-              assert expected[name]["size"] == node["size"], f"{name} size 与 manifest 不一致"
-              assert expected[name]["sha256"] == node["sha256"], f"{name} sha256 与 manifest 不一致"
-
-          for name, item in expected.items():
-              path = item["path"]
-              assert os.path.isfile(path), f"缺少资产文件: {name} ({path})"
-              assert os.path.getsize(path) == item["size"], f"{name} 文件大小与索引不一致"
-              digest = hashlib.sha256()
-              with open(path, "rb") as fh:
-                  for chunk in iter(lambda: fh.read(8 << 20), b""):
-                      digest.update(chunk)
-              assert digest.hexdigest() == item["sha256"], f"{name} sha256 与索引不一致"
-
-          sums = {}
-          with open("out/release/SHA256SUMS.txt", encoding="utf-8") as f:
-              for line in f.read().splitlines():
-                  if line.strip():
-                      digest, name = line.split(None, 1)
-                      sums[name.strip()] = digest
-          non_sums = {k: v["sha256"] for k, v in expected.items() if k != "SHA256SUMS.txt"}
-          assert sums == non_sums, "SHA256SUMS.txt 与上传资产集合不一致"
-
-          print(f"release contract OK: {len(expected)} assets, schema={manifest['schema']}, app={version}")
+          source_date_epoch = epoch_result.stdout.strip()
+          if not source_date_epoch.isdigit():
+              raise SystemExit(f"invalid SOURCE_DATE_EPOCH: {source_date_epoch!r}")
+          values = {
+              "version": version,
+              "tag": "v" + version,
+              "previous_version": previous,
+              "previous_tag": "v" + previous,
+              "target_sha": target_sha,
+              "republish": str(republish).lower(),
+              "source_date_epoch": source_date_epoch,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"SOURCE_DATE_EPOCH={source_date_epoch}\n")
+          print(f"target={values['tag']}@{target_sha} previous=v{previous} republish={republish}")
           PY
 
-      - name: Publish GitHub Release
+      - name: Verify and materialize the previous Windows release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS_VERSION: ${{ steps.version.outputs.previous_version }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
         run: |
-          # 每条 gh 命令都显式带 --repo，避免远端是 ssh 形式时 gh 猜仓库失败；
-          # 成功/失败都把结果写进 ::notice:: / ::error:: 注解（公开 API 可读，不必登录看日志）。
-          function Invoke-Gh([string[]]$GhArgs, [string]$Label) {
-            $out = & gh @GhArgs 2>&1
-            $code = $LASTEXITCODE
-            $out | ForEach-Object { Write-Host $_ }
-            $tail = (($out | Select-Object -Last 4) -join " || ")
-            if ($code -ne 0) {
-              Write-Host "::error::$Label 失败（exit $code）：$tail"
-              exit $code
-            }
-            Write-Host "::notice::$Label exit=$code out=$tail"
-            return $out
+          python - <<'PY'
+          import copy
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          sys.path.insert(0, "scripts")
+          import artifact_utils as au
+
+          repo = os.environ["GH_REPO"]
+          target_version = os.environ["VERSION"]
+          previous_version = os.environ["PREVIOUS_VERSION"]
+          previous_tag = os.environ["PREVIOUS_TAG"]
+          previous_root = Path("out/state/previous")
+          stage = Path("out/stage")
+          components_out = Path("out/components")
+
+          for directory in (previous_root, stage, components_out, Path("out/release")):
+              if directory.exists():
+                  shutil.rmtree(directory)
+              directory.mkdir(parents=True)
+          for stale in (Path("out/state/artifacts.json"), Path("out/state/.release-state.json")):
+              stale.unlink(missing_ok=True)
+
+          def gh(arguments, capture=False, check=True):
+              result = subprocess.run(
+                  ["gh", *arguments], text=True, capture_output=capture
+              )
+              if capture:
+                  if result.stderr:
+                      print(result.stderr, end="", file=sys.stderr)
+                  return result
+              if result.stdout:
+                  print(result.stdout, end="")
+              if result.stderr:
+                  print(result.stderr, end="", file=sys.stderr)
+              if check and result.returncode:
+                  raise SystemExit(f"gh {' '.join(arguments)} failed with exit {result.returncode}")
+              return result
+
+          def download(name, destination=previous_root):
+              try:
+                  name = au.normalize_rel(name)
+              except ValueError as exc:
+                  raise SystemExit(f"unsafe release asset name {name!r}: {exc}")
+              if "/" in name:
+                  raise SystemExit(f"release asset must be a basename: {name}")
+              destination.mkdir(parents=True, exist_ok=True)
+              target = destination / name
+              target.unlink(missing_ok=True)
+              gh([
+                  "release", "download", previous_tag, "--repo", repo,
+                  "--pattern", name, "--dir", str(destination),
+              ])
+              if not target.is_file():
+                  raise SystemExit(f"unable to download {name} from {previous_tag}")
+              return target
+
+          def parse_sums(path):
+              result = {}
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  if not line.strip():
+                      continue
+                  parts = line.split(None, 1)
+                  if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+                      raise SystemExit(f"invalid SHA256SUMS line: {line!r}")
+                  name = parts[1].strip().lstrip("*")
+                  if not name or name in result:
+                      raise SystemExit(f"duplicate or empty checksum entry: {name!r}")
+                  result[name] = parts[0]
+              return result
+
+          download("manifest.json")
+          download("SHA256SUMS.txt")
+          metadata_result = gh([
+              "release", "view", previous_tag, "--repo", repo,
+              "--json", "tagName,isDraft,isPrerelease,assets",
+          ], capture=True)
+          if metadata_result.returncode:
+              raise SystemExit(f"unable to inspect {previous_tag}")
+          metadata = json.loads(metadata_result.stdout)
+          if (metadata.get("tagName") != previous_tag or metadata.get("isDraft")
+                  or metadata.get("isPrerelease")):
+              raise SystemExit(f"{previous_tag} is not a published stable release")
+
+          remote = {}
+          for asset in metadata.get("assets") or []:
+              name = asset.get("name")
+              if not name or name in remote:
+                  raise SystemExit(f"duplicate or empty remote asset: {name!r}")
+              remote[name] = asset
+
+          sums_path = previous_root / "SHA256SUMS.txt"
+          manifest_path = previous_root / "manifest.json"
+          sums = parse_sums(sums_path)
+
+          def verify_remote(name, size, digest):
+              asset = remote.get(name)
+              if not asset:
+                  raise SystemExit(f"previous release is missing {name}")
+              if (asset.get("state") != "uploaded" or asset.get("size") != size
+                      or asset.get("digest") != f"sha256:{digest}"):
+                  raise SystemExit(f"GitHub asset metadata mismatch for {name}")
+              if name != "SHA256SUMS.txt" and sums.get(name) != digest:
+                  raise SystemExit(f"SHA256SUMS mismatch for {name}")
+
+          manifest_digest = au.sha256_file(manifest_path)
+          sums_digest = au.sha256_file(sums_path)
+          verify_remote("manifest.json", manifest_path.stat().st_size, manifest_digest)
+          verify_remote("SHA256SUMS.txt", sums_path.stat().st_size, sums_digest)
+
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          schema = manifest.get("schema")
+          if schema == 3:
+              app = manifest.get("app")
+              components = manifest.get("components")
+          elif schema == 4:
+              channel = (manifest.get("channels") or {}).get("windows-amd64") or {}
+              app = channel.get("app")
+              components = channel.get("components")
+              if app != manifest.get("app") or components != manifest.get("components"):
+                  raise SystemExit("schema 4 top-level Windows mirror differs from channels.windows-amd64")
+          else:
+              raise SystemExit(f"previous manifest schema must be 3 or 4, got {schema!r}")
+
+          if not isinstance(app, dict) or (app.get("version"), app.get("asset")) != (previous_version, "pwnbox.exe"):
+              raise SystemExit("previous Windows app identity differs from its release tag")
+          if not isinstance(app.get("size"), int) or app["size"] <= 0:
+              raise SystemExit("previous app size is invalid")
+          if not re.fullmatch(r"[0-9a-f]{64}", app.get("sha256") or ""):
+              raise SystemExit("previous app SHA-256 is invalid")
+          if not isinstance(app.get("patches") or [], list):
+              raise SystemExit("previous app patches must be an array")
+
+          expected_ids = ["runtime", "qemu", "kernel", "image"]
+          if not isinstance(components, list) or [node.get("id") for node in components] != expected_ids:
+              raise SystemExit("previous Windows manifest must contain runtime, qemu, kernel, image in order")
+          by_id = {node["id"]: node for node in components}
+          versions = json.loads(Path("scripts/components.json").read_text(encoding="utf-8"))
+          runtime_version = str(by_id["runtime"].get("version") or "")
+          qemu_version = str(by_id["qemu"].get("version") or "")
+          for cid, component_version in (("runtime", runtime_version), ("qemu", qemu_version)):
+              if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", component_version):
+                  raise SystemExit(f"invalid previous {cid} version: {component_version!r}")
+          expected = {
+              "runtime": (runtime_version, f"pwnbox-runtime-{runtime_version}-win64.zip", "zip", "install"),
+              "qemu": (qemu_version, f"pwnbox-qemu-{qemu_version}-win64.zip", "zip", "data"),
+              "kernel": (versions["kernel"], f"pwnbox-kernel-{versions['kernel']}.zip", "zip", "data"),
+              "image": (versions["image"], "pwnbox-pwn-ubuntu24.oci.tar", "file", "data/incoming"),
           }
 
-          gh --version | Select-Object -First 1 | Write-Host
-          Write-Host "TAG=[$env:TAG] VERSION=[$env:VERSION] REPO=[$env:GH_REPO]"
-          if (-not $env:TAG) { Write-Host "::error::TAG 为空，无法发布"; exit 1 }
+          def validate_node(cid, node):
+              version, asset, kind, target = expected[cid]
+              if (node.get("version"), node.get("asset"), node.get("kind"), node.get("target")) != (
+                      version, asset, kind, target):
+                  raise SystemExit(f"previous {cid} identity differs from the Windows release contract")
+              if schema == 4 and "windows-amd64" not in (node.get("platforms") or []):
+                  raise SystemExit(f"previous schema 4 component {cid} lacks windows-amd64 in platforms")
+              if not isinstance(node.get("size"), int) or node["size"] <= 0:
+                  raise SystemExit(f"previous {cid} size is invalid")
+              if not re.fullmatch(r"[0-9a-f]{64}", node.get("sha256") or ""):
+                  raise SystemExit(f"previous {cid} SHA-256 is invalid")
+              files = node.get("files") or []
+              if not isinstance(files, list) or not files:
+                  raise SystemExit(f"previous {cid} has no file manifest")
+              seen = set()
+              for item in files:
+                  name = item.get("path") or ""
+                  try:
+                      normalized = au.normalize_rel(name)
+                  except ValueError as exc:
+                      raise SystemExit(f"unsafe path in previous {cid}: {name!r}: {exc}")
+                  if normalized != name or name in seen:
+                      raise SystemExit(f"unsafe or duplicate path in previous {cid}: {name!r}")
+                  seen.add(name)
+                  if not isinstance(item.get("size"), int) or item["size"] < 0:
+                      raise SystemExit(f"invalid size for previous {cid}:{name}")
+                  if not re.fullmatch(r"[0-9a-f]{64}", item.get("sha256") or ""):
+                      raise SystemExit(f"invalid SHA-256 for previous {cid}:{name}")
 
-          $assets = @(& python scripts/list-release-assets.py --version $env:VERSION)
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::list-release-assets.py 失败"; exit 1 }
-          $assetArgs = @($assets | Where-Object { $_ })
-          $missingLocal = @($assetArgs | Where-Object { -not (Test-Path $_) })
-          if ($missingLocal.Count -gt 0) {
-            Write-Host "::error::上传索引中的资产在磁盘上缺失：$($missingLocal -join ', ')"
-            exit 1
-          }
-          Write-Host "待上传资产："
-          $assetArgs | ForEach-Object { Write-Host ("  " + $_) }
-          if ($assetArgs.Count -eq 0) { Write-Host "::error::没有找到任何可上传的资产"; exit 1 }
+          for cid, node in by_id.items():
+              validate_node(cid, node)
 
-          $exists = $true
-          $view = & gh release view $env:TAG --repo $env:GH_REPO 2>&1
-          $viewCode = $LASTEXITCODE
-          if ($viewCode -ne 0) { $exists = $false }
-          Write-Host "::notice::gh view exit=$viewCode exists=$exists assets=$($assetArgs.Count)"
+          verify_remote("pwnbox.exe", app["size"], app["sha256"])
+          for node in components:
+              verify_remote(node["asset"], node["size"], node["sha256"])
 
-          if (-not $exists) {
-            Invoke-Gh (@("release", "create", $env:TAG, "--repo", $env:GH_REPO,
-                "--title", $env:TAG, "--generate-notes") + $assetArgs) "gh release create"
-          } else {
-            Invoke-Gh (@("release", "upload", $env:TAG, "--repo", $env:GH_REPO, "--clobber") + $assetArgs) "gh release upload"
+          downloaded = {"pwnbox.exe": download("pwnbox.exe")}
+          for node in components:
+              downloaded[node["id"]] = download(node["asset"])
+          au.verify_file(downloaded["pwnbox.exe"], app["size"], app["sha256"])
+          for cid, node in by_id.items():
+              au.verify_file(downloaded[cid], node["size"], node["sha256"])
+
+          def verify_zip(cid, extract=None):
+              node = by_id[cid]
+              expected_files = {item["path"]: item for item in node["files"]}
+              seen = set()
+              with zipfile.ZipFile(downloaded[cid]) as archive:
+                  for info in archive.infolist():
+                      if info.is_dir():
+                          continue
+                      name = info.filename
+                      if name in seen or name not in expected_files:
+                          raise SystemExit(f"duplicate or unexpected ZIP entry in {node['asset']}: {name}")
+                      seen.add(name)
+                      item = expected_files[name]
+                      mode = info.external_attr >> 16
+                      if stat.S_ISLNK(mode) or info.file_size != item["size"]:
+                          raise SystemExit(f"invalid ZIP member type or size: {node['asset']}:{name}")
+                      digest = au.sha256_bytes(archive.read(name))
+                      if digest != item["sha256"]:
+                          raise SystemExit(f"ZIP member SHA-256 mismatch: {node['asset']}:{name}")
+                      destination = extract(name) if extract else None
+                      if destination is not None:
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          with au.atomic_output(destination, "wb", file_mode=0o755) as output:
+                              with archive.open(name) as source:
+                                  shutil.copyfileobj(source, output, au.CHUNK_SIZE)
+                  if seen != set(expected_files):
+                      raise SystemExit(f"ZIP entries differ from manifest for {node['asset']}")
+
+          verify_zip("runtime")
+
+          def qemu_destination(name):
+              if not name.startswith("qemu/"):
+                  raise SystemExit(f"qemu member is outside qemu/: {name}")
+              return Path(au.safe_join(stage, name))
+
+          def kernel_destination(name):
+              if name == "kernels/current":
+                  return None
+              pure = PurePosixPath(name)
+              if pure.parts[0] not in ("initramfs", "kernels") or len(pure.parts) < 2:
+                  raise SystemExit(f"unexpected kernel member: {name}")
+              return Path(au.safe_join(stage / "assets", pure.name))
+
+          verify_zip("qemu", qemu_destination)
+          verify_zip("kernel", kernel_destination)
+          au.atomic_link_or_copy(downloaded["qemu"], components_out / by_id["qemu"]["asset"])
+          au.atomic_link_or_copy(downloaded["kernel"], components_out / by_id["kernel"]["asset"])
+          au.atomic_link_or_copy(downloaded["image"], stage / "assets" / by_id["image"]["asset"])
+          shutil.copy2("LICENSE", stage / "LICENSE")
+          shutil.copy2("NOTICE", stage / "NOTICE")
+          if target_version != previous_version:
+              au.atomic_link_or_copy(downloaded["pwnbox.exe"], "out/state/old-pwnbox.exe")
+          else:
+              Path("out/state/old-pwnbox.exe").unlink(missing_ok=True)
+
+          au.atomic_write_json("out/state/previous.json", {
+              "schema": schema,
+              "tag": previous_tag,
+              "version": previous_version,
+              "app": copy.deepcopy(app),
+              "components": copy.deepcopy(by_id),
+          })
+          print(f"verified {previous_tag}: schema={schema}, Windows assets={len(components) + 1}")
+          PY
+
+      - name: Build Windows amd64 app and runtime
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/build.py runtime --target windows/amd64
+          python scripts/build.py app --version "$VERSION" --target windows/amd64
+
+      - name: Seed the schema 4 Windows component channel
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python - <<'PY'
+          import copy
+          import json
+          import os
+          import sys
+          import zipfile
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import artifact_utils as au
+
+          previous = json.loads(Path("out/state/previous.json").read_text(encoding="utf-8"))
+          versions = json.loads(Path("scripts/components.json").read_text(encoding="utf-8"))
+          runtime_source = Path("out/stage/runtime_windows_amd64.exe")
+          app_source = Path("out/stage/pwnbox.exe")
+          components_out = Path("out/components")
+          components_out.mkdir(parents=True, exist_ok=True)
+
+          runtime_sha = au.sha256_file(runtime_source)
+          runtime_size = runtime_source.stat().st_size
+          old_runtime = previous["components"]["runtime"]
+          if old_runtime["version"] == versions["runtime"]:
+              files = old_runtime.get("files") or []
+              if (len(files) != 1 or files[0].get("path") != "runtime_windows_amd64.exe"
+                      or files[0].get("size") != runtime_size
+                      or files[0].get("sha256") != runtime_sha):
+                  raise SystemExit(
+                      f"runtime changed without a component version bump from {old_runtime['version']}"
+                  )
+              runtime_node = copy.deepcopy(old_runtime)
+              runtime_node["platforms"] = ["windows-amd64"]
+              runtime_node.pop("source", None)
+              au.atomic_link_or_copy(
+                  Path("out/state/previous") / old_runtime["asset"],
+                  components_out / old_runtime["asset"],
+              )
+              runtime_status = "reused"
+          else:
+              asset = f"pwnbox-runtime-{versions['runtime']}-win64.zip"
+              target = components_out / asset
+              with au.atomic_zipfile(target, zipfile.ZIP_DEFLATED, 6) as archive:
+                  au.write_zip_file(
+                      archive, runtime_source, "runtime_windows_amd64.exe", level=6, mode=0o755
+                  )
+              runtime_node = {
+                  "id": "runtime",
+                  "version": versions["runtime"],
+                  "tier": 1,
+                  "required": True,
+                  "asset": asset,
+                  "size": target.stat().st_size,
+                  "sha256": au.sha256_file(target),
+                  "kind": "zip",
+                  "target": "install",
+                  "platforms": ["windows-amd64"],
+                  "files": [{
+                      "path": "runtime_windows_amd64.exe",
+                      "size": runtime_size,
+                      "sha256": runtime_sha,
+                  }],
+              }
+              runtime_status = "built"
+
+          components = [runtime_node]
+          shared_platforms = [
+              "windows-amd64", "windows-arm64", "darwin-amd64", "darwin-arm64",
+              "linux-amd64", "linux-arm64",
+          ]
+          for cid in ("qemu", "kernel", "image"):
+              previous_node = copy.deepcopy(previous["components"][cid])
+              if cid == "qemu" and previous_node["version"] != versions[cid]:
+                  entries = []
+                  for full, relative in au.iter_files(Path("out/stage") / "qemu"):
+                      entries.append({
+                          "arc": "qemu/" + relative,
+                          "src": full,
+                          "size": Path(full).stat().st_size,
+                          "sha256": au.sha256_file(full),
+                      })
+                  entries, removed = au.deduplicate_qemu_share(entries)
+                  asset = f"pwnbox-qemu-{versions[cid]}-win64.zip"
+                  target = components_out / asset
+                  store_ext = (".img", ".tar", ".zst", ".gz", ".xz", ".7z", ".zip")
+                  with au.atomic_zipfile(target, zipfile.ZIP_DEFLATED, 6) as archive:
+                      for entry in entries:
+                          au.write_zip_file(
+                              archive, entry["src"], entry["arc"], level=6,
+                              stored=entry["src"].lower().endswith(store_ext),
+                          )
+                  files = [{
+                      "path": entry["arc"], "size": entry["size"],
+                      "sha256": entry["sha256"],
+                  } for entry in entries]
+                  node = {
+                      "id": "qemu", "version": versions[cid],
+                      "tier": previous_node["tier"], "required": previous_node["required"],
+                      "asset": asset, "size": target.stat().st_size,
+                      "sha256": au.sha256_file(target), "kind": "zip", "target": "data",
+                      "platforms": ["windows-amd64"], "files": files,
+                  }
+                  print(f"built {asset}: removed {len(removed)} duplicate share entries")
+              else:
+                  node = previous_node
+                  if node["version"] != versions[cid]:
+                      raise SystemExit(f"{cid} version changed without a seeded Windows component")
+                  source = Path("out/components") / node["asset"]
+                  if cid == "image":
+                      source = Path("out/stage/assets") / node["asset"]
+                  au.verify_file(source, node["size"], node["sha256"])
+              node["platforms"] = shared_platforms if cid in ("kernel", "image") else ["windows-amd64"]
+              node.pop("source", None)
+              components.append(node)
+
+          locked_snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          locked_components = ((locked_snapshot.get("channels") or {})
+                               .get("windows-amd64") or {}).get("components")
+
+          def component_content_identity(node):
+              return {
+                  key: value for key, value in node.items()
+                  if key not in ("size", "sha256", "source")
+              }
+
+          if (locked_snapshot.get("schema") != 4
+                  or [component_content_identity(node) for node in locked_components or []]
+                  != [component_content_identity(node) for node in components]):
+              raise SystemExit("built/reused content differs from the reviewed embedded component lock")
+
+          app_node = {
+              "version": os.environ["VERSION"],
+              "asset": "pwnbox.exe",
+              "size": app_source.stat().st_size,
+              "sha256": au.sha256_file(app_source),
+              "patches": [],
           }
 
-          # 收尾自证：读回 release，逐一比对 artifacts.json 中的名称、状态、大小与 SHA256。
-          # 上一轮「Publish 步骤 success 但页面上没有 release」就是缺了这一步：
-          # gh 的某个子命令静默返回 0，流程照样往下走，发布其实没发生。
-          $json = & gh release view $env:TAG --repo $env:GH_REPO --json tagName,isDraft,assets 2>&1
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host ("::error::发布后校验失败：读不到 $env:TAG 的 release → " + (($json | Select-Object -Last 6) -join " || "))
-            exit 1
-          }
-          Write-Host "::notice::$($json -join ' ')"
-          $info = $json | ConvertFrom-Json
-          $idx = Get-Content "out\state\artifacts.json" -Raw | ConvertFrom-Json
-          $expected = @{}
-          foreach ($f in $idx.files) { $expected[$f.name] = $f }
+          windows_by_id = {node["id"]: node for node in components}
 
-          $uploaded = @($info.assets)
-          $actualNames = @($uploaded | ForEach-Object { $_.name })
-          $missingRemote = @($expected.Keys | Where-Object { $_ -notin $actualNames })
-          $extraRemote = @($actualNames | Where-Object { -not $expected.ContainsKey($_) })
-          if ($missingRemote.Count -gt 0 -or $extraRemote.Count -gt 0) {
-            Write-Host "::error::release $env:TAG 资产集合不符：缺少 [$($missingRemote -join ', ')]，多余 [$($extraRemote -join ', ')]"
-            exit 1
+          def external_components(channel_key, qemu_hint):
+              runtime_component = {
+                  "id": "runtime", "version": versions["runtime"], "tier": 1,
+                  "required": True, "asset": "", "size": 0, "sha256": "",
+                  "kind": "bundled", "target": "install", "files": [],
+                  "bundled": True, "platforms": [channel_key],
+              }
+              qemu_component = {
+                  "id": "qemu", "version": versions["qemu"], "tier": 2,
+                  "required": True, "asset": "", "size": 0, "sha256": "",
+                  "kind": "system", "target": "data", "files": [],
+                  "provider": "system", "installHint": qemu_hint,
+                  "platforms": [channel_key],
+              }
+              shared = []
+              for cid in ("kernel", "image"):
+                  item = copy.deepcopy(windows_by_id[cid])
+                  item.pop("source", None)
+                  shared.append(item)
+              return [runtime_component, qemu_component, *shared]
+
+          release = Path("out/release")
+          if release.exists():
+              import shutil
+              shutil.rmtree(release)
+          release.mkdir(parents=True)
+          platform_channels = {}
+          platform_files = {}
+          for channel_key, filename, package_format, qemu_hint in (
+              ("darwin-amd64", f"pwnbox-{os.environ['VERSION']}-darwin-amd64.zip", "zip", "brew install qemu"),
+              ("darwin-arm64", f"pwnbox-{os.environ['VERSION']}-darwin-arm64.zip", "zip", "brew install qemu"),
+              ("linux-amd64", f"pwnbox-{os.environ['VERSION']}-linux-amd64.tar.gz", "tar.gz", "sudo apt install qemu-system-x86"),
+          ):
+              source = Path("out/platform") / filename
+              if not source.is_file():
+                  raise SystemExit(f"missing platform candidate: {source}")
+              platform_files[channel_key] = source
+              platform_channels[channel_key] = {
+                  "app": {
+                      "version": os.environ["VERSION"], "asset": filename,
+                      "size": source.stat().st_size, "sha256": au.sha256_file(source),
+                      "patches": [], "format": package_format, "updateMode": "manual",
+                  },
+                  "components": external_components(channel_key, qemu_hint),
+              }
+
+          channels = {
+              "windows-amd64": {"app": app_node, "components": components},
+              **platform_channels,
           }
-          foreach ($a in $uploaded) {
-            $exp = $expected[$a.name]
-            if ($a.state -ne "uploaded" -or $a.size -ne $exp.size -or $a.digest -ne ("sha256:" + $exp.sha256)) {
-              Write-Host "::error::release 资产校验失败：$($a.name) state=$($a.state) size=$($a.size) digest=$($a.digest)"
-              exit 1
-            }
+          manifest = {
+              "schema": 4,
+              "generated": datetime.fromtimestamp(
+                  int(os.environ["SOURCE_DATE_EPOCH"]), timezone.utc
+              ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "app": copy.deepcopy(app_node),
+              "components": copy.deepcopy(components),
+              "channels": channels,
           }
-          Write-Host "发布完成：$($uploaded.Count) 个资产名称/大小/SHA256 全部匹配，draft=$($info.isDraft)"
+          au.atomic_write_json(components_out / "manifest.json", manifest)
+          for source in platform_files.values():
+              au.atomic_copy_file(source, release / source.name)
+          for stale in (Path("out/state/artifacts.json"), Path("out/state/.release-state.json")):
+              stale.unlink(missing_ok=True)
+          print(f"seeded schema 4 channels={sorted(channels)}; runtime={runtime_status}")
+          PY
+
+      - name: Generate app manifest, patch, and embedded snapshot
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS_VERSION: ${{ steps.version.outputs.previous_version }}
+        run: |
+          set -euo pipefail
+          snapshot="app/manifest_snapshot.json"
+          before="$(sha256sum "$snapshot" | cut -d' ' -f1)"
+          args=(scripts/make-release.py --version "$VERSION" --only app)
+          if [[ -f out/state/old-pwnbox.exe ]]; then
+            args+=(--from "$PREVIOUS_VERSION" --from-exe out/state/old-pwnbox.exe)
+          fi
+          python "${args[@]}"
+          after="$(sha256sum "$snapshot" | cut -d' ' -f1)"
+          if [[ "$before" != "$after" ]]; then
+            python scripts/build.py app --version "$VERSION" --target windows/amd64
+            python "${args[@]}"
+          fi
+
+      - name: Canonicalize Windows patch names
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import artifact_utils as au
+
+          path = Path("out/components/manifest.json")
+          manifest = json.loads(path.read_text(encoding="utf-8"))
+          version = os.environ["VERSION"]
+          patches = []
+          seen = set()
+          keep = set()
+          for patch in manifest.get("app", {}).get("patches") or []:
+              source_version = patch.get("from") or ""
+              if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", source_version):
+                  raise SystemExit(f"invalid patch source version: {source_version!r}")
+              if source_version in seen:
+                  raise SystemExit(f"duplicate patch source version: {source_version}")
+              seen.add(source_version)
+              source = au.safe_join("out/components", patch.get("asset") or "")
+              target_name = f"pwnbox-{source_version}-to-{version}-win64.bsdiff"
+              target = au.safe_join("out/components", target_name)
+              au.verify_file(source, patch.get("size"), patch.get("sha256"))
+              if Path(source) != Path(target):
+                  Path(target).unlink(missing_ok=True)
+                  Path(source).replace(target)
+              patch["asset"] = target_name
+              patches.append(patch)
+              keep.add(target_name)
+          for candidate in Path("out/components").glob("pwnbox-*.bsdiff"):
+              if candidate.name not in keep:
+                  candidate.unlink()
+          manifest["app"]["patches"] = patches
+          au.atomic_write_json(path, manifest)
+          au.atomic_copy_file(path, "out/release/manifest.json")
+          print(f"canonical Windows patches: {len(patches)}")
+          PY
+
+      - name: Build installer, checksums, and artifact index
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/make-installer.py --version "$VERSION"
+          python scripts/gen-sums.py --version "$VERSION"
+          python scripts/upload-release.py --version "$VERSION" --dry-run
+
+      - name: Verify the final multi-platform release contract
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET_SHA: ${{ steps.version.outputs.target_sha }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          manifest_path = Path("out/components/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          index = json.loads(Path("out/state/artifacts.json").read_text(encoding="utf-8"))
+          previous = json.loads(Path("out/state/previous.json").read_text(encoding="utf-8"))
+          versions = json.loads(Path("scripts/components.json").read_text(encoding="utf-8"))
+
+          if manifest_path.read_bytes() != Path("out/release/manifest.json").read_bytes():
+              raise SystemExit("release manifest differs from the generated manifest")
+          if manifest.get("schema") != 4:
+              raise SystemExit(f"release manifest must use schema 4, got {manifest.get('schema')}")
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", manifest.get("generated") or ""):
+              raise SystemExit("manifest generated timestamp is invalid")
+          expected_channels = [
+              "darwin-amd64", "darwin-arm64", "linux-amd64", "windows-amd64",
+          ]
+          if index.get("schema") != 2 or index.get("commit") != os.environ["TARGET_SHA"].lower():
+              raise SystemExit("artifact index is not bound to the target commit")
+          if (index.get("version"), index.get("generated"), index.get("channels")) != (
+                  version, manifest.get("generated"), expected_channels):
+              raise SystemExit("artifact index does not describe the complete platform channel set")
+
+          app = manifest.get("app") or {}
+          if (app.get("version"), app.get("asset")) != (version, "pwnbox.exe"):
+              raise SystemExit("schema 4 top-level app is not the Windows pwnbox.exe mirror")
+          components = manifest.get("components") or []
+          if [node.get("id") for node in components] != ["runtime", "qemu", "kernel", "image"]:
+              raise SystemExit("Windows manifest must contain runtime, qemu, kernel, image in order")
+          channels = manifest.get("channels") or {}
+          if sorted(channels) != expected_channels:
+              raise SystemExit(f"manifest channel set mismatch: {sorted(channels)}")
+          channel = channels.get("windows-amd64") or {}
+          if channel.get("app") != app or channel.get("components") != components:
+              raise SystemExit("schema 4 Windows channel must mirror top-level app/components")
+          shared_platforms = [
+              "windows-amd64", "windows-arm64", "darwin-amd64", "darwin-arm64",
+              "linux-amd64", "linux-arm64",
+          ]
+          for node in components:
+              expected_platforms = (shared_platforms if node.get("id") in ("kernel", "image")
+                                    else ["windows-amd64"])
+              if node.get("platforms") != expected_platforms:
+                  raise SystemExit(f"component {node.get('id')} has invalid platforms")
+          platform_specs = {
+              "darwin-amd64": (f"pwnbox-{version}-darwin-amd64.zip", "zip"),
+              "darwin-arm64": (f"pwnbox-{version}-darwin-arm64.zip", "zip"),
+              "linux-amd64": (f"pwnbox-{version}-linux-amd64.tar.gz", "tar.gz"),
+          }
+          windows_by_id = {node["id"]: node for node in components}
+          for channel_key, (asset, package_format) in platform_specs.items():
+              platform_channel = channels[channel_key]
+              platform_app = platform_channel.get("app") or {}
+              if (platform_app.get("version"), platform_app.get("asset"),
+                      platform_app.get("format"), platform_app.get("updateMode")) != (
+                          version, asset, package_format, "manual"):
+                  raise SystemExit(f"invalid {channel_key} app node")
+              platform_components = platform_channel.get("components") or []
+              if [node.get("id") for node in platform_components] != ["runtime", "qemu", "kernel", "image"]:
+                  raise SystemExit(f"invalid {channel_key} component order")
+              external = {node["id"]: node for node in platform_components}
+              if not external["runtime"].get("bundled") or external["runtime"].get("asset"):
+                  raise SystemExit(f"{channel_key} runtime must be bundled")
+              if external["qemu"].get("provider") != "system" or external["qemu"].get("asset"):
+                  raise SystemExit(f"{channel_key} qemu must use the system provider")
+              for cid in ("kernel", "image"):
+                  if external[cid] != windows_by_id[cid]:
+                      raise SystemExit(f"{channel_key} must share the Windows {cid} asset")
+
+          specs = {
+              "runtime": (versions["runtime"], f"pwnbox-runtime-{versions['runtime']}-win64.zip", "zip", "install"),
+              "qemu": (versions["qemu"], f"pwnbox-qemu-{versions['qemu']}-win64.zip", "zip", "data"),
+              "kernel": (versions["kernel"], f"pwnbox-kernel-{versions['kernel']}.zip", "zip", "data"),
+              "image": (versions["image"], "pwnbox-pwn-ubuntu24.oci.tar", "file", "data/incoming"),
+          }
+          by_id = {node["id"]: node for node in components}
+          for cid, node in by_id.items():
+              if (node.get("version"), node.get("asset"), node.get("kind"), node.get("target")) != specs[cid]:
+                  raise SystemExit(f"component {cid} differs from the Windows release contract")
+
+          def reusable_identity(node):
+              return {key: value for key, value in node.items()
+                      if key not in ("source", "platforms")}
+
+          for cid in ("kernel", "image"):
+              if reusable_identity(by_id[cid]) != reusable_identity(previous["components"][cid]):
+                  raise SystemExit(f"reused {cid} manifest node changed")
+          if (by_id["qemu"]["version"] == previous["components"]["qemu"]["version"]
+                  and reusable_identity(by_id["qemu"]) != reusable_identity(previous["components"]["qemu"])):
+              raise SystemExit("qemu changed without a component version bump")
+          if (by_id["runtime"]["version"] == previous["components"]["runtime"]["version"]
+                  and reusable_identity(by_id["runtime"]) != reusable_identity(previous["components"]["runtime"])):
+              raise SystemExit("runtime changed without a component version bump")
+
+          patch_names = [patch.get("asset") for patch in app.get("patches") or []]
+          if any(not re.fullmatch(
+                  rf"pwnbox-\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?-to-{re.escape(version)}-win64\.bsdiff",
+                  name or "") for name in patch_names):
+              raise SystemExit(f"non-canonical Windows patch set: {patch_names}")
+          artifact_names = [item.get("name") for item in index.get("files") or []]
+          required_names = {
+              "manifest.json", "pwnbox.exe", f"pwnbox-full-setup-{version}-win64.exe",
+              "SHA256SUMS.txt", *(node["asset"] for node in components),
+              *(node["app"]["asset"] for key, node in channels.items() if key != "windows-amd64"),
+              *patch_names,
+          }
+          if len(artifact_names) != len(set(artifact_names)) or set(artifact_names) != required_names:
+              raise SystemExit(
+                  f"artifact set mismatch: missing={sorted(required_names - set(artifact_names))}, "
+                  f"extra={sorted(set(artifact_names) - required_names)}"
+              )
+
+          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          expected_snapshot = {
+              "schema": 4,
+              "channels": {
+                  key: {"components": value["components"]}
+                  for key, value in channels.items()
+              },
+              "components": components,
+          }
+          if snapshot != expected_snapshot:
+              raise SystemExit("embedded snapshot differs from the final platform channels")
+
+          def assert_pe_amd64(data, label):
+              if len(data) < 0x40 or data[:2] != b"MZ":
+                  raise SystemExit(f"not a PE executable: {label}")
+              offset = int.from_bytes(data[0x3c:0x40], "little")
+              if (offset + 6 > len(data) or data[offset:offset + 4] != b"PE\0\0"
+                      or int.from_bytes(data[offset + 4:offset + 6], "little") != 0x8664):
+                  raise SystemExit(f"not Windows amd64: {label}")
+
+          assert_pe_amd64(Path("out/release/pwnbox.exe").read_bytes(), "pwnbox.exe")
+          with zipfile.ZipFile(Path("out/components") / by_id["runtime"]["asset"]) as archive:
+              assert_pe_amd64(archive.read("runtime_windows_amd64.exe"), "runtime_windows_amd64.exe")
+          print(f"multi-platform release contract verified: channels={expected_channels} assets={len(artifact_names)}")
+          PY
+
+      - name: Attest release checksum provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: out/release/SHA256SUMS.txt
+
+      - name: Publish through a verified draft transaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ steps.version.outputs.target_sha }}
+          REPUBLISH: ${{ steps.version.outputs.republish }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          target_sha = os.environ["TARGET_SHA"].lower()
+          republish = os.environ["REPUBLISH"] == "true"
+          index = json.loads(Path("out/state/artifacts.json").read_text(encoding="utf-8"))
+          expected = {item["name"]: item for item in index.get("files") or []}
+          if not expected or len(expected) != len(index.get("files") or []):
+              raise SystemExit("artifact index is empty or contains duplicate names")
+
+          def gh(arguments, capture=False, check=True):
+              result = subprocess.run(
+                  ["gh", *arguments], text=True, capture_output=capture
+              )
+              if capture:
+                  if result.stderr and check:
+                      print(result.stderr, end="")
+                  return result
+              if result.stdout:
+                  print(result.stdout, end="")
+              if result.stderr:
+                  print(result.stderr, end="")
+              if check and result.returncode:
+                  raise SystemExit(f"gh {' '.join(arguments)} failed with exit {result.returncode}")
+              return result
+
+          def resolve_tag():
+              result = gh(["api", f"repos/{repo}/git/ref/tags/{tag}"], capture=True, check=False)
+              if result.returncode:
+                  return None
+              obj = json.loads(result.stdout)["object"]
+              while obj.get("type") == "tag":
+                  result = gh(["api", f"repos/{repo}/git/tags/{obj['sha']}"], capture=True)
+                  if result.returncode:
+                      raise SystemExit(f"unable to peel annotated tag {tag}")
+                  obj = json.loads(result.stdout)["object"]
+              return str(obj.get("sha") or "").lower()
+
+          def release_info(required=True):
+              result = gh([
+                  "release", "view", tag, "--repo", repo,
+                  "--json", "tagName,isDraft,isPrerelease,targetCommitish,assets",
+              ], capture=True, check=False)
+              if result.returncode:
+                  if required:
+                      raise SystemExit(f"unable to read release {tag}")
+                  return None
+              return json.loads(result.stdout)
+
+          def differences(info):
+              assets = info.get("assets") or []
+              remote = {asset.get("name"): asset for asset in assets}
+              problems = []
+              if len(remote) != len(assets):
+                  problems.append("duplicate remote asset names")
+              for name in sorted(set(expected) - set(remote)):
+                  problems.append(f"missing:{name}")
+              for name in sorted(set(remote) - set(expected)):
+                  problems.append(f"extra:{name}")
+              for name, item in expected.items():
+                  asset = remote.get(name)
+                  if asset and (asset.get("state") != "uploaded"
+                          or asset.get("size") != item["size"]
+                          or asset.get("digest") != f"sha256:{item['sha256']}"):
+                      problems.append(
+                          f"invalid:{name}(state={asset.get('state')},size={asset.get('size')},"
+                          f"digest={asset.get('digest')})"
+                      )
+              return problems
+
+          def wait_until_valid(info):
+              for _ in range(10):
+                  problems = differences(info)
+                  if not problems:
+                      return info
+                  time.sleep(3)
+                  info = release_info()
+              raise SystemExit("remote release verification failed: " + ", ".join(differences(info)))
+
+          remote_sha = resolve_tag()
+          if remote_sha and remote_sha != target_sha:
+              raise SystemExit(f"tag {tag} points to {remote_sha}, but this run built {target_sha}")
+
+          info = release_info(required=False)
+          if info and info.get("isDraft"):
+              if str(info.get("targetCommitish") or "").lower() != target_sha:
+                  raise SystemExit(
+                      f"existing draft target {info.get('targetCommitish')} differs from {target_sha}"
+                  )
+          if info and not info.get("isDraft"):
+              problems = differences(info)
+              if info.get("isPrerelease"):
+                  problems.append("prerelease:true")
+              if not problems:
+                  print(f"published release {tag} already matches all verified assets")
+                  raise SystemExit(0)
+              if not republish:
+                  raise SystemExit(
+                      f"published release {tag} differs; rerun workflow_dispatch with republish=true: "
+                      + ", ".join(problems)
+                  )
+              gh(["release", "edit", tag, "--repo", repo, "--draft"])
+              info = release_info()
+              if not info.get("isDraft"):
+                  raise SystemExit(f"failed to demote {tag} to a draft")
+
+          if not info:
+              gh([
+                  "release", "create", tag, "--repo", repo, "--draft",
+                  "--target", target_sha, "--title", tag, "--generate-notes", "--latest=false",
+              ])
+              info = release_info()
+              if not info.get("isDraft"):
+                  raise SystemExit(f"new release {tag} was not created as a draft")
+
+          paths = [item["path"] for item in expected.values()]
+          gh(["release", "upload", tag, "--repo", repo, "--clobber", *paths])
+          info = release_info()
+          for asset in info.get("assets") or []:
+              if asset.get("name") not in expected:
+                  gh(["api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}"])
+          info = wait_until_valid(release_info())
+          gh(["release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease=false", "--latest"])
+
+          published = wait_until_valid(release_info())
+          if published.get("isDraft") or published.get("isPrerelease"):
+              raise SystemExit("release did not become a published stable release")
+          remote_sha = resolve_tag()
+          if remote_sha != target_sha:
+              raise SystemExit(f"published tag {tag} points to {remote_sha}, expected {target_sha}")
+          print(f"draft transaction complete: {tag}, {len(expected)} verified Windows assets")
+          PY
