@@ -322,6 +322,32 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
 .modal-detail[hidden] { display:none; }
 .modal-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
 
+/* ---- 专业设置弹窗（比确认框宽，带表单行） ---- */
+.modal-card.wide { width:min(548px, 100%); }
+.adv-form { margin:12px 0 0; display:flex; flex-direction:column; gap:9px; }
+.adv-row {
+  display:grid; grid-template-columns:82px 1fr 148px;
+  align-items:center; gap:9px;
+}
+.adv-row label { font-size:11px; color:var(--muted); }
+.adv-row input {
+  width:100%; padding:6px 9px;
+  border:1px solid var(--line); border-radius:7px;
+  background:var(--surface-2); color:var(--ink);
+  font:10.5px var(--font-mono); outline:0;
+}
+.adv-row input::placeholder { color:color-mix(in srgb, var(--muted) 72%, transparent); }
+.adv-row input:focus { border-color:var(--primary); }
+.adv-eff {
+  font:9.5px/1.45 var(--font-mono); color:var(--muted);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.adv-foot { margin:10px 0 0; font-size:10px; color:var(--muted); line-height:1.6; white-space:pre-line; }
+.adv-eff[data-ok="1"] { color:var(--success); }
+.adv-eff[data-ok="0"] { color:var(--danger); }
+/* 专业设置弹窗之上还要能盖确认框（恢复默认要二次确认），给确认框更高的层级 */
+#modalLayer { z-index:150; }
+
 /* ---- 镜像导入进度条 ---- */
 .import-bar {
   position:relative; height:26px; margin:0 0 12px;

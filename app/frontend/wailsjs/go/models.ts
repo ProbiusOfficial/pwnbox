@@ -1,5 +1,37 @@
 export namespace main {
 	
+	export class AdvancedSettingsView {
+	    qemuDir: string;
+	    qemuBios: string;
+	    proxyBind: string;
+	    daemonAddr: string;
+	    effectiveQemu: string;
+	    effectiveBios: string;
+	    effectiveProxy: string;
+	    effectiveDaemon: string;
+	    dataDir: string;
+	    installDir: string;
+	    settingsPath: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new AdvancedSettingsView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.qemuDir = source["qemuDir"];
+	        this.qemuBios = source["qemuBios"];
+	        this.proxyBind = source["proxyBind"];
+	        this.daemonAddr = source["daemonAddr"];
+	        this.effectiveQemu = source["effectiveQemu"];
+	        this.effectiveBios = source["effectiveBios"];
+	        this.effectiveProxy = source["effectiveProxy"];
+	        this.effectiveDaemon = source["effectiveDaemon"];
+	        this.dataDir = source["dataDir"];
+	        this.installDir = source["installDir"];
+	        this.settingsPath = source["settingsPath"];
+	    }
+	}
 	export class ComponentStatus {
 	    id: string;
 	    version: string;
@@ -116,6 +148,60 @@ export namespace main {
 	        this.size = source["size"];
 	    }
 	}
+	export class UninstallCandidate {
+	    path: string;
+	    source: string;
+	    verified: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new UninstallCandidate(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.source = source["source"];
+	        this.verified = source["verified"];
+	    }
+	}
+	export class UninstallPlan {
+	    installDir: string;
+	    dataDir: string;
+	    source: string;
+	    verified: boolean;
+	    candidates: UninstallCandidate[];
+	
+	    static createFrom(source: any = {}) {
+	        return new UninstallPlan(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.installDir = source["installDir"];
+	        this.dataDir = source["dataDir"];
+	        this.source = source["source"];
+	        this.verified = source["verified"];
+	        this.candidates = this.convertValues(source["candidates"], UninstallCandidate);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class UpdateStatus {
 	    current: string;
 	    latest: string;
@@ -126,6 +212,7 @@ export namespace main {
 	    fullSize: number;
 	    components: number;
 	    note: string;
+	    canAutoUpdate: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new UpdateStatus(source);
@@ -142,6 +229,7 @@ export namespace main {
 	        this.fullSize = source["fullSize"];
 	        this.components = source["components"];
 	        this.note = source["note"];
+	        this.canAutoUpdate = source["canAutoUpdate"];
 	    }
 	}
 	export class diskUsage {

@@ -241,10 +241,12 @@ func runtimeEnvFor(overrides map[string]string) []string {
 }
 
 // RuntimeEnv 供设置页/自检展示当前真正会传给 runtime 的环境。
+// 另外附带 PWNBOX_RAW，让前端「外部接口」面板显示真实端点，而不是写死 127.0.0.1:9222。
 func (a *App) RuntimeEnv() map[string]string {
 	return map[string]string{
 		"PWNBOX_HOME": currentDataDir(),
 		"PWNBOX_ADDR": daemonAddress(),
+		"PWNBOX_RAW":  rawAddress(),
 	}
 }
 

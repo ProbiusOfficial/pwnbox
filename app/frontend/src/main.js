@@ -1543,6 +1543,117 @@ $('#usePortableDir').addEventListener('click', async () => {
 });
 $('#openDataDir').addEventListener('click', () => api.OpenDataDir().catch((e) => toast(e.message || String(e), 'error')));
 
+/* ---------- 专业设置 ----------
+   常规设置页只留一个入口：这些参数直接进 QEMU 命令行与端口绑定，
+   堆在日常设置里迟早被误改。进之前先弹风险确认，进去后每行右侧显示「实际生效值」，
+   这样「留空」到底会发生什么一目了然。 */
+
+const advLayer = $('#advLayer');
+
+function setEffText(sel, text) {
+  const el = $(sel);
+  if (!el) return;
+  el.textContent = text || '—';
+  el.title = text || '';
+}
+
+async function loadAdvancedSettings() {
+  try {
+    const v = await api.AdvancedSettings();
+    $('#advQemuDir').value = v.qemuDir || '';
+    $('#advQemuBios').value = v.qemuBios || '';
+    $('#advProxyBind').value = v.proxyBind || '';
+    $('#advDaemonAddr').value = v.daemonAddr || '';
+    setEffText('#advQemuEff', v.effectiveQemu || '未找到（需装 QEMU）');
+    setEffText('#advBiosEff', v.effectiveBios || '未找到（需装 QEMU）');
+    setEffText('#advProxyEff', v.effectiveProxy || '127.0.0.1');
+    setEffText('#advDaemonEff', v.effectiveDaemon || '127.0.0.1:19735');
+    $('#advFoot').textContent = `设置文件：${v.settingsPath || '（尚未生成，保存后出现）'}\n数据目录：${v.dataDir || '—'}`;
+    return v;
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+    return null;
+  }
+}
+
+function closeAdvanced() { advLayer.hidden = true; }
+
+$('#openAdvanced') && $('#openAdvanced').addEventListener('click', async () => {
+  const ok = await askConfirm({
+    title: '进入专业设置',
+    message: '这里改的是 QEMU 启动参数与本地服务端口。填错会让沙箱起不来、界面连不上本地服务。\n右侧灰字是当前实际生效的值；全部留空即恢复自动探测。',
+    detail: '不确定就先别改：点「取消」不会动任何东西。',
+    okText: '我了解，继续',
+    danger: true,
+  });
+  if (!ok) return;
+  if (!(await loadAdvancedSettings())) return;
+  advLayer.hidden = false;
+  $('#advQemuDir').focus();
+  $('#advQemuDir').select();
+});
+
+$('#advCancel').addEventListener('click', closeAdvanced);
+advLayer.addEventListener('click', (e) => { if (e.target === advLayer) closeAdvanced(); });
+
+$('#advSave').addEventListener('click', async () => {
+  const btn = $('#advSave');
+  btn.disabled = true;
+  toast('正在应用专业设置…', 'busy');
+  try {
+    await api.SaveAdvancedSettings({
+      qemuDir: $('#advQemuDir').value.trim(),
+      qemuBios: $('#advQemuBios').value.trim(),
+      proxyBind: $('#advProxyBind').value.trim(),
+      daemonAddr: $('#advDaemonAddr').value.trim(),
+    });
+    closeAdvanced();
+    toast('专业设置已保存', 'ok');
+    await loadAdvancedSettings();
+    refreshEndpoints();
+    refreshSettings();
+  } catch (err) {
+    // daemon 地址切不过去时后端会回滚，这里只需把原因说清楚
+    toast(err.message || String(err), 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#advReset').addEventListener('click', async () => {
+  const ok = await askConfirm({
+    title: '恢复默认',
+    message: '清空全部覆盖项，回到自动探测？如果本地服务地址被改过，会切回默认端口。',
+    okText: '恢复默认',
+    danger: true,
+  });
+  if (!ok) return;
+  const btn = $('#advReset');
+  btn.disabled = true;
+  try {
+    await api.ResetAdvancedSettings();
+    await loadAdvancedSettings();
+    toast('已恢复默认', 'ok');
+    refreshEndpoints();
+    refreshSettings();
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* 设置页顶部的地址展示：跟着实际解析结果走，不再写死 19735 / 9222 */
+async function refreshEndpoints() {
+  try {
+    const env = await api.RuntimeEnv();
+    if (env && env.PWNBOX_ADDR) $('#setDaemonAddr').textContent = env.PWNBOX_ADDR;
+    if (env && env.PWNBOX_RAW) $('#setRawEndpoint').textContent = `POST http://${env.PWNBOX_RAW}/raw`;
+  } catch (err) {
+    if ($('#setDaemonAddr')) $('#setDaemonAddr').textContent = err.message || String(err);
+  }
+}
+
 $('#themeBtn').addEventListener('click', () => {
   const dark = document.documentElement.classList.toggle('dark');
   localStorage.setItem('pwnbox.theme', dark ? 'dark' : 'light');
@@ -1707,6 +1818,7 @@ async function refreshSettings() {
   } catch (err) { $('#releaseHint').textContent = err.message || String(err); }
   refreshAiMode();
   refreshDataDir();
+  refreshEndpoints();
   try { if ($('#setVersion')) $('#setVersion').textContent = await api.AppVersion(); } catch (_) {}
   try { $('#updCurrent').textContent = await api.AppVersion(); } catch (_) {}
   renderSettingsComponents();
@@ -2742,21 +2854,90 @@ $('#setupSkip')?.addEventListener('click', async () => {
   }
 });
 
-// 设置页：唤起卸载脚本（脚本内还会再确认一次）
+// 设置页：卸载面板。
+// 数据目录靠「有限寻找」定位（安装目录记录 → 用户配置记录 → 设置文件 → 程序目录 data → 历史目录），
+// 找到后还要用标记文件验证；验证不了就让用户自己指 —— 绝不靠猜路径去删目录。
+const unLayer = $('#unLayer');
+
+function closeUninstallPanel() { unLayer.hidden = true; }
+
+async function loadUninstallPlan() {
+  let plan = null;
+  try {
+    plan = await api.UninstallPlan();
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+    return null;
+  }
+  $('#unInstall').value = plan.installDir || '';
+  $('#unData').value = plan.dataDir || '';
+  if (plan.verified && plan.dataDir) {
+    setEffText('#unDataEff', `✓ 已确认（${plan.source}）`);
+    $('#unDataEff').dataset.ok = '1';
+  } else {
+    setEffText('#unDataEff', '⚠ 未确认，请手动选择');
+    $('#unDataEff').dataset.ok = '0';
+  }
+  const others = (plan.candidates || []).filter((c) => c.path !== plan.dataDir);
+  const lines = [`检测来源：${plan.source || '—'}`];
+  if (others.length) {
+    lines.push('同时找到：' + others.map((c) => `${c.path}${c.verified ? ' ✓' : ''}`).join('；'));
+  }
+  lines.push('数据目录留空只删安装目录；卸载脚本运行时还会再让你确认一次。');
+  $('#unFoot').textContent = lines.join('\n');
+  return plan;
+}
+
 $('#uninstallBtn')?.addEventListener('click', async () => {
   const ok = await askConfirm({
-    title: '运行卸载程序？',
-    message: '将删除安装目录与数据目录，包含虚拟机磁盘、已导入的镜像、做题文件。',
-    detail: await api.DataDir().catch(() => ''),
-    okText: '运行卸载',
+    title: '打开卸载面板',
+    message: '卸载会删除安装目录与数据目录（含虚拟机磁盘、已导入镜像、做题文件），不可恢复。',
+    detail: '面板里会显示检测到的目录，可以手动改数据目录。',
+    okText: '继续',
     danger: true,
   });
   if (!ok) return;
+  if (!(await loadUninstallPlan())) return;
+  unLayer.hidden = false;
+});
+
+$('#unCancel').addEventListener('click', closeUninstallPanel);
+unLayer.addEventListener('click', (e) => { if (e.target === unLayer) closeUninstallPanel(); });
+
+$('#unPick').addEventListener('click', async () => {
   try {
-    await api.OpenUninstaller();
-    toast('卸载程序已启动', 'ok');
+    const dir = await api.PickUninstallDataDir();
+    if (!dir) return;
+    $('#unData').value = dir;
+    // 手工选的目录要经过后端验证，这里先标「待验证」，确认卸载时后端会再拦一次
+    setEffText('#unDataEff', '待验证（确认时后端会核对标记文件）');
+    $('#unDataEff').dataset.ok = '0';
   } catch (err) {
     toast(err.message || String(err), 'error');
+  }
+});
+
+$('#unConfirm').addEventListener('click', async () => {
+  const dataDir = $('#unData').value.trim();
+  const installDir = $('#unInstall').value.trim();
+  const ok = await askConfirm({
+    title: '最后确认',
+    message: '确定要删除这些目录吗？删除后无法恢复。',
+    detail: `安装目录：${installDir || '—'}\n数据目录：${dataDir || '（不删，保留数据）'}`,
+    okText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+  const btn = $('#unConfirm');
+  btn.disabled = true;
+  try {
+    await api.RunUninstaller(dataDir);
+    closeUninstallPanel();
+    toast('卸载程序已启动，请在弹出的窗口里再确认一次', 'ok');
+  } catch (err) {
+    toast(err.message || String(err), 'error');
+  } finally {
+    btn.disabled = false;
   }
 });
 

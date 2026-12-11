@@ -4,6 +4,8 @@ import {main} from '../models';
 
 export function AITakeoverMode():Promise<string>;
 
+export function AdvancedSettings():Promise<main.AdvancedSettingsView>;
+
 export function AppVersion():Promise<string>;
 
 export function ApplyUpdate():Promise<void>;
@@ -72,6 +74,8 @@ export function PickDataDir():Promise<string>;
 
 export function PickFolder(arg1:string,arg2:string):Promise<string>;
 
+export function PickUninstallDataDir():Promise<string>;
+
 export function PrepareInstall(arg1:string,arg2:string):Promise<void>;
 
 export function RawControlEnabled():Promise<boolean>;
@@ -86,11 +90,19 @@ export function ReleaseOnClose():Promise<boolean>;
 
 export function RenamePath(arg1:string,arg2:string):Promise<void>;
 
+export function ResetAdvancedSettings():Promise<void>;
+
 export function ResetSandbox():Promise<void>;
 
 export function RunCommand(arg1:string,arg2:string):Promise<main.ExecResult>;
 
 export function RunScript(arg1:string,arg2:string):Promise<main.ExecResult>;
+
+export function RunUninstaller(arg1:string):Promise<void>;
+
+export function RuntimeEnv():Promise<Record<string, string>>;
+
+export function SaveAdvancedSettings(arg1:main.AdvancedSettingsView):Promise<void>;
 
 export function SetAITakeoverMode(arg1:string):Promise<void>;
 
@@ -107,6 +119,8 @@ export function TerminalClose(arg1:string):Promise<void>;
 export function TerminalInput(arg1:string,arg2:string):Promise<void>;
 
 export function ToggleRawControl():Promise<boolean>;
+
+export function UninstallPlan():Promise<main.UninstallPlan>;
 
 export function UploadFile(arg1:string,arg2:string):Promise<void>;
 

@@ -543,6 +543,17 @@ func (a *App) markDaemonReady() {
 	a.daemonMu.Unlock()
 }
 
+// resetDaemonCache 丢掉「daemon 刚刚还健康 / 沙箱刚刚还就绪」的短期缓存。
+// 切换数据目录、切换 daemon 地址、重装之后必须调用，否则会拿着旧结论继续用旧端口。
+func (a *App) resetDaemonCache() {
+	a.daemonMu.Lock()
+	a.daemonAt = time.Time{}
+	a.daemonMu.Unlock()
+	a.readyMu.Lock()
+	a.readyAt = time.Time{}
+	a.readyMu.Unlock()
+}
+
 // sandboxRunning 判断做题容器是否真的可用，用于跳过重复的启动流程。
 // 只看 daemon 的 host 记录不够：VM 重启后记录仍是 running，但来宾里的容器已不在运行态，
 // 会直接导致列目录/执行报 “container is not running”。所以额外向来宾发一次极轻量 exec 探活。
@@ -1967,12 +1978,7 @@ func (a *App) switchDataDir(dir string) error {
 		return err
 	}
 	// 新目录没有自己的 daemon.addr，清掉内存里的健康缓存重新探测
-	a.daemonMu.Lock()
-	a.daemonAt = time.Time{}
-	a.daemonMu.Unlock()
-	a.readyMu.Lock()
-	a.readyAt = time.Time{}
-	a.readyMu.Unlock()
+	a.resetDaemonCache()
 
 	// 3) 卸载脚本里的数据目录跟着走
 	updateUninstallerDataDir(installDir(), dir)

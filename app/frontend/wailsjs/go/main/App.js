@@ -6,6 +6,10 @@ export function AITakeoverMode() {
   return window['go']['main']['App']['AITakeoverMode']();
 }
 
+export function AdvancedSettings() {
+  return window['go']['main']['App']['AdvancedSettings']();
+}
+
 export function AppVersion() {
   return window['go']['main']['App']['AppVersion']();
 }
@@ -142,6 +146,10 @@ export function PickFolder(arg1, arg2) {
   return window['go']['main']['App']['PickFolder'](arg1, arg2);
 }
 
+export function PickUninstallDataDir() {
+  return window['go']['main']['App']['PickUninstallDataDir']();
+}
+
 export function PrepareInstall(arg1, arg2) {
   return window['go']['main']['App']['PrepareInstall'](arg1, arg2);
 }
@@ -170,6 +178,10 @@ export function RenamePath(arg1, arg2) {
   return window['go']['main']['App']['RenamePath'](arg1, arg2);
 }
 
+export function ResetAdvancedSettings() {
+  return window['go']['main']['App']['ResetAdvancedSettings']();
+}
+
 export function ResetSandbox() {
   return window['go']['main']['App']['ResetSandbox']();
 }
@@ -180,6 +192,18 @@ export function RunCommand(arg1, arg2) {
 
 export function RunScript(arg1, arg2) {
   return window['go']['main']['App']['RunScript'](arg1, arg2);
+}
+
+export function RunUninstaller(arg1) {
+  return window['go']['main']['App']['RunUninstaller'](arg1);
+}
+
+export function RuntimeEnv() {
+  return window['go']['main']['App']['RuntimeEnv']();
+}
+
+export function SaveAdvancedSettings(arg1) {
+  return window['go']['main']['App']['SaveAdvancedSettings'](arg1);
 }
 
 export function SetAITakeoverMode(arg1) {
@@ -212,6 +236,10 @@ export function TerminalInput(arg1, arg2) {
 
 export function ToggleRawControl() {
   return window['go']['main']['App']['ToggleRawControl']();
+}
+
+export function UninstallPlan() {
+  return window['go']['main']['App']['UninstallPlan']();
 }
 
 export function UploadFile(arg1, arg2) {

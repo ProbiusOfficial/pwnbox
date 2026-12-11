@@ -198,13 +198,13 @@
         </div>
         <div class="panel">
           <div class="section-head"><span class="section-title">运行时</span><span class="meta">本地服务</span></div>
-          <div class="kv"><label>地址</label><span>127.0.0.1:19735</span></div>
+          <div class="kv"><label>地址</label><span class="mono" id="setDaemonAddr">读取中…</span></div>
           <div class="kv"><label>状态</label><span id="setHealth">读取中…</span></div>
           <div class="kv"><label>加速器</label><span id="setAccel">—</span></div>
         </div>
         <div class="panel">
           <div class="section-head"><span class="section-title">外部接口</span><span class="meta">RAW · LOCAL ONLY</span></div>
-          <div class="kv"><label>端点</label><span class="mono">POST http://127.0.0.1:9222/raw</span></div>
+          <div class="kv"><label>端点</label><span class="mono ellipsis" id="setRawEndpoint">读取中…</span></div>
           <div class="kv"><label>状态</label><span id="setRaw">未开放</span></div>
           <div class="kv"><label>动作</label><span class="mono">click · type · key · eval · terminal-write · screen · exec-visible · new-terminal · open-file · run-file · upload</span></div>
           <div class="kv"><label>日志</label><span class="mono ellipsis" id="setRawLogPath" title="外部操作日志路径">—</span></div>
@@ -240,6 +240,14 @@
           <div class="hint">更改后需重启应用生效；镜像与内核将复制到新目录，虚拟机磁盘会重新创建。</div>
         </div>
         <div class="panel">
+          <div class="section-head"><span class="section-title">专业设置</span><span class="meta">ADVANCED</span></div>
+          <div class="kv"><label>用途</label><span>QEMU 目录 / 固件目录 / 代理绑定 / 本地服务地址</span></div>
+          <div class="hint">默认全部自动探测，一般不需要动。这些参数直接进 QEMU 命令行与端口绑定，改错会让沙箱起不来。</div>
+          <div class="panel-actions">
+            <button class="btn sm ghost" id="openAdvanced" type="button">打开专业设置</button>
+          </div>
+        </div>
+        <div class="panel">
           <div class="section-head"><span class="section-title">关闭应用</span><span class="meta">SESSION</span></div>
           <label class="switch-row" for="releaseToggle">
             <input type="checkbox" id="releaseToggle"/>
@@ -256,7 +264,7 @@
           <div class="panel-actions">
             <button class="btn sm danger" id="uninstallBtn" type="button">运行卸载脚本</button>
           </div>
-          <div class="hint">卸载会删除安装目录与数据目录（含虚拟机磁盘、镜像、做题文件），不可恢复。</div>
+          <div class="hint">卸载会删除安装目录与数据目录（含虚拟机磁盘、镜像、做题文件），不可恢复。打开面板会先显示检测到的两个目录；找不到记录时可以自己指定。</div>
         </div>
       </div>
     </div>
@@ -302,6 +310,68 @@
     <div class="modal-actions">
       <button class="btn sm" id="modalCancel" type="button">取消</button>
       <button class="btn sm primary" id="modalOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 专业设置：默认藏在确认弹窗后面，避免常规设置里堆一堆容易改坏的参数 -->
+<div class="modal-layer" id="advLayer" hidden>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="advTitle">
+    <div class="modal-head"><span class="modal-dot danger"></span><span id="advTitle">专业设置</span></div>
+    <p class="modal-msg">留空表示自动探测；右侧灰字是当前实际生效的值。保存时会做校验，改不动的组合会直接报错。</p>
+    <div class="adv-form">
+      <div class="adv-row">
+        <label for="advQemuDir">QEMU 目录</label>
+        <input id="advQemuDir" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝自动探测"/>
+        <span class="adv-eff" id="advQemuEff">—</span>
+      </div>
+      <div class="adv-row">
+        <label for="advQemuBios">固件目录</label>
+        <input id="advQemuBios" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝自动探测"/>
+        <span class="adv-eff" id="advBiosEff">—</span>
+      </div>
+      <div class="adv-row">
+        <label for="advProxyBind">代理绑定 IP</label>
+        <input id="advProxyBind" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝127.0.0.1"/>
+        <span class="adv-eff" id="advProxyEff">—</span>
+      </div>
+      <div class="adv-row">
+        <label for="advDaemonAddr">本地服务地址</label>
+        <input id="advDaemonAddr" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝127.0.0.1:19735"/>
+        <span class="adv-eff" id="advDaemonEff">—</span>
+      </div>
+    </div>
+    <p class="adv-foot" id="advFoot"></p>
+    <div class="modal-actions">
+      <button class="btn sm ghost" id="advReset" type="button">全部恢复默认</button>
+      <button class="btn sm" id="advCancel" type="button">取消</button>
+      <button class="btn sm primary" id="advSave" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 卸载面板：先展示检测结果，允许改数据目录，确认后才拉起脚本 -->
+<div class="modal-layer" id="unLayer" hidden>
+  <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="unTitle">
+    <div class="modal-head"><span class="modal-dot danger"></span><span id="unTitle">卸载 pwnbox</span></div>
+    <p class="modal-msg">会先停止正在运行的沙箱，再删除下面两个目录。虚拟机磁盘、已导入的镜像与做题文件都不可恢复。</p>
+    <div class="adv-form">
+      <div class="adv-row">
+        <label>安装目录</label>
+        <input id="unInstall" type="text" readonly/>
+        <span class="adv-eff" id="unInstallEff">程序所在目录</span>
+      </div>
+      <div class="adv-row">
+        <label>数据目录</label>
+        <input id="unData" type="text" spellcheck="false" autocomplete="off" placeholder="留空＝保留数据，只删安装目录"/>
+        <span class="adv-eff" id="unDataEff">—</span>
+      </div>
+    </div>
+    <p class="adv-foot" id="unFoot"></p>
+    <div class="modal-actions">
+      <button class="btn sm ghost" id="unPick" type="button">选择数据目录…</button>
+      <button class="btn sm" id="unCancel" type="button">取消</button>
+      <button class="btn sm solid-danger" id="unConfirm" type="button">确认卸载</button>
     </div>
   </div>
 </div>

@@ -130,3 +130,43 @@ type appSettings struct {
 
 - 设置页尚未提供 `qemuDir` / `qemuBios` / `proxyBind` / `daemonAddr` 的输入控件（后端已支持，前端待接）。
 - `uninstall.cmd` 已改读 sidecar，但注册表未额外记录 `DataDir`；如需「注册表兜底」再加一条字符串值即可。
+
+## 6. 后续补充（v0.1.3）
+
+### 6.1 专业设置：四个覆盖项收进独立面板
+
+常规设置页只留一个入口「打开专业设置」，进去之前先弹一次风险确认；进去后每行右侧显示**当前实际生效值**，
+这样「留空＝自动探测」到底会发生什么一目了然，不用去翻文档。
+
+| 项 | 覆盖字段 | 校验 |
+| --- | --- | --- |
+| QEMU 目录 | `qemuDir` → `PWNBOX_QEMU_DIR` | 目录存在且含 `qemu-system-*.exe`；拒绝含英文逗号/引号（QEMU 参数解析会坏） |
+| 固件目录 | `qemuBios` → `PWNBOX_QEMU_BIOS` | 目录存在且含 `bios-256k.bin` |
+| 代理绑定 IP | `proxyBind` → `PWNBOX_PROXY_BIND` | 必须是 IP（`127.0.0.1` / `0.0.0.0` …） |
+| 本地服务地址 | `daemonAddr` | `IP:端口`，且必须是回环地址（与 runtime 的 `validateLoopbackTCPAddr` 同口径） |
+
+改 `daemonAddr` 会**当场切换 daemon**：先优雅停旧实例 → 新地址拉起 → 失败自动回滚到原配置；
+其余三项在下一次启动虚拟机/服务时生效。设置页顶部的「地址 / RAW 端点」也改为显示真实解析结果，
+不再写死 `127.0.0.1:19735` 与 `9222`。
+
+后端：`AdvancedSettings` / `SaveAdvancedSettings` / `ResetAdvancedSettings`（`app/advanced.go`）。
+
+### 6.2 卸载：有限寻找 + 标记文件 + 允许手动指定
+
+数据目录不再靠「猜路径」，改为固定几处记录按序查找，且**验证过才删**：
+
+1. `<安装目录>/pwnbox-data-dir.txt`（安装时写，迁移时刷新）
+2. `%APPDATA%\pwnbox\data-dir.txt`（用户级记录，安装目录只读时也能写）
+3. 设置文件里的 `dataDir`
+4. `<exeDir>/data`、`~/.helloctf`（仅当看起来就绪）
+
+验证证据（任一即可）：数据目录内的 `.pwnbox-data` 标记文件、`run/admin.token`、`initramfs/` 目录。
+三者都没有 → 视为「不是 pwnbox 数据目录」：
+
+- App 内卸载面板会标 ⚠ 未确认，允许用目录选择器手动指定，确认时后端再拦一次；
+- `uninstall.cmd` 会提示手动输入路径，输入后仍验证不过就跳过删除（只删安装目录）。
+
+`uninstall.cmd` 本身改成**纯 ASCII**：混入中文会让 shell 在 `chcp` 之后读缓冲错位，
+实测会报「'xx装目录' is not recognized」并静默跳过若干行；中文交互全部搬到 App 内弹窗。
+
+新增测试：`app/uninstall_windows_test.go`（脚本不含写死路径、标记/记录落盘、地址与 QEMU 路径校验）。
