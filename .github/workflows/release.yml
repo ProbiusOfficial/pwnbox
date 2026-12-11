@@ -21,6 +21,12 @@ jobs:
   release:
     name: Build & Publish Windows Release
     runs-on: windows-latest
+    # 脚本里大量中文输出；runner 默认 ACP 是 1252，管道下 print 中文会
+    # UnicodeEncodeError 直接 exit 1（表现为「Generate release components」莫名失败）。
+    # 强制 Python UTF-8 模式，stdout/文件读写都用 utf-8。
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
 
@@ -37,8 +43,11 @@ jobs:
 
       - name: Install Python & Wails build dependencies
         run: |
+          # 必须用 python -m pip：runner 上的 `pip` 可能指向另一个解释器，
+          # 装完 `python` 里 import 不到（表现为 make-release.py 以 exit 1 退出）。
           python -m pip install --upgrade pip
-          pip install bsdiff4
+          python -m pip install bsdiff4
+          python -c "import bsdiff4, sys; print('bsdiff4 ok on', sys.version)"
           go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
 
       - name: Resolve release versions
@@ -132,12 +141,32 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
           PREV_VERSION: ${{ steps.ver.outputs.prev_version }}
         run: |
+          # 先把环境事实打出来：出错时只看日志就能定位，不用猜是缺文件还是缺模块。
+          python -c "import sys; print('python', sys.executable, sys.version)"
+          python -c "import bsdiff4; print('bsdiff4', getattr(bsdiff4, '__version__', '?'))"
+          Write-Host "dist\pwnbox-sandbox:"
+          Get-ChildItem "dist\pwnbox-sandbox" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host "dist\pwnbox-sandbox\assets:"
+          Get-ChildItem "dist\pwnbox-sandbox\assets" | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+
+          # 失败时把错误尾行写进 ::error:: 注解：无需登录也能从公开 annotations API 看到原因。
+          function Invoke-Py([string[]]$Args, [string]$Label) {
+            $out = & python @Args 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $tail = (($out | Select-Object -Last 6) -join " || ")
+              Write-Host "::error::$Label 失败（exit $code）：$tail"
+              exit $code
+            }
+          }
+
           $argsList = @("scripts/make-release.py", "--version", $env:VERSION)
           if ($env:PREV_VERSION -and ($env:PREV_VERSION -ne $env:VERSION) -and (Test-Path "dist\old-pwnbox.exe")) {
             $argsList += @("--from", $env:PREV_VERSION, "--from-exe", "dist/old-pwnbox.exe")
           }
-          python @argsList
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host ("running: python " + ($argsList -join " "))
+          Invoke-Py $argsList "make-release.py"
 
           # If manifest_snapshot.json changed, rebuild pwnbox.exe so embedded snapshot matches,
           # then refresh only the app node & bsdiff in manifest.json.
@@ -149,18 +178,27 @@ jobs:
             Copy-Item "build\bin\pwnbox.exe" "..\dist\pwnbox-sandbox\pwnbox.exe" -Force
             Pop-Location
             $argsList += @("--only", "app")
-            python @argsList
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Invoke-Py $argsList "make-release.py --only app"
           }
 
       - name: Build single-file installer and SHA256SUMS
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          python scripts/make-installer.py --version $env:VERSION
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/gen-sums.py --version $env:VERSION
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 脚本会打印中文；失败时把最后几行塞进 ::error:: 注解，
+          # 这样不登录、只看公开 annotations API 也能知道挂在哪。
+          function Invoke-Py([string[]]$Args, [string]$Label) {
+            $out = & python @Args 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $tail = (($out | Select-Object -Last 6) -join " || ")
+              Write-Host "::error::$Label 失败（exit $code）：$tail"
+              exit $code
+            }
+          }
+          Invoke-Py @("scripts/make-installer.py", "--version", $env:VERSION) "make-installer.py"
+          Invoke-Py @("scripts/gen-sums.py", "--version", $env:VERSION) "gen-sums.py"
 
       - name: Publish GitHub Release
         env:

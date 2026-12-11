@@ -170,6 +170,10 @@ type pathCandidate struct {
 }
 
 // QEMUBios 解析 QEMU 固件目录（BIOS）。
+//
+// 两种布局的固件位置不同，弄错就会让 doctor 误报「缺固件」：
+//   - 便携布局：候选目录是 <bundle>/qemu/bin，固件在 <bundle>/qemu/share/qemu（bin/../share/qemu）；
+//   - 系统安装：候选目录就是安装根（如 ProgramFiles 下的 qemu），固件在 <root>/share。
 func (r *Resolver) QEMUBios() Resolution {
 	res := Resolution{Kind: "qemu-bios", Searched: []string{}}
 	cands := []pathCandidate{}
@@ -177,18 +181,36 @@ func (r *Resolver) QEMUBios() Resolution {
 		cands = append(cands, pathCandidate{filepath.Clean(os.ExpandEnv(v)), SourceEnv})
 	}
 	for _, dir := range r.QEMUDirs() {
-		cands = append(cands, pathCandidate{filepath.Join(dir, "..", "share", "qemu"), r.sourceOf(dir)})
+		source := r.sourceOf(dir)
+		cands = append(cands,
+			pathCandidate{filepath.Join(dir, "..", "share", "qemu"), source},
+			pathCandidate{filepath.Join(dir, "..", "share"), source},
+			pathCandidate{filepath.Join(dir, "share"), source},
+		)
 	}
-	for _, dir := range r.systemQEMUDirs() {
-		cands = append(cands, pathCandidate{filepath.Join(dir, "..", "share", "qemu"), SourceSystem})
+	for _, root := range r.systemQEMUDirs() {
+		cands = append(cands,
+			pathCandidate{filepath.Join(root, "share"), SourceSystem},
+			pathCandidate{filepath.Join(root, "share", "qemu"), SourceSystem},
+			pathCandidate{filepath.Join(root, "..", "share", "qemu"), SourceSystem},
+		)
 	}
 	if r.GOOS == "linux" {
 		cands = append(cands, pathCandidate{"/usr/share/qemu", SourceSystem})
 	}
+	seen := map[string]struct{}{}
 	for _, c := range cands {
 		clean := filepath.Clean(c.path)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
 		res.Searched = append(res.Searched, clean)
-		if st, err := os.Stat(clean); err == nil && st.IsDir() {
+		if st, err := os.Stat(clean); err != nil || !st.IsDir() {
+			continue
+		}
+		// 空目录不算命中：真正的固件目录必须含 bios-256k.bin
+		if _, berr := os.Stat(filepath.Join(clean, "bios-256k.bin")); berr == nil {
 			res.Path, res.Found, res.Source = clean, true, c.source
 			return res
 		}
