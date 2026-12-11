@@ -18,9 +18,10 @@ import (
 	"strings"
 	"time"
 
-	"pwnbox/runtime/pkg/image/oci"
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+	"pwnbox/runtime/pkg/image/oci"
+	"pwnbox/runtime/pkg/paths"
 )
 
 const (
@@ -107,16 +108,30 @@ func (m *Manager) Load(ctx context.Context, r io.Reader, opts LoadOptions) (*Loa
 }
 
 func parseLoadPlatform(s string) (loadPlatform, bool, error) {
-	if s == "" {
-		return loadPlatform{OS: "linux", Arch: runtime.GOARCH}, false, nil
+	if strings.TrimSpace(s) == "" {
+		arch, err := paths.ResolveArch("")
+		if err != nil {
+			return loadPlatform{}, false, err
+		}
+		return loadPlatform{OS: "linux", Arch: arch}, false, nil
 	}
-	parts := strings.Split(s, "/")
-	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(s)), "/")
+	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" || (len(parts) == 3 && parts[2] == "") {
 		return loadPlatform{}, true, fmt.Errorf("invalid platform %q: expected os/arch[/variant]", s)
 	}
-	p := loadPlatform{OS: strings.ToLower(parts[0]), Arch: strings.ToLower(parts[1])}
+	if parts[0] != "linux" {
+		return loadPlatform{}, true, fmt.Errorf("unsupported platform OS %q: want linux", parts[0])
+	}
+	arch, err := paths.ParseArch(parts[1])
+	if err != nil || arch == "" {
+		if err == nil {
+			err = fmt.Errorf("architecture is required")
+		}
+		return loadPlatform{}, true, fmt.Errorf("invalid platform %q: %w", s, err)
+	}
+	p := loadPlatform{OS: "linux", Arch: arch}
 	if len(parts) == 3 {
-		p.Variant = strings.ToLower(parts[2])
+		p.Variant = parts[2]
 	}
 	return p, true, nil
 }
@@ -382,12 +397,6 @@ func (m *Manager) loadDockerArchive(ctx context.Context, root string, opts LoadO
 		if err != nil {
 			return nil, err
 		}
-		if explicitPlatform {
-			if arch := parseArch(configData); arch != "" && !strings.EqualFold(arch, platform.Arch) {
-				return nil, fmt.Errorf("Docker archive entry %s is linux/%s, want %s/%s", entry.Config, arch, platform.OS, platform.Arch)
-			}
-		}
-
 		layers := make([]oci.Descriptor, 0, len(entry.Layers))
 		for _, layerName := range entry.Layers {
 			layerPath, err := extractedFilePath(root, layerName)
@@ -407,7 +416,11 @@ func (m *Manager) loadDockerArchive(ctx context.Context, root string, opts LoadO
 			Config:    configDesc,
 			Layers:    layers,
 		}
-		loaded, err := m.saveLoadedManifest(ctx, manifest, configData, targets, "docker", seen)
+		var expectedPlatform *loadPlatform
+		if explicitPlatform {
+			expectedPlatform = &platform
+		}
+		loaded, err := m.saveLoadedManifest(ctx, manifest, configData, targets, "docker", expectedPlatform, seen)
 		if err != nil {
 			return nil, err
 		}
@@ -480,7 +493,11 @@ func (m *Manager) loadOCIArchive(ctx context.Context, root string, opts LoadOpti
 		if err != nil {
 			return nil, err
 		}
-		loaded, err := m.saveLoadedManifest(ctx, normalized, configData, []ImageReference{target}, "oci", seen)
+		var expectedPlatform *loadPlatform
+		if explicitPlatform {
+			expectedPlatform = &platform
+		}
+		loaded, err := m.saveLoadedManifest(ctx, normalized, configData, []ImageReference{target}, "oci", expectedPlatform, seen)
 		if err != nil {
 			return nil, err
 		}
@@ -895,7 +912,7 @@ func (m *Manager) gzipReaderAsLayer(ctx context.Context, r io.Reader, tmpDir str
 	}, nil
 }
 
-func (m *Manager) saveLoadedManifest(ctx context.Context, manifest *oci.Manifest, configData []byte, targets []ImageReference, sourceFormat string, seen map[string]bool) ([]LoadedImage, error) {
+func (m *Manager) saveLoadedManifest(ctx context.Context, manifest *oci.Manifest, configData []byte, targets []ImageReference, sourceFormat string, expectedPlatform *loadPlatform, seen map[string]bool) ([]LoadedImage, error) {
 	var layerDigests []string
 	totalSize := manifest.Config.Size
 	for _, layer := range manifest.Layers {
@@ -903,8 +920,11 @@ func (m *Manager) saveLoadedManifest(ctx context.Context, manifest *oci.Manifest
 		totalSize += layer.Size
 	}
 
+	arch, err := validateImageConfigPlatform(configData, expectedPlatform)
+	if err != nil {
+		return nil, fmt.Errorf("validate imported image platform: %w", err)
+	}
 	createdAt := parseCreatedAt(configData)
-	arch := parseArch(configData)
 	loaded := make([]LoadedImage, 0, len(targets))
 
 	m.mu.Lock()

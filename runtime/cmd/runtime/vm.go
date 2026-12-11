@@ -6,17 +6,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"text/tabwriter"
 	"time"
 
+	"github.com/spf13/cobra"
 	agentv1 "pwnbox/runtime/api/agent/v1"
-	"pwnbox/runtime/embed"
+	embedded "pwnbox/runtime/embed"
 	"pwnbox/runtime/pkg/config"
 	vmlib "pwnbox/runtime/pkg/vm"
-	"pwnbox/runtime/pkg/vm/kernel"
 	"pwnbox/runtime/pkg/vm/rootfs"
-	"github.com/spf13/cobra"
 )
 
 func getDaemon() *vmlib.Daemon {
@@ -92,23 +90,33 @@ func newVMStartCommand() *cobra.Command {
 			if !cmd.Flags().Changed("cpus") {
 				cpus = vmDef.CPUs
 			}
+			requestedArch := arch
 			if !cmd.Flags().Changed("arch") {
-				arch = vmDef.Arch // 空字符串 = 当前主机架构
+				requestedArch = vmDef.Arch
 			}
 			if !cmd.Flags().Changed("disk") && vmDef.DiskSize != "" {
 				diskSize = vmDef.DiskSize
 			}
 
-			// 获取内核路径
-			kmgr, err := kernel.NewManager(filepath.Join(config.BaseDir(), "kernels"))
+			vmArch, err := resolveVMArch(name, requestedArch, vmDef.Arch)
 			if err != nil {
 				return err
 			}
-
-			kernelVer := kernel.DefaultVersion
-			kernelPath, err := kmgr.GetKernelPath(kernelVer, arch)
-			if err != nil {
-				return fmt.Errorf("kernel %s not found for arch %s", kernelVer, resolvedArch(arch))
+			kernelVer := effectiveKernelVersion(vmDef.Kernel)
+			var kernelPath string
+			if initrdPath == "" {
+				kernelPath, initrdPath, err = bootAssetsFor(kernelVer, vmArch)
+				if err != nil {
+					return err
+				}
+			} else {
+				kernelPath, err = kernelAssetFor(kernelVer, vmArch)
+				if err != nil {
+					return err
+				}
+				if st, statErr := os.Stat(initrdPath); statErr != nil || !st.Mode().IsRegular() {
+					return fmt.Errorf("initramfs %s not found", initrdPath)
+				}
 			}
 
 			// 分配端口
@@ -117,28 +125,11 @@ func newVMStartCommand() *cobra.Command {
 				port = nextAvailableAgentPort(cfg)
 			}
 
-			if initrdPath == "" {
-				resolvedArch := arch
-				if resolvedArch == "" {
-					resolvedArch = goruntime.GOARCH
-				}
-				candidate := filepath.Join(config.BaseDir(), "initramfs", fmt.Sprintf("initramfs-%s-%s.img", kernelVer, resolvedArch))
-				if _, err := os.Stat(candidate); err != nil {
-					return fmt.Errorf("initramfs %s not found", candidate)
-				}
-				initrdPath = candidate
-			}
-
 			daemon := getDaemon()
-
-			archLabel := arch
-			if archLabel == "" {
-				archLabel = "host"
-			}
 			fmt.Printf("Starting VM %s (kernel=%s, arch=%s, memory=%dMB, cpus=%d, port=%d)...\n",
-				name, kernelVer, archLabel, memory, cpus, port)
+				name, kernelVer, vmArch, memory, cpus, port)
 
-			state, exited, err := daemon.Start(name, kernelPath, initrdPath, arch, memory, cpus, port, diskSize, currentRegistryPort())
+			state, exited, err := daemon.Start(name, kernelPath, initrdPath, vmArch, memory, cpus, port, diskSize, currentRegistryPort())
 			if err != nil {
 				return err
 			}
@@ -150,14 +141,16 @@ func newVMStartCommand() *cobra.Command {
 				CPUs:     cpus,
 				Port:     port,
 				DiskSize: diskSize,
-				Arch:     arch,
+				Arch:     vmArch,
 			}
-			config.Save(cfg)
+			if err := config.Save(cfg); err != nil {
+				return fmt.Errorf("persist VM config: %w", err)
+			}
 
 			// 等待 Agent 就绪
 			fmt.Printf("VM started (PID %d). Waiting for agent...\n", state.PID)
-			if arch != "" && arch != goruntime.GOARCH {
-				fmt.Printf("Cross-arch VM (%s on %s), this may take a while...\n", arch, goruntime.GOARCH)
+			if hostArch := hostRuntimeArch(); hostArch != "" && vmArch != hostArch {
+				fmt.Printf("Cross-arch VM (%s on %s), this may take a while...\n", vmArch, hostArch)
 			}
 
 			// 最多等 2 秒检测 QEMU 是否立即崩溃
@@ -430,24 +423,24 @@ func newVMBuildCommand() *cobra.Command {
 				return err
 			}
 
-			if arch == "" {
-				vmDef := cfg.GetVMDef(defaultVMName())
-				arch = vmDef.Arch
+			vmDef := cfg.GetVMDef(defaultVMName())
+			vmArch, err := resolveVMArch(defaultVMName(), arch, vmDef.Arch)
+			if err != nil {
+				return err
+			}
+			kernelVer := effectiveKernelVersion(vmDef.Kernel)
+			outputPath := filepath.Join(config.BaseDir(), "initramfs", fmt.Sprintf("initramfs-%s-%s.img", kernelVer, vmArch))
+			agentBin, err := embedded.GuestAgent(vmArch)
+			if err != nil {
+				return err
 			}
 
-			kernelVer := kernel.DefaultVersion
-			resolvedArch := arch
-			if resolvedArch == "" {
-				resolvedArch = goruntime.GOARCH
-			}
-			outputPath := filepath.Join(config.BaseDir(), "initramfs", fmt.Sprintf("initramfs-%s-%s.img", kernelVer, resolvedArch))
-
-			fmt.Fprintf(os.Stderr, "Building initramfs (kernel=%s, arch=%s)...\n", kernelVer, resolvedArch)
+			fmt.Fprintf(os.Stderr, "Building initramfs (kernel=%s, arch=%s)...\n", kernelVer, vmArch)
 
 			if err := rootfs.Build(&rootfs.BuildConfig{
-				Arch:          arch,
+				Arch:          vmArch,
 				KernelVersion: kernelVer,
-				GuestAgentBin: embedded.GuestAgent(arch),
+				GuestAgentBin: agentBin,
 				OutputPath:    outputPath,
 				ForceRebuild:  forceRebuild,
 				NoCache:       noCacheBuild,

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +27,21 @@ func TestManager_GetKernelPath(t *testing.T) {
 	}
 	if path == "" {
 		t.Error("path should not be empty")
+	}
+}
+
+func TestManager_GetKernelPathValidatesArchitecture(t *testing.T) {
+	m, _ := NewManager(t.TempDir())
+	want := m.getKernelPath("test-amd64")
+	if err := os.WriteFile(want, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.GetKernelPath("test", "x86_64")
+	if err != nil || got != want {
+		t.Fatalf("GetKernelPath alias = (%q, %v), want %q", got, err, want)
+	}
+	if _, err := m.GetKernelPath("test", "mips"); err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+		t.Fatalf("GetKernelPath(mips) error = %v", err)
 	}
 }
 
@@ -58,7 +74,7 @@ func TestGoArchToAlpine(t *testing.T) {
 	}{
 		{"amd64", "x86_64"},
 		{"arm64", "aarch64"},
-		{"386", "x86_64"},
+		{"386", ""},
 	}
 
 	for _, tt := range tests {

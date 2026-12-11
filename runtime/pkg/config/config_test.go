@@ -8,8 +8,8 @@ import (
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
-	if cfg.DefaultKernel != "6.18-lts" {
-		t.Errorf("expected 6.18-lts, got %s", cfg.DefaultKernel)
+	if cfg.DefaultKernel != "6.12-lts" {
+		t.Errorf("expected 6.12-lts, got %s", cfg.DefaultKernel)
 	}
 	preset := AutoPreset()
 	if cfg.DefaultMemory != preset.Memory {
@@ -38,8 +38,8 @@ func TestBaseDirGameboxHomeIsAbsolute(t *testing.T) {
 func TestGetVMDef_Existing(t *testing.T) {
 	cfg := DefaultConfig()
 	vm := cfg.GetVMDef("default")
-	if vm.Kernel != "6.18-lts" {
-		t.Errorf("expected 6.18-lts, got %s", vm.Kernel)
+	if vm.Kernel != "6.12-lts" {
+		t.Errorf("expected 6.12-lts, got %s", vm.Kernel)
 	}
 	if vm.Port != 19090 {
 		t.Errorf("expected 19090, got %d", vm.Port)
@@ -111,7 +111,7 @@ func TestLoadNormalizesNilMapsAndDefaults(t *testing.T) {
 	if cfg.VMs == nil {
 		t.Fatal("VMs is nil")
 	}
-	if cfg.DefaultKernel != "6.18-lts" || cfg.DefaultMemory == 0 || cfg.DefaultCPUs == 0 || cfg.AgentBasePort != 19090 {
+	if cfg.DefaultKernel != "6.12-lts" || cfg.DefaultMemory == 0 || cfg.DefaultCPUs == 0 || cfg.AgentBasePort != 19090 {
 		t.Fatalf("defaults not normalized: %#v", cfg)
 	}
 	if vm := cfg.GetVMDef("default"); vm == nil || vm.Port != 19090 {

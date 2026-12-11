@@ -268,3 +268,9 @@ func TestCopyExecutable(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveQEMUPathRejectsUnknownArchitecture(t *testing.T) {
+	if _, err := ResolveQEMUPath("mips"); err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+		t.Fatalf("ResolveQEMUPath(mips) error = %v", err)
+	}
+}

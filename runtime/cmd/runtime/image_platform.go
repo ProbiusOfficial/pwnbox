@@ -1,70 +1,55 @@
 package main
 
 import (
-	"fmt"
-	"runtime"
 	"strings"
+
+	"pwnbox/runtime/pkg/paths"
 )
 
 func normalizeRuntimeArch(value string) string {
-	value = strings.TrimSpace(strings.ToLower(value))
-	if strings.HasPrefix(value, "linux/") {
-		parts := strings.Split(value, "/")
-		if len(parts) >= 2 {
-			value = parts[1]
-		}
-	}
-	switch value {
-	case "x86_64", "x64":
-		return "amd64"
-	case "aarch64":
-		return "arm64"
-	default:
-		return value
-	}
+	return paths.NormalizeArch(value)
 }
 
-// validateRuntimeArch 归一化并校验请求架构；空字符串与 "auto" 统一返回 ""，表示由配置/宿主决定。
+// validateRuntimeArch normalizes an explicit request; empty and auto defer to configuration or the host.
 func validateRuntimeArch(value string) (string, error) {
-	arch := normalizeRuntimeArch(value)
-	switch arch {
-	case "", "auto":
-		return "", nil
-	case "amd64", "arm64":
-		return arch, nil
-	default:
-		return "", fmt.Errorf("unsupported arch %q: want amd64 or arm64", value)
-	}
+	return paths.ParseArch(value)
+}
+
+func resolveRuntimeArch(value string) (string, error) {
+	return paths.ResolveArch(value)
 }
 
 func platformForArch(arch string) string {
-	arch = normalizeRuntimeArch(arch)
-	if arch == "" || arch == "auto" {
+	arch, err := validateRuntimeArch(arch)
+	if err != nil || arch == "" {
 		return ""
 	}
 	return "linux/" + arch
 }
 
 func platformArch(platform string) (string, bool) {
-	arch := normalizeRuntimeArch(platform)
-	switch arch {
-	case "amd64", "arm64":
-		return arch, true
-	default:
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(platform)), "/")
+	if len(parts) < 2 || len(parts) > 3 || parts[0] != "linux" || parts[1] == "" || (len(parts) == 3 && parts[2] == "") {
 		return "", false
 	}
+	arch, err := validateRuntimeArch(parts[1])
+	return arch, err == nil && arch != ""
 }
 
 func hostRuntimeArch() string {
-	return normalizeRuntimeArch(runtime.GOARCH)
+	arch, err := resolveRuntimeArch("")
+	if err != nil {
+		return ""
+	}
+	return arch
 }
 
 func defaultVMNameForArch(arch string) string {
-	arch = normalizeRuntimeArch(arch)
-	if arch == "" || arch == "auto" {
-		arch = hostRuntimeArch()
+	resolved, err := resolveRuntimeArch(arch)
+	if err != nil {
+		return "default"
 	}
-	return "default-" + arch
+	return "default-" + resolved
 }
 
 func isDefaultVMName(name string) bool {

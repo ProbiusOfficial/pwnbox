@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
-	gbconfig "pwnbox/runtime/pkg/config"
+	"pwnbox/runtime/pkg/paths"
 	sysprocess "pwnbox/runtime/pkg/sys/process"
 	"pwnbox/runtime/pkg/vm/qemusetup"
 )
@@ -38,12 +39,9 @@ func (d *Detector) GetPlatformInfo() PlatformInfo {
 	return PlatformInfo{OS: runtime.GOOS, Arch: runtime.GOARCH}
 }
 
-// GetQEMUBinary 获取当前平台对应的 QEMU 二进制名
+// GetQEMUBinary 获取当前平台对应的 QEMU 二进制名。
 func (d *Detector) GetQEMUBinary() string {
-	if runtime.GOARCH == "arm64" {
-		return "qemu-system-aarch64"
-	}
-	return "qemu-system-x86_64"
+	return paths.QEMUBinaryName("", runtime.GOARCH)
 }
 
 // CheckAll 执行全部依赖检测
@@ -84,6 +82,9 @@ func (d *Detector) CheckAllCached(ctx context.Context, ttl time.Duration) []Chec
 
 func (d *Detector) checkQEMU(ctx context.Context) CheckResult {
 	binary := d.GetQEMUBinary()
+	if binary == "" {
+		return CheckResult{Name: "QEMU", Status: "missing", Detail: fmt.Sprintf("unsupported host architecture %s", runtime.GOARCH)}
+	}
 	path, err := qemusetup.ResolveQEMUPath(runtime.GOARCH)
 	if err != nil {
 		return CheckResult{
@@ -177,9 +178,13 @@ func (d *Detector) detectWHPX(ctx context.Context) (string, string) {
 
 	// 不依赖 Get-WindowsOptionalFeature：非提权环境会误报。
 	// 直接用 QEMU 起一个短命 -accel whpx 探针，1.2s 内不退出即认为可用。
+	machine := "q35"
+	if runtime.GOARCH == paths.ArchARM64 {
+		machine = "virt"
+	}
 	args := []string{
 		"-accel", "whpx",
-		"-machine", "q35",
+		"-machine", machine,
 		"-display", "none",
 		"-S",
 	}
@@ -215,12 +220,19 @@ func (d *Detector) accelInstallHint() string {
 // --- 内核检测 ---
 
 func (d *Detector) checkKernel() CheckResult {
-	kernelDir := gbconfig.BaseDir() + "/kernels"
-	entries, _ := os.ReadDir(kernelDir)
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "vmlinuz-") && !strings.HasSuffix(e.Name(), ".info") {
-			return CheckResult{Name: "Kernel", Status: "ok", Detail: fmt.Sprintf("downloaded (%s)", e.Name())}
+	arch, err := paths.ResolveArch("")
+	if err != nil {
+		return CheckResult{Name: "Kernel", Status: "warning", Detail: err.Error(), InstallHint: "use an amd64 or arm64 host"}
+	}
+	resolver := paths.New()
+	kernelRes, initrdRes := resolver.BootAssetsForArch(arch)
+	if !kernelRes.Found || !initrdRes.Found {
+		return CheckResult{
+			Name:        "Kernel",
+			Status:      "warning",
+			Detail:      fmt.Sprintf("no matching %s kernel/initramfs pair found in %s", arch, resolver.Home),
+			InstallHint: "run prebuild-assets to install matching boot assets",
 		}
 	}
-	return CheckResult{Name: "Kernel", Status: "warning", Detail: "no kernel found in " + kernelDir, InstallHint: "run prebuild-assets to download the kernel"}
+	return CheckResult{Name: "Kernel", Status: "ok", Detail: fmt.Sprintf("downloaded (%s, %s)", filepath.Base(kernelRes.Path), filepath.Base(initrdRes.Path))}
 }

@@ -16,8 +16,12 @@
 ## 编译
 
 ```bash
-# 静态链接，用于放入 VM initramfs
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -trimpath -o guest_agent .
+# 推荐：在 runtime/ 一次生成 amd64/arm64 及 tracked .zst
+make -j2 agent
+
+# 等价单架构命令（在 runtime/guest-agent/ 执行）
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -mod=readonly -buildvcs=false -ldflags="-s -w" -trimpath -o guest_agent .
 ```
 
 ## 测试

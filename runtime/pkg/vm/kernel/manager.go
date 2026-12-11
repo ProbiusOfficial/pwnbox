@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	gbconfig "pwnbox/runtime/pkg/config"
+	"pwnbox/runtime/pkg/paths"
 )
 
 const DefaultVersion = "6.12-lts"
@@ -70,6 +70,14 @@ var knownVersions = []struct {
 	{"5.15-lts", "v3.17", "5.15"},
 }
 
+func resolveKernelArch(overrides []string) (string, error) {
+	value := ""
+	if len(overrides) > 0 {
+		value = overrides[0]
+	}
+	return paths.ResolveArch(value)
+}
+
 // Download 下载指定版本的内核（arch 为空时使用 host 架构）
 func (m *Manager) Download(ctx context.Context, version string, archOverride ...string) error {
 	idx, ok := findVersion(version)
@@ -78,10 +86,10 @@ func (m *Manager) Download(ctx context.Context, version string, archOverride ...
 	}
 	target := &knownVersions[idx]
 
-	// 所有架构的内核都用 version-arch 命名
-	archName := runtime.GOARCH
-	if len(archOverride) > 0 && archOverride[0] != "" {
-		archName = archOverride[0]
+	// 所有架构的内核都用 version-arch 命名。
+	archName, err := resolveKernelArch(archOverride)
+	if err != nil {
+		return fmt.Errorf("resolve kernel architecture: %w", err)
 	}
 	kernelPath := m.getKernelPath(version + "-" + archName)
 
@@ -90,10 +98,7 @@ func (m *Manager) Download(ctx context.Context, version string, archOverride ...
 	}
 
 	// 1. 查找 APK 包名并下载（多镜像站 fallback）
-	arch := goArchToAlpine(runtime.GOARCH)
-	if len(archOverride) > 0 && archOverride[0] != "" {
-		arch = goArchToAlpine(archOverride[0])
-	}
+	arch := goArchToAlpine(archName)
 
 	tmpApk := filepath.Join(m.kernelDir, "kernel.apk.tmp")
 
@@ -236,14 +241,14 @@ func (m *Manager) extractVmlinuz(apkPath, destPath string) (string, error) {
 
 // GetKernelPath 获取内核路径（arch 为空时使用 host 架构）
 func (m *Manager) GetKernelPath(version string, archOverride ...string) (string, error) {
-	archName := runtime.GOARCH
-	if len(archOverride) > 0 && archOverride[0] != "" {
-		archName = archOverride[0]
+	archName, err := resolveKernelArch(archOverride)
+	if err != nil {
+		return "", fmt.Errorf("resolve kernel architecture: %w", err)
 	}
 	name := version + "-" + archName
 
 	path := m.getKernelPath(name)
-	if _, err := os.Stat(path); err != nil {
+	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
 		return "", fmt.Errorf("kernel %s not found", name)
 	}
 	return path, nil
@@ -284,11 +289,13 @@ func (m *Manager) downloadFile(ctx context.Context, url, dest string) error {
 }
 
 func goArchToAlpine(goarch string) string {
-	switch goarch {
-	case "arm64":
+	switch paths.NormalizeArch(goarch) {
+	case paths.ArchARM64:
 		return "aarch64"
-	default:
+	case paths.ArchAMD64:
 		return "x86_64"
+	default:
+		return ""
 	}
 }
 

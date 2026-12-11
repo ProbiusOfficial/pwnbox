@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"pwnbox/runtime/pkg/image/oci"
 	"github.com/klauspost/compress/zstd"
+	"pwnbox/runtime/pkg/image/oci"
 )
 
 func TestManagerLoadDockerArchiveGzipAndLayerNormalized(t *testing.T) {
@@ -573,4 +573,37 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestParseLoadPlatformValidatesOSAndArchitecture(t *testing.T) {
+	platform, explicit, err := parseLoadPlatform("linux/x86_64")
+	if err != nil || !explicit || platform.OS != "linux" || platform.Arch != "amd64" {
+		t.Fatalf("parseLoadPlatform alias = (%+v, %v, %v)", platform, explicit, err)
+	}
+	platform, explicit, err = parseLoadPlatform("linux/aarch64/v8")
+	if err != nil || !explicit || platform.Arch != "arm64" || platform.Variant != "v8" {
+		t.Fatalf("parseLoadPlatform variant = (%+v, %v, %v)", platform, explicit, err)
+	}
+	for _, value := range []string{"windows/amd64", "linux/mips", "linux/auto", "linux//v8", "linux/amd64/"} {
+		if _, _, err := parseLoadPlatform(value); err == nil {
+			t.Errorf("parseLoadPlatform(%q) should fail", value)
+		}
+	}
+}
+
+func TestLoadRejectsExplicitPlatformMismatch(t *testing.T) {
+	mgr, err := NewManagerForTest(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := dockerArchiveManifestEntry{Config: "config.json", RepoTags: []string{" mismatch:latest "}, Layers: []string{"layer.tar"}}
+	archive := tarArchive(t, map[string][]byte{
+		"manifest.json": mustJSON(t, []dockerArchiveManifestEntry{entry}),
+		"config.json":   imageConfig(t, "arm64"),
+		"layer.tar":     layerTar(t, "rootfs.txt"),
+	}, nil)
+	_, err = mgr.Load(context.Background(), bytes.NewReader(archive), LoadOptions{Platform: "linux/amd64"})
+	if err == nil || !strings.Contains(err.Error(), "want linux/amd64") {
+		t.Fatalf("Load platform mismatch error = %v", err)
+	}
 }

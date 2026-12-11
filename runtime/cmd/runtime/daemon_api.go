@@ -1548,11 +1548,20 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 		return nil, err
 	}
 	imageArch := requestedArch
-	if imgInfo, err := mgr.Get(ctx, req.Image); err == nil && strings.TrimSpace(imgInfo.Arch) != "" {
-		imageArch = normalizeRuntimeArch(imgInfo.Arch)
+	if imgInfo, getErr := mgr.Get(ctx, req.Image); getErr == nil && strings.TrimSpace(imgInfo.Arch) != "" {
+		imageArch, err = validateRuntimeArch(imgInfo.Arch)
+		if err != nil {
+			return nil, fmt.Errorf("image %s: %w", req.Image, err)
+		}
 	}
-	if imageArch == "" || imageArch == "auto" {
-		imageArch = hostRuntimeArch()
+	if imageArch == "" {
+		imageArch, err = resolveRuntimeArch("")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if requestedArch != "" && imageArch != requestedArch {
+		return nil, fmt.Errorf("image %s is linux/%s, want linux/%s", req.Image, imageArch, requestedArch)
 	}
 	if isDefaultVMName(req.VM) {
 		req.VM = defaultVMNameForArch(imageArch)
@@ -1561,6 +1570,13 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 	vmState, err := resolveVMState(ctx, req.VM)
 	if err != nil {
 		return nil, err
+	}
+	vmArch, err := validateRuntimeArch(vmState.Arch)
+	if err != nil {
+		return nil, fmt.Errorf("VM %s: %w", vmState.Name, err)
+	}
+	if vmArch != "" && vmArch != imageArch {
+		return nil, fmt.Errorf("VM %s is linux/%s, image %s is linux/%s", vmState.Name, vmArch, req.Image, imageArch)
 	}
 	// ensureNetwork 首次创建走 guest RPC，可能秒级；在 s.mu 外执行（幂等，
 	// 并发同名由 guest 侧 already exists 兜底），避免持锁序列化慢 RPC
@@ -2742,7 +2758,12 @@ func (s *daemonServer) handleVMEnsure(w http.ResponseWriter, r *http.Request) {
 
 	resp := vmEnsureResponse{Name: name, Arch: arch, Running: true}
 	if state, err := getDaemon().GetState(name); err == nil {
-		if stateArch := normalizeRuntimeArch(state.Arch); stateArch != "" && stateArch != "auto" {
+		stateArch, archErr := validateRuntimeArch(state.Arch)
+		if archErr != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Errorf("VM %s: %w", name, archErr))
+			return
+		}
+		if stateArch != "" {
 			resp.Arch = stateArch
 		}
 	}

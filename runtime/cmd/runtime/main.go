@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +30,6 @@ import (
 	"pwnbox/runtime/pkg/keyedmutex"
 	"pwnbox/runtime/pkg/registry"
 	vmlib "pwnbox/runtime/pkg/vm"
-	"pwnbox/runtime/pkg/vm/kernel"
 )
 
 var (
@@ -231,8 +229,11 @@ func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth
 	}
 
 	if info, err := imgMgr.Get(ctx, imageName); err == nil {
-		if platformArch, ok := platformArch(platform); ok && info.Arch != "" && info.Arch != platformArch {
-			return fmt.Errorf("image %s exists for linux/%s, want %s", imageName, info.Arch, platform)
+		if wantArch, ok := platformArch(platform); ok && strings.TrimSpace(info.Arch) != "" {
+			actualArch, archErr := validateRuntimeArch(info.Arch)
+			if archErr != nil || actualArch != wantArch {
+				return fmt.Errorf("image %s exists for linux/%s, want %s", imageName, info.Arch, platform)
+			}
 		}
 		return nil
 	}
@@ -484,13 +485,6 @@ func agentTokenForPort(agentPort int) string {
 // defaultVMName 返回默认 VM 名称（default-arm64 或 default-amd64）
 func defaultVMName() string {
 	return defaultVMNameForArch(hostRuntimeArch())
-}
-
-func resolvedArch(arch string) string {
-	if arch == "" {
-		return runtime.GOARCH
-	}
-	return arch
 }
 
 // resolveVM 解析 VM 名称，确保 VM 在线，返回 agent 端口
@@ -940,61 +934,39 @@ func autoStartVM(ctx context.Context, name, arch string) error {
 	}
 
 	// 架构优先级：调用方显式指定 > 配置里记住的 > VM 名后缀 > 宿主架构。
-	// 显式指定的要落盘：跨架构宿主（Apple Silicon 跑 amd64 镜像）下，
-	// 后续 resolveVMState 之类只拿得到名字，没有这条记录就会退回宿主架构，
-	// 表现为「第一次能起、重启后报 kernel not found for arch arm64」。
-	if arch, err = validateRuntimeArch(arch); err != nil {
+	// 显式指定的要落盘，供后续只有 VM 名称的启动路径复用。
+	requestedArch, err := validateRuntimeArch(arch)
+	if err != nil {
 		return err
 	}
-	if arch != "" {
-		if vmDef.Arch != arch {
-			vmDef.Arch = arch
-			cfg.VMs[name] = vmDef
-			if err := config.Save(cfg); err != nil {
-				return fmt.Errorf("persist VM arch: %w", err)
-			}
-		}
-	} else if vmDef.Arch, err = validateRuntimeArch(vmDef.Arch); err != nil {
+	vmArch, err := resolveVMArch(name, requestedArch, vmDef.Arch)
+	if err != nil {
 		return fmt.Errorf("VM %s config: %w", name, err)
 	}
-	if vmDef.Arch == "" {
-		if strings.HasSuffix(name, "-amd64") {
-			vmDef.Arch = "amd64"
-		} else if strings.HasSuffix(name, "-arm64") {
-			vmDef.Arch = "arm64"
+	if requestedArch != "" && vmDef.Arch != requestedArch {
+		vmDef.Arch = requestedArch
+		cfg.VMs[name] = vmDef
+		if err := config.Save(cfg); err != nil {
+			return fmt.Errorf("persist VM arch: %w", err)
 		}
 	}
 
-	kmgr, err := kernel.NewManager(filepath.Join(config.BaseDir(), "kernels"))
+	kernelVersion := effectiveKernelVersion(vmDef.Kernel)
+	kernelPath, initrdPath, err := bootAssetsFor(kernelVersion, vmArch)
 	if err != nil {
 		return err
-	}
-
-	kernelVersion := kernel.DefaultVersion
-	kernelPath, err := kmgr.GetKernelPath(kernelVersion, vmDef.Arch)
-	if err != nil {
-		return fmt.Errorf("kernel %s not found for arch %s", kernelVersion, resolvedArch(vmDef.Arch))
-	}
-
-	vmArch := vmDef.Arch
-	if vmArch == "" {
-		vmArch = runtime.GOARCH
-	}
-	initrdPath := filepath.Join(config.BaseDir(), "initramfs", fmt.Sprintf("initramfs-%s-%s.img", kernelVersion, vmArch))
-	if _, err := os.Stat(initrdPath); err != nil {
-		return fmt.Errorf("initramfs %s not found", initrdPath)
 	}
 
 	daemon := getDaemon()
-	state, exited, err := daemon.Start(name, kernelPath, initrdPath, vmDef.Arch, vmDef.Memory, vmDef.CPUs, vmDef.Port, vmDef.DiskSize, currentRegistryPort(), 30*time.Minute)
+	state, exited, err := daemon.Start(name, kernelPath, initrdPath, vmArch, vmDef.Memory, vmDef.CPUs, vmDef.Port, vmDef.DiskSize, currentRegistryPort(), 30*time.Minute)
 	if err != nil {
 		return err
 	}
 
 	agentTracef("VM %s started (PID %d, port %d)", name, state.PID, state.AgentPort)
 
-	if vmDef.Arch != "" && vmDef.Arch != runtime.GOARCH {
-		fmt.Fprintf(os.Stderr, "Cross-arch VM (%s on %s), this may take a while...\n", vmDef.Arch, runtime.GOARCH)
+	if hostArch := hostRuntimeArch(); hostArch != "" && vmArch != hostArch {
+		fmt.Fprintf(os.Stderr, "Cross-arch VM (%s on %s), this may take a while...\n", vmArch, hostArch)
 	}
 	client, conn, err := connectAgentWithExited(ctx, state.AgentPort, exited)
 	if err != nil {

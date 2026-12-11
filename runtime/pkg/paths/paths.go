@@ -10,6 +10,7 @@ package paths
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,6 +27,9 @@ const (
 	SourceHome   Source = "home"   // <PWNBOX_HOME>/<组件>
 	SourceExe    Source = "exe"    // 与 runtime 可执行文件同级（便携分发）
 	SourceSystem Source = "system" // 系统标准安装位置（ProgramFiles / PATH / brew ...）
+
+	ArchAMD64 = "amd64"
+	ArchARM64 = "arm64"
 )
 
 // Resolution 是一次解析的结果。
@@ -154,12 +158,15 @@ func HasFirmware(dir string) bool {
 
 // QEMUBinary 解析 qemu-system-<arch> 的完整路径。
 func (r *Resolver) QEMUBinary(arch string) Resolution {
+	res := Resolution{Kind: "qemu", Searched: []string{}}
 	bin := QEMUBinaryName(arch, r.GOARCH)
+	if bin == "" {
+		return res
+	}
 	names := []string{bin}
 	if r.GOOS == "windows" {
 		names = append(names, bin+".exe")
 	}
-	res := Resolution{Kind: "qemu", Searched: []string{}}
 	dirs := append(r.QEMUDirs(), r.systemQEMUDirs()...)
 	for _, dir := range dirs {
 		for _, name := range names {
@@ -293,109 +300,145 @@ func (r *Resolver) KernelTag() string {
 	return strings.TrimSpace(gbconfig.DefaultConfig().DefaultKernel)
 }
 
-func archMatchesName(name, arch string, suffixes ...string) bool {
-	if arch == "" {
-		return true
-	}
-	base := filepath.Base(name)
-	for _, ext := range suffixes {
-		base = strings.TrimSuffix(base, ext)
-	}
-	if strings.HasSuffix(base, "-amd64") || strings.HasSuffix(base, "-arm64") {
-		return strings.HasSuffix(base, "-"+arch)
-	}
-	return true
+func (r *Resolver) legacyAssetAllowed(arch string) bool {
+	host, err := resolveArchForHost("", r.GOARCH)
+	return err == nil && host == arch
 }
 
-// Kernel 解析启动内核（兼容无架构后缀与 amd64 / arm64 后缀）。
+func (r *Resolver) kernelForTag(tag, arch string) Resolution {
+	res := Resolution{Kind: "kernel", Searched: []string{}}
+	if tag == "" {
+		return res
+	}
+	names := []string{"vmlinuz-" + tag + "-" + arch}
+	if r.legacyAssetAllowed(arch) {
+		names = append(names, "vmlinuz-"+tag)
+	}
+	for _, name := range names {
+		path := r.homeSub("kernels", name)
+		if path == "" {
+			continue
+		}
+		res.Searched = append(res.Searched, path)
+		if isRegularFile(path) {
+			res.Path, res.Source, res.Found = path, SourceHome, true
+			return res
+		}
+	}
+	return res
+}
+
+func (r *Resolver) initramfsForTag(tag, arch string) Resolution {
+	res := Resolution{Kind: "initramfs", Searched: []string{}}
+	if tag == "" {
+		return res
+	}
+	names := []string{"initramfs-" + tag + "-" + arch + ".img"}
+	if r.legacyAssetAllowed(arch) {
+		names = append(names, "initramfs-"+tag+".img")
+	}
+	for _, name := range names {
+		path := r.homeSub("initramfs", name)
+		if path == "" {
+			continue
+		}
+		res.Searched = append(res.Searched, path)
+		if isRegularFile(path) {
+			res.Path, res.Source, res.Found = path, SourceHome, true
+			return res
+		}
+	}
+	return res
+}
+
+func kernelTagFromName(name, arch string, legacyAllowed bool) (string, bool) {
+	base := filepath.Base(name)
+	if !strings.HasPrefix(base, "vmlinuz-") || strings.HasSuffix(base, ".info") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(base, "vmlinuz-")
+	for _, suffix := range []string{"-amd64", "-arm64", "-x86_64", "-x64", "-aarch64"} {
+		if !strings.HasSuffix(strings.ToLower(rest), suffix) {
+			continue
+		}
+		if NormalizeArch(strings.TrimPrefix(suffix, "-")) != arch {
+			return "", false
+		}
+		tag := rest[:len(rest)-len(suffix)]
+		return tag, tag != ""
+	}
+	return rest, legacyAllowed && rest != ""
+}
+
+// BootAssetsForTag returns a kernel and initramfs with the same tag and architecture.
+func (r *Resolver) BootAssetsForTag(tag, arch string) (Resolution, Resolution) {
+	target, err := resolveArchForHost(arch, r.GOARCH)
+	if err != nil {
+		return Resolution{Kind: "kernel", Searched: []string{}}, Resolution{Kind: "initramfs", Searched: []string{}}
+	}
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		tag = r.KernelTag()
+	}
+
+	kernelRes := r.kernelForTag(tag, target)
+	initrdRes := r.initramfsForTag(tag, target)
+	if kernelRes.Found && initrdRes.Found {
+		return kernelRes, initrdRes
+	}
+
+	dir := r.homeSub("kernels")
+	if dir != "" {
+		matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*"))
+		for _, path := range matches {
+			if !isRegularFile(path) {
+				continue
+			}
+			candidateTag, ok := kernelTagFromName(path, target, r.legacyAssetAllowed(target))
+			if !ok {
+				continue
+			}
+			candidateInitrd := r.initramfsForTag(candidateTag, target)
+			if candidateInitrd.Found {
+				return Resolution{Kind: "kernel", Path: path, Source: SourceHome, Found: true, Searched: []string{path}}, candidateInitrd
+			}
+		}
+	}
+	return kernelRes, initrdRes
+}
+
+// BootAssetsForArch returns a matching boot-asset pair for the configured kernel tag.
+func (r *Resolver) BootAssetsForArch(arch string) (Resolution, Resolution) {
+	return r.BootAssetsForTag(r.KernelTag(), arch)
+}
+
+// KernelForTagArch resolves one kernel asset for a caller-provided initramfs.
+func (r *Resolver) KernelForTagArch(tag, arch string) Resolution {
+	target, err := resolveArchForHost(arch, r.GOARCH)
+	if err != nil {
+		return Resolution{Kind: "kernel", Searched: []string{}}
+	}
+	return r.kernelForTag(strings.TrimSpace(tag), target)
+}
+
+// Kernel resolves the configured kernel as part of a matching boot-asset pair.
 func (r *Resolver) Kernel() Resolution {
 	return r.KernelForArch("")
 }
 
-// KernelForArch 解析指定客户机架构的启动内核：优先 vmlinuz-<tag>-<arch>，
-// 兼容旧版无后缀的 vmlinuz-<tag>；通配兜底跳过 .info 侧车文件、目录与其它架构。
 func (r *Resolver) KernelForArch(arch string) Resolution {
-	res := Resolution{Kind: "kernel", Searched: []string{}}
-	tag := r.KernelTag()
-	arch = NormalizeArch(arch)
-	if tag != "" {
-		var names []string
-		if arch != "" {
-			names = []string{"vmlinuz-" + tag + "-" + arch, "vmlinuz-" + tag}
-		} else {
-			names = []string{"vmlinuz-" + tag, "vmlinuz-" + tag + "-amd64", "vmlinuz-" + tag + "-arm64"}
-		}
-		for _, name := range names {
-			p := r.homeSub("kernels", name)
-			if p == "" {
-				continue
-			}
-			res.Searched = append(res.Searched, p)
-			if isRegularFile(p) {
-				res.Path, res.Found, res.Source = p, true, SourceHome
-				return res
-			}
-		}
-	}
-	// 版本目录被手工改过时，按 vmlinuz-* 兜底，避免「文件明明在却说缺内核」
-	if dir := r.homeSub("kernels"); dir != "" {
-		if matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*")); len(matches) > 0 {
-			for _, m := range matches {
-				if strings.HasSuffix(m, ".info") || !isRegularFile(m) || !archMatchesName(m, arch) {
-					continue
-				}
-				res.Searched = append(res.Searched, m)
-				res.Path, res.Found, res.Source = m, true, SourceHome
-				return res
-			}
-		}
-	}
-	return res
+	kernelRes, _ := r.BootAssetsForArch(arch)
+	return kernelRes
 }
 
-// Initramfs 解析 initramfs（默认优先宿主架构，兼容 amd64 / arm64）。
+// Initramfs resolves the configured initramfs as part of a matching boot-asset pair.
 func (r *Resolver) Initramfs() Resolution {
 	return r.InitramfsForArch("")
 }
 
-// InitramfsForArch 解析指定客户机架构的 initramfs-<tag>-<arch>.img。
-// Apple Silicon 跑 amd64 客户机时必须传 "amd64"，不能只看宿主 GOARCH。
 func (r *Resolver) InitramfsForArch(arch string) Resolution {
-	res := Resolution{Kind: "initramfs", Searched: []string{}}
-	tag := r.KernelTag()
-	arch = NormalizeArch(arch)
-	if tag != "" {
-		arches := []string{"amd64", "arm64"}
-		if arch != "" {
-			arches = []string{arch}
-		} else if NormalizeArch(r.GOARCH) == "arm64" {
-			arches = []string{"arm64", "amd64"}
-		}
-		for _, a := range arches {
-			p := r.homeSub("initramfs", "initramfs-"+tag+"-"+a+".img")
-			if p == "" {
-				continue
-			}
-			res.Searched = append(res.Searched, p)
-			if isRegularFile(p) {
-				res.Path, res.Found, res.Source = p, true, SourceHome
-				return res
-			}
-		}
-	}
-	if dir := r.homeSub("initramfs"); dir != "" {
-		if matches, _ := filepath.Glob(filepath.Join(dir, "*.img")); len(matches) > 0 {
-			for _, m := range matches {
-				if !isRegularFile(m) || !archMatchesName(m, arch, ".img") {
-					continue
-				}
-				res.Searched = append(res.Searched, m)
-				res.Path, res.Found, res.Source = m, true, SourceHome
-				return res
-			}
-		}
-	}
-	return res
+	_, initrdRes := r.BootAssetsForArch(arch)
+	return initrdRes
 }
 
 // All 返回所有组件路径，供 doctor / 环境自检一次性展示。
@@ -405,41 +448,70 @@ func (r *Resolver) All() []Resolution {
 
 // AllForArch 按指定客户机架构返回所有组件路径。
 func (r *Resolver) AllForArch(arch string) []Resolution {
-	return []Resolution{
-		r.QEMUBinary(arch),
-		r.QEMUBios(),
-		r.KernelForArch(arch),
-		r.InitramfsForArch(arch),
-	}
+	kernelRes, initrdRes := r.BootAssetsForArch(arch)
+	return []Resolution{r.QEMUBinary(arch), r.QEMUBios(), kernelRes, initrdRes}
 }
 
-// NormalizeArch 将常见架构别名（含 linux/<arch> 平台串）归一化为 amd64 / arm64。
-func NormalizeArch(arch string) string {
-	arch = strings.ToLower(strings.TrimSpace(arch))
-	if i := strings.LastIndexByte(arch, '/'); i >= 0 {
-		arch = arch[i+1:]
-	}
-	switch arch {
-	case "x86_64", "x64":
-		return "amd64"
-	case "aarch64":
-		return "arm64"
-	default:
-		return arch
-	}
-}
-
-// QEMUBinaryName 由目标架构推导 QEMU 可执行文件名。
-func QEMUBinaryName(targetArch, hostArch string) string {
-	switch NormalizeArch(targetArch) {
-	case "arm64":
-		return "qemu-system-aarch64"
-	case "amd64":
-		return "qemu-system-x86_64"
-	default:
-		if NormalizeArch(hostArch) == "arm64" {
-			return "qemu-system-aarch64"
+// NormalizeArch normalizes common Go, GNU and OCI architecture spellings.
+func NormalizeArch(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if strings.Contains(value, "/") {
+		parts := strings.Split(value, "/")
+		if (len(parts) == 2 || len(parts) == 3) && parts[0] == "linux" && parts[1] != "" && (len(parts) == 2 || parts[2] != "") {
+			value = parts[1]
 		}
-		return "qemu-system-x86_64"
 	}
+	switch value {
+	case "x86_64", "x64":
+		return ArchAMD64
+	case "aarch64":
+		return ArchARM64
+	default:
+		return value
+	}
+}
+
+// ParseArch validates an explicitly supplied architecture. Empty and auto remain unresolved.
+func ParseArch(value string) (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(value))
+	arch := NormalizeArch(raw)
+	if arch == "" || (arch == "auto" && raw == "auto") {
+		return "", nil
+	}
+	if arch != ArchAMD64 && arch != ArchARM64 {
+		return "", fmt.Errorf("unsupported architecture %q: want amd64 or arm64", value)
+	}
+	return arch, nil
+}
+
+// ResolveArch resolves an architecture and uses the current host only for empty/auto.
+func ResolveArch(value string) (string, error) {
+	return resolveArchForHost(value, runtime.GOARCH)
+}
+
+func resolveArchForHost(value, host string) (string, error) {
+	arch, err := ParseArch(value)
+	if err != nil {
+		return "", err
+	}
+	if arch != "" {
+		return arch, nil
+	}
+	hostArch, err := ParseArch(host)
+	if err != nil || hostArch == "" {
+		return "", fmt.Errorf("unsupported host architecture %q: want amd64 or arm64", host)
+	}
+	return hostArch, nil
+}
+
+// QEMUBinaryName derives the guest QEMU executable and fails closed on unknown architectures.
+func QEMUBinaryName(targetArch, hostArch string) string {
+	arch, err := resolveArchForHost(targetArch, hostArch)
+	if err != nil {
+		return ""
+	}
+	if arch == ArchARM64 {
+		return "qemu-system-aarch64"
+	}
+	return "qemu-system-x86_64"
 }
