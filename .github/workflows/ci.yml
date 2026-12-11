@@ -60,15 +60,12 @@ jobs:
           set +e
           out=$(go test -v ./... 2>&1)
           code=$?
-          printf '%s
-' "$out"
-          if [ $code -ne 0 ]; then
-            tail=$(printf '%s
-' "$out" | grep -E "^(--- FAIL|FAIL|    )" | head -25 | tr '
-' ' ')
-            echo "::error::go test 失败（exit $code）：$tail"
+          echo "$out"
+          if [ "$code" -ne 0 ]; then
+            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)" | head -15 | paste -sd " " -)
+            echo "::error::go test 失败（exit $code）：$fails"
           fi
-          exit $code
+          exit "$code"
 
       - name: Install WebKitGTK deps
         run: |
