@@ -6,10 +6,10 @@
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| Go | 1.25+ | runtime 与 app 都需要 |
-| Wails CLI | v2 | `go install github.com/wailsapp/wails/v2/cmd/wails@latest`（Linux 也可直接 `go build`） |
+| Go | 推荐 1.27.5+ | app、runtime、guest-agent 三个 `go.mod` 的语言基线均为 1.26，并用 `toolchain go1.27.5` 自动选择已修复标准库漏洞的工具链 |
+| Wails CLI | v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`（Linux 也可直接 `go build`） |
 | WebView2 / WebKit2GTK | 系统自带 / 4.1 | Windows 10/11 默认有；Linux 需 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`（Arch 为 `gtk3` + `webkit2gtk-4.1`） |
-| QEMU | 10.x | 开发时可装系统版（Linux 推荐启用 KVM）；分发时用便携版 |
+| QEMU | 10.x | Windows 分发用便携版；Linux / macOS 用系统包管理器安装（Linux 推荐启用 KVM） |
 | Python | 3.9+ | 只有 `scripts/build-pwn-image.py` 用 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包，没有构建步骤。
@@ -17,14 +17,21 @@
 ## 1. 编 runtime
 
 ```bash
+# Windows 分发版（脚本固定 GOOS=windows GOARCH=amd64 CGO_ENABLED=0，可在任意宿主交叉编译）：
 python scripts/build.py runtime      # → out/stage/runtime_windows_amd64.exe
 # 等价手写：
-# cd runtime && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath \
+# cd runtime && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -trimpath \
 #   -o ../out/stage/runtime_windows_amd64.exe ./cmd/runtime
 
-# Linux（按本机架构直接编，复用仓库内预编译的 guest_agent_*.zst）：
-cd runtime && go build -ldflags="-s -w" -trimpath -o runtime_linux_amd64 ./cmd/runtime
+# Linux / macOS 本机版（按本机 GOOS/GOARCH 命名，复用仓库内预编译的 guest_agent_*.zst）：
+cd runtime && CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath \
+  -o "runtime_$(go env GOOS)_$(go env GOARCH)" ./cmd/runtime
 ```
+
+Linux 下 `runtime` 用 `CGO_ENABLED=0` 编为纯静态二进制，不绑定编译机的 glibc 版本（`app` 因 WebKitGTK 仍需 cgo）。
+产物命名统一为 `runtime_<goos>_<arch>`（Windows 带 `.exe`）：在仓库里运行 `app/build/bin/pwnbox` 时会向上找到
+`runtime/runtime_linux_<arch>`；若把 `pwnbox` 拷到仓库外运行，必须把同平台的 `runtime_<goos>_<arch>` 放到
+`pwnbox` 同级目录（完整查找顺序见 `app/README.md`）。
 
 `embed/guest_agent_linux_{amd64,arm64}.zst` 是预编译的虚拟机内代理，已经提交在仓库里，
 不需要重新编译。只有改动 `guest-agent/` 时才需要重做：
@@ -52,16 +59,18 @@ cd app && go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main
 ```
 
 版本号**必须**从命令行注入 `-ldflags "-X main.appVersion=<ver>"`。源码里的默认值是
-`0.1.0-dev`，带 `-dev` 后缀的构建会被更新检查判定为开发版，不要用它发版。
+`0.1.2-dev`，带 `-dev` 后缀的构建会被更新检查判定为开发版，不要用它发版。
 
 `-s` 跳过前端构建（前端没有构建流程）。**Windows / 无标签 `go build` 必须用 `wails build` 或显式传 `-tags "desktop,production"`**，
 否则直接 `go build` 出来的二进制启动会弹
 `Wails applications will not build without the correct build tags`。
 
-wails 产物在 `app/build/bin/pwnbox.exe`，脚本会复制到 `out/stage/` 并删掉源码树里的旧副本。
-Linux 下产物为 `app/build/bin/pwnbox`（暂不提供 Linux 离线安装器与提权自更新）；
-Linux 首启向导会自动识别本机 `runtime` 与系统 QEMU，可直接在线下载跨平台的启动内核与工具链镜像。
-macOS 为 `.app`（runtime 与主程序一起签名，更新走整包替换），细节见 docs/build-macos.md。
+`scripts/build.py app` 仅面向 Windows：wails 产物在 `app/build/bin/pwnbox.exe`，脚本会复制到 `out/stage/` 并删掉源码树里的旧副本。
+Linux 下产物为 `app/build/bin/pwnbox`（暂不提供 Linux 离线安装器与提权自更新）：
+首启向导会检测 `pwnbox` 同目录（或仓库 `runtime/` 下）的 `runtime_linux_<arch>` 与系统 QEMU；
+Release 里的 `pwnbox-runtime-*-win64.zip` 与 `pwnbox-qemu-*-win64.zip` 是 Windows 专用，Linux 无法在线下载这两项，
+需先按上文编好 runtime 并用包管理器安装 QEMU，内核与工具链镜像仍可在向导 / 组件页在线下载或离线导入。
+macOS 为 `.app`（runtime 内置于 `Contents/MacOS/` 并与主程序一起签名，更新需替换整个 `.app`），细节见 docs/build-macos.md。
 
 ## 3. 构建 initramfs
 

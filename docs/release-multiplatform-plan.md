@@ -69,7 +69,7 @@ patch     pwnbox-<from>-to-<to>-win64.bsdiff           ← 只有 windows 有
 3. PR #6 rebase：**只保留** `proxy_darwin.go`、`uninstall_darwin.go`、`update_darwin.go`、`.app` 路径逻辑、`build-macos.sh`、`docs/build-macos.md`；丢掉 `platform.go`（switch GOOS 版本）、`procwait_common.go`（与 #5 重复）、`exe_suffix_*.go`（并入 platform_*）。
 4. 新增 `procwait_linux.go` / `proxy_linux.go` / `uninstall_linux.go` / `update_linux.go` —— 不允许只靠 `!windows` 兜底当实现。
 5. `wails.json` 的 `outputfilename` 改成 `pwnbox`（#6 的做法），Windows 侧靠 `-o pwnbox.exe` 显式覆盖，不受影响。
-6. 修文档里的 Go 版本：`app/go.mod` 是 **1.26.0**、`runtime/go.mod` 是 **1.25.6**，两份 PR 的文档都写 1.25+。
+6. 文档需区分模块语言基线与构建工具链：app、runtime、guest-agent 三个模块的语言基线均为 **1.26.0**，发布统一使用 `toolchain go1.27.5`。
 
 ### 2.3 明确不要的做法
 
@@ -257,7 +257,7 @@ ad-hoc 签名比完全未签名好：至少不会报「已损坏」，只报「�
 |---|---|
 | 目标机缺 `libwebkit2gtk-4.1-0` | doctor 检查 + Release 写明 `sudo apt install libwebkit2gtk-4.1-0` |
 | 编译机 webkit 版本新于目标机 → 符号缺失 | 固定容器镜像 tag；doctor 检查 webkit 版本并提示 `apt upgrade` |
-| 22.04 容器内 Go 1.26 不可用 | `setup-go` 下载官方 toolchain，不走 apt |
+| 22.04 容器内 Go 版本过旧 | `setup-go` 下载官方 1.27.5 toolchain，不走 apt |
 
 ### 6.3 包形态
 

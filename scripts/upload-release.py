@@ -188,7 +188,7 @@ def main():
     notes = (
         "程序本体与运行环境解耦，改界面只需约 0.8 MB 的差分补丁。\n\n"
         "- 只下主程序：`pwnbox.exe`（13 MB），首启在向导里按需下载组件\n"
-        "- 全量安装器：`pwnbox-full-setup-0.1.1-win64.exe`（152 MB）\n"
+        f"- 全量安装器：`pwnbox-full-setup-{args.version}-win64.exe`（152 MB）\n"
         "- 组件：运行时 / QEMU / 内核 / 镜像，各自独立版本，可单独更新\n\n"
         "更新走 `manifest.json`（schema 3），资产名不要改。"
     )

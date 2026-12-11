@@ -10,12 +10,12 @@
     ├── components/  组件包 + manifest.json（发布清单）
     ├── bundle/      学员整包 / 离线包（本地分发，不上传 Release）
     ├── release/     仅待上传的资产 + SHA256SUMS.txt
-    └── state/       缓存与中间件：.release-state.json、artifacts.json、installer/
+    └── state/       缓存与中间件：.release-state.json、artifacts.json、payload-<ver>.zip
 
 约定：
   - 除工具链镜像（545MB，只登记不复制）外，上传物只在 release/ 里；
   - stage 是 make-release 的输入，release 是它的输出，二者不共用目录；
-  - state/installer 是单文件安装器的中间件，make-installer 成功后默认删除。
+  - state/payload-<ver>.zip 是单文件安装器的中间件，make-installer 成功后默认删除。
 """
 
 import os
