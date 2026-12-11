@@ -203,20 +203,42 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $assets = python scripts/list-release-assets.py --version $env:VERSION
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $assetArgs = $assets | Where-Object { $_ -and (Test-Path $_) }
-          if (-not $assetArgs) { throw "没有找到任何可上传的资产，检查 dist/ 是否生成完整" }
+          # 每条 gh 命令都显式带 --repo，避免远端是 ssh 形式时 gh 猜仓库失败；
+          # 失败时把 gh 的 stderr 写进 ::error:: 注解（公开 API 可读，不必登录看日志）。
+          function Invoke-Gh([string[]]$Args, [string]$Label) {
+            $out = & gh @Args 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              $tail = (($out | Select-Object -Last 8) -join " || ")
+              Write-Host "::error::$Label 失败（exit $code）：$tail"
+              exit $code
+            }
+            return $out
+          }
+
+          gh --version | Select-Object -First 1 | Write-Host
+          Write-Host "TAG=[$env:TAG] VERSION=[$env:VERSION] REPO=[$env:GH_REPO]"
+          if (-not $env:TAG) { Write-Host "::error::TAG 为空，无法发布"; exit 1 }
+
+          $assets = & python scripts/list-release-assets.py --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::list-release-assets.py 失败"; exit 1 }
+          $assetArgs = @($assets | Where-Object { $_ -and (Test-Path $_) })
+          Write-Host "待上传资产："
+          $assetArgs | ForEach-Object { Write-Host ("  " + $_) }
+          if ($assetArgs.Count -eq 0) { Write-Host "::error::没有找到任何可上传的资产"; exit 1 }
 
           $exists = $true
-          gh release view $env:TAG *> $null
+          $view = & gh release view $env:TAG --repo $env:GH_REPO 2>&1
           if ($LASTEXITCODE -ne 0) { $exists = $false }
 
           if (-not $exists) {
-            gh release create $env:TAG --title $env:TAG --generate-notes @assetArgs
+            Invoke-Gh (@("release", "create", $env:TAG, "--repo", $env:GH_REPO,
+                "--title", $env:TAG, "--generate-notes") + $assetArgs) "gh release create"
           } else {
-            gh release upload $env:TAG --clobber @assetArgs
+            Invoke-Gh (@("release", "upload", $env:TAG, "--repo", $env:GH_REPO, "--clobber") + $assetArgs) "gh release upload"
           }
