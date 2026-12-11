@@ -2571,7 +2571,9 @@ function wizShow(step) {
 // 数据目录只有一个规则：跟着安装位置走（<安装位置>\helloctf），用户只选一次。
 // 已有配置/历史目录就沿用（老用户重装不能悄悄换地方），否则才用派生值。
 function derivedDataDir(installDir) {
-  return installDir ? installDir + '\\helloctf' : '';
+  if (!installDir) return '';
+  const sep = installDir.includes('\\') ? '\\' : '/';
+  return installDir.replace(/[\\/]+$/, '') + sep + 'helloctf';
 }
 
 async function openWizard(st) {

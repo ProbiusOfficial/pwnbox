@@ -585,7 +585,7 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 	if err != nil {
 		return err
 	}
-	destExe := filepath.Join(installDir, "pwnbox.exe")
+	destExe := filepath.Join(installDir, appExeName())
 	if !samePath(exe, destExe) {
 		if err := copyFile(exe, destExe, 0o755); err != nil {
 			return fmt.Errorf("复制主程序到安装目录失败: %w", err)
@@ -796,10 +796,10 @@ func (a *App) ImportBundle(path string) (string, error) {
 	var notes []string
 
 	// 运行时不属于数据目录，包里放在根上，得挪到安装目录才认
-	rtSrc := filepath.Join(dataRoot, "runtime_windows_amd64.exe")
+	rtSrc := filepath.Join(dataRoot, runtimeFileName())
 	if _, err := os.Stat(rtSrc); err == nil {
 		a.emitComp("bundle", "install", 70, "安放运行时")
-		if err := moveFile(rtSrc, filepath.Join(installRoot, "runtime_windows_amd64.exe")); err != nil {
+		if err := moveFile(rtSrc, filepath.Join(installRoot, runtimeFileName())); err != nil {
 			notes = append(notes, "运行时没能落到安装目录："+err.Error())
 		}
 	}

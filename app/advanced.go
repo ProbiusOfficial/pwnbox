@@ -48,7 +48,7 @@ func (a *App) AdvancedSettings() AdvancedSettingsView {
 		DataDir:         currentDataDir(),
 	}
 	if exe != "" {
-		v.InstallDir = filepath.Dir(exe)
+		v.InstallDir = defaultInstallDir()
 	}
 	if v.EffectiveProxy == "" {
 		v.EffectiveProxy = "127.0.0.1"
@@ -227,13 +227,13 @@ func qemuExecutableDir(exe string) string {
 }
 
 func qemuExecutableDirIn(dir string) string {
-	names := []string{"qemu-system-x86_64.exe", "qemu-system-aarch64.exe"}
+	names := []string{"qemu-system-x86_64" + exeSuffix(), "qemu-system-aarch64" + exeSuffix()}
 	for _, name := range names {
 		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
 			return dir
 		}
 	}
-	if matches, _ := filepath.Glob(filepath.Join(dir, "qemu-system-*.exe")); len(matches) > 0 {
+	if matches, _ := filepath.Glob(filepath.Join(dir, "qemu-system-*"+exeSuffix())); len(matches) > 0 {
 		return dir
 	}
 	return ""

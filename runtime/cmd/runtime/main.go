@@ -510,7 +510,7 @@ var networkIPAMLocks keyedmutex.Mutex[string]
 
 // ensureVMRunning 确保 VM 运行；同一 VM 的并发 ensure 只启动一次（per-VM 锁 + 双重检查）。
 // 调用方不得持有 daemonServer.mu（autoStartVM 跨架构可达数分钟）。
-func ensureVMRunning(ctx context.Context, name string) error {
+func ensureVMRunning(ctx context.Context, name, arch string) error {
 	daemon := getDaemon()
 	if daemon.IsRunning(name) {
 		return nil
@@ -520,7 +520,7 @@ func ensureVMRunning(ctx context.Context, name string) error {
 	if daemon.IsRunning(name) {
 		return nil
 	}
-	if err := autoStartVM(ctx, name); err != nil && !daemon.IsRunning(name) {
+	if err := autoStartVM(ctx, name, arch); err != nil && !daemon.IsRunning(name) {
 		return fmt.Errorf("auto-start VM failed: %w", err)
 	}
 	return nil
@@ -534,7 +534,7 @@ func resolveVMState(ctx context.Context, vmName string) (*vmlib.VMState, error) 
 
 	if !daemon.IsRunning(vmName) {
 		fmt.Fprintf(os.Stderr, "VM %s not running, starting...\n", vmName)
-		if err := ensureVMRunning(ctx, vmName); err != nil {
+		if err := ensureVMRunning(ctx, vmName, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -928,7 +928,7 @@ func parseMemoryWithMultiplier(original, value string, multiplier int64) (int64,
 }
 
 // autoStartVM 自动启动 VM
-func autoStartVM(ctx context.Context, name string) error {
+func autoStartVM(ctx context.Context, name, arch string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -939,7 +939,18 @@ func autoStartVM(ctx context.Context, name string) error {
 		vmDef.Port = nextAvailableAgentPort(cfg)
 	}
 
-	// 从 VM 名称推断架构（如 default-amd64 → amd64）
+	// 架构优先级：调用方显式指定 > 配置里记住的 > VM 名后缀 > 宿主架构。
+	// 显式指定的要落盘：跨架构宿主（Apple Silicon 跑 amd64 镜像）下，
+	// 后续 resolveVMState 之类只拿得到名字，没有这条记录就会退回宿主架构，
+	// 表现为「第一次能起、重启后报 kernel not found for arch arm64」。
+	arch = normalizeRuntimeArch(arch)
+	if arch != "" && arch != "auto" && vmDef.Arch == "" {
+		vmDef.Arch = arch
+		cfg.VMs[name] = vmDef
+		if saveErr := config.Save(cfg); saveErr != nil {
+			fmt.Fprintf(os.Stderr, "persist VM arch failed: %v\n", saveErr)
+		}
+	}
 	if vmDef.Arch == "" {
 		if strings.HasSuffix(name, "-amd64") {
 			vmDef.Arch = "amd64"

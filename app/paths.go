@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -514,6 +515,16 @@ func qemuSearchDirs(exe string) []string {
 		dir := filepath.Dir(exe)
 		add(filepath.Join(dir, "qemu", "bin"))
 		add(filepath.Join(dir, "qemu"))
+	}
+	// 系统安装的 QEMU（macOS 最常见的是 Homebrew / MacPorts）
+	switch runtime.GOOS {
+	case "darwin":
+		add("/opt/homebrew/bin")
+		add("/usr/local/bin")
+		add("/opt/local/bin")
+	case "linux":
+		add("/usr/local/bin")
+		add("/usr/bin")
 	}
 	add(filepath.Join(os.Getenv("ProgramFiles"), "qemu"))
 	add(filepath.Join(os.Getenv("ProgramFiles(x86)"), "qemu"))

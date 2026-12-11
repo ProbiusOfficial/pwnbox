@@ -19,8 +19,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	goruntime "runtime"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -220,7 +221,7 @@ func (a *App) releaseSandbox() {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "vm", "stop", vmName)
 	cmd.Env = BuildRuntimeEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	cmd.SysProcAttr = procAttrs(true)
 	_, _ = cmd.CombinedOutput()
 }
 func (a *App) shutdown(ctx context.Context) {
@@ -1236,7 +1237,7 @@ func (a *App) OpenRawLog() error {
 		return err
 	}
 	_ = f.Close()
-	return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path).Start()
+	return openPathWithDefaultApp(path)
 }
 
 func (a *App) stopRawServer() {
@@ -1379,7 +1380,7 @@ func startDaemonProcessAt(addr string) error {
 	}
 	cmd := exec.Command(path, "daemon", "start")
 	cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr})
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	cmd.SysProcAttr = procAttrs(true)
 	// daemon start 自身会 daemonize 并立即返回 0，因此这里可以安全等待其结束以拿到失败原因。
 	out, err := cmd.CombinedOutput()
 	if err != nil && !strings.Contains(string(out), "already running") {
@@ -1404,15 +1405,15 @@ func runtimePath() (string, error) {
 	}
 	dir := filepath.Dir(exe)
 	// 同级（分发包形态）优先，其次向上逐层找 runtime/ 目录（开发时 app/build/bin 深三层）。
-	candidates := []string{filepath.Join(dir, "runtime_windows_amd64.exe")}
+	candidates := []string{filepath.Join(dir, runtimeFileName())}
 	for up := 1; up <= 4; up++ {
 		prefix := dir
 		for i := 0; i < up; i++ {
 			prefix = filepath.Join(prefix, "..")
 		}
 		candidates = append(candidates,
-			filepath.Join(prefix, "runtime", "runtime_windows_amd64.exe"),
-			filepath.Join(prefix, "runtime_windows_amd64.exe"),
+			filepath.Join(prefix, "runtime", runtimeFileName()),
+			filepath.Join(prefix, runtimeFileName()),
 		)
 	}
 	for _, p := range candidates {
@@ -1450,9 +1451,18 @@ func derivedDataDir(installDir string) string {
 	return filepath.Join(filepath.Clean(installDir), dataDirName)
 }
 
-// PortableDataDir 返回 exe 同目录下的默认数据目录（全新安装时使用）。
+// PortableDataDir 返回默认数据目录（全新安装时使用）。
+//
+// Windows/绿色版：exe 同目录下的 helloctf，拷走即用。
+// macOS 的应用包内不能写（会破坏签名，也不随应用更新保留），
+// 所以 .app 形态固定落到 ~/Library/Application Support/pwnbox/helloctf。
 func PortableDataDir() string {
 	if exe, err := os.Executable(); err == nil {
+		if goruntime.GOOS == "darwin" && strings.Contains(filepath.ToSlash(exe), ".app/Contents/MacOS/") {
+			if home, herr := os.UserHomeDir(); herr == nil {
+				return filepath.Join(home, "Library", "Application Support", "pwnbox", dataDirName)
+			}
+		}
 		return derivedDataDir(filepath.Dir(exe))
 	}
 	return filepath.Join(os.TempDir(), "pwnbox-data")
@@ -1543,7 +1553,7 @@ func (a *App) EnvStatus() EnvStatus {
 	st := EnvStatus{DataDir: currentDataDir()}
 	exe, _ := os.Executable()
 	if exe != "" {
-		st.InstallDir = filepath.Dir(exe)
+		st.InstallDir = defaultInstallDir()
 		st.PayloadDir = filepath.Dir(exe)
 	}
 
@@ -1712,13 +1722,13 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if len(setupAssets) == 0 {
 		return fmt.Errorf("安装包里缺少启动资产（assets 目录下没有 initramfs/vmlinuz）")
 	}
-	runtimeSrc := filepath.Join(srcDir, "runtime_windows_amd64.exe")
-	runtimeDst := filepath.Join(installDir, "runtime_windows_amd64.exe")
+	runtimeSrc := filepath.Join(srcDir, runtimeFileName())
+	runtimeDst := filepath.Join(installDir, runtimeFileName())
 	copyRuntime := !samePath(runtimeSrc, runtimeDst)
 	qemuSrc := filepath.Join(srcDir, "qemu")
 	qemuDst := filepath.Join(installDir, "qemu")
 	copyQemu := !samePath(qemuSrc, qemuDst)
-	destExe := filepath.Join(installDir, "pwnbox.exe")
+	destExe := filepath.Join(installDir, appExeName())
 	needRestart := !samePath(exe, destExe)
 	total := int64(0)
 	if copyRuntime {
@@ -1813,7 +1823,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	emit("daemon", total)
 
 	// 8) 启动 daemon 并等它就绪
-	rt := filepath.Join(installDir, "runtime_windows_amd64.exe")
+	rt := filepath.Join(installDir, runtimeFileName())
 	if _, err := os.Stat(rt); err != nil {
 		rt, _ = runtimePath()
 	}
@@ -1850,7 +1860,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		}
 		cmd := exec.Command(rt, "daemon", "start")
 		cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr, "PWNBOX_HOME": dataDir})
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		cmd.SysProcAttr = procAttrs(true)
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil && !strings.Contains(string(out), "already running") {
 			return fmt.Errorf("本地服务启动失败（端口 %s 可能被占用）：%v %s", addr, runErr, strings.TrimSpace(string(out)))
@@ -1871,9 +1881,9 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	emit("done", total)
 
 	if needRestart {
-		next := exec.Command(filepath.Join(installDir, "pwnbox.exe"))
+		next := exec.Command(filepath.Join(installDir, appExeName()))
 		next.Dir = installDir
-		next.SysProcAttr = &syscall.SysProcAttr{HideWindow: false, CreationFlags: 0x00000008}
+		next.SysProcAttr = procAttrs(false)
 		if err := next.Start(); err != nil {
 			return fmt.Errorf("安装完成，但从新位置启动失败: %w", err)
 		}
@@ -1929,7 +1939,7 @@ func (a *App) OpenDataDir() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return exec.Command("explorer.exe", dir).Start()
+	return openInFileManager(dir)
 }
 
 // SetDataDir 持久化新的数据目录；迁移时把镜像/内核/QEMU 一并搬过去，避免重建后无镜像可用。

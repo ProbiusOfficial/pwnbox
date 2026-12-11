@@ -2731,7 +2731,7 @@ func (s *daemonServer) handleVMEnsure(w http.ResponseWriter, r *http.Request) {
 		name = defaultVMNameForArch(arch)
 	}
 
-	if err := ensureVMRunning(r.Context(), name); err != nil {
+	if err := ensureVMRunning(r.Context(), name, arch); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

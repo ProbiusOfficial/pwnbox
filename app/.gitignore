@@ -1,5 +1,6 @@
 # Local Go build output
 /pwnbox.exe
+/pwnbox
 
 # Wails bin directory
 build/bin
