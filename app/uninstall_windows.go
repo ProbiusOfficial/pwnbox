@@ -33,14 +33,6 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// appVersion 显示在"应用和功能"里的版本号，也是增量更新比对版本的基准。
-// 发版时由构建命令注入，别在这里改：
-//
-//	wails build -ldflags "-X main.appVersion=0.1.2"
-//
-// 源码里保留 -dev 后缀，避免把本地开发版误认成正式版（更新检查会因此判定"已是最新"）。
-var appVersion = "0.1.2-dev"
-
 const uninstallRegKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox`
 
 const (
@@ -216,24 +208,7 @@ func refreshRegistrationIfInstalled() {
 	syncInstallRegistration(cur, data)
 }
 
-// ---------- 卸载计划（给界面看） ----------
-
-// UninstallPlan 是卸载面板的数据：要删哪两个目录、数据目录是从哪来的。
-type UninstallPlan struct {
-	InstallDir string `json:"installDir"`
-	DataDir    string `json:"dataDir"`
-	Source     string `json:"source"`
-	Verified   bool   `json:"verified"`
-	// Trusted 表示「这个路径可以删」：要么有归属标记，要么就是注册表里那条我们自己写的记录。
-	// 面板据此决定显示 ✓ 还是 ⚠（Verified 只反映标记文件）。
-	Trusted bool `json:"trusted"`
-	// Portable 为 true 表示没有注册表记录（便携运行或从未安装过），
-	// 数据目录只能由用户指定。
-	Portable bool `json:"portable"`
-	// DataInsideInstall 提醒「数据目录在安装目录里面」——
-	// 这种情况下「只删程序、保留数据」其实保不住数据。
-	DataInsideInstall bool `json:"dataInsideInstall"`
-}
+// ---------- 卸载计划（结构定义见 uninstall.go） ----------
 
 // looksLikePwnboxData 判断目录是否确实是 pwnbox 的数据目录。
 // 两个证据任选其一：归属标记、initramfs 目录。删目录前的最后一道闸。
@@ -360,9 +335,6 @@ func (a *App) RunUninstaller(dataDir string) error {
 	}()
 	return nil
 }
-
-// AppVersion 供设置页显示，与卸载项里的版本号同源。
-func (a *App) AppVersion() string { return appVersion }
 
 // ---------- 命令行入口 ----------
 //

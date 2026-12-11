@@ -12,6 +12,16 @@ import (
 //go:embed all:frontend/src
 var assets embed.FS
 
+// appVersion 也是增量更新比对版本的基准；发版时由构建命令注入：
+//
+//	wails build -ldflags "-X main.appVersion=0.1.2"
+//
+// 源码里保留 -dev 后缀，避免把本地开发版误认成正式版（更新检查会因此判定"已是最新"）。
+var appVersion = "0.1.2-dev"
+
+// AppVersion 供设置页显示，与卸载项里的版本号同源。
+func (a *App) AppVersion() string { return appVersion }
+
 func main() {
 	// 提权更新助手：由不可写安装目录下的自更新唤起，等旧进程退出后替换 exe 并重启。
 	// 必须在 Wails 初始化之前处理，否则会先弹窗、再抢单实例。
