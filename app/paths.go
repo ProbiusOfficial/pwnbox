@@ -48,6 +48,9 @@ type appSettings struct {
 // portableSettingsPath 是「便携模式」的配置文件：跟 exe 同目录，U 盘拷走即生效。
 func portableSettingsPath() string {
 	if exe, err := os.Executable(); err == nil {
+		if appBundlePath() != "" {
+			return ""
+		}
 		return filepath.Join(filepath.Dir(exe), "pwnbox-settings.json")
 	}
 	return ""
@@ -166,23 +169,47 @@ func saveSettings(s appSettings) error {
 	return firstErr
 }
 
-// saveSettingsIn 把配置写到指定目录（安装向导用）。
-// 只认目标安装目录 —— 绝不再往「当前正在运行的 exe 所在目录」写，
-// 那正是从 Downloads 运行时污染下载目录的原因。
+// saveSettingsIn 把配置写到指定安装目录，并镜像到用户配置目录。
+// 当前进程仍从旧位置运行，只有用户配置会立即进入 settingsCandidates；目标目录的
+// 便携配置则保证重启到新位置后仍能读取。绝不写当前 Downloads 目录。
 func saveSettingsIn(dir string, s appSettings) error {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return fmt.Errorf("安装目录为空")
 	}
+	if appBundlePath() != "" {
+		if p := userSettingsPath(); p != "" {
+			return writeSettingsFile(p, s)
+		}
+	}
+	wrotePortable := false
 	if dirWritable(dir) {
 		if err := writeSettingsFile(filepath.Join(dir, "pwnbox-settings.json"), s); err == nil {
-			return nil
+			wrotePortable = true
 		}
 	}
 	if p := userSettingsPath(); p != "" {
-		return writeSettingsFile(p, s)
+		if err := writeSettingsFile(p, s); err == nil {
+			return nil
+		} else if !wrotePortable {
+			return err
+		}
+	}
+	if wrotePortable {
+		return nil
 	}
 	return fmt.Errorf("安装目录与用户配置目录都不可写：%s", dir)
+}
+
+func configuredInstallDir() string {
+	// macOS runtime 必须留在 .app/Contents/MacOS 才能随 bundle 一起签名；
+	// 其他平台在线安装时优先使用向导已经保存的目标目录。
+	if appBundlePath() == "" {
+		if dir := strings.TrimSpace(loadSettings().InstallDir); dir != "" {
+			return filepath.Clean(dir)
+		}
+	}
+	return installDir()
 }
 
 func writeSettingsFile(path string, s appSettings) error {
@@ -385,7 +412,11 @@ func kernelTagIn(dataDir string) string {
 // 文件名按 kernels/current 动态拼，并在版本号变更时按通配兜底：
 // 之前写死 initramfs-6.12-lts-amd64.img，内核一升级自检就永远飘红。
 func assetProblem(dataDir string) string {
-	initrd, kernel := initramfsPathIn(dataDir), kernelPathIn(dataDir)
+	return assetProblemForArch(dataDir, "")
+}
+
+func assetProblemForArch(dataDir, arch string) string {
+	initrd, kernel := initramfsPathInForArch(dataDir, arch), kernelPathInForArch(dataDir, arch)
 	if initrd == "" {
 		return "缺少 initramfs"
 	}
@@ -396,27 +427,47 @@ func assetProblem(dataDir string) string {
 }
 
 func initramfsPathIn(dataDir string) string {
+	return initramfsPathInForArch(dataDir, "")
+}
+
+func initramfsPathInForArch(dataDir, arch string) string {
 	tag := kernelTagIn(dataDir)
 	dir := filepath.Join(dataDir, "initramfs")
 	if tag != "" {
-		for _, arch := range []string{"amd64", "arm64"} {
-			p := filepath.Join(dir, "initramfs-"+tag+"-"+arch+".img")
+		arches := []string{"amd64", "arm64"}
+		if arch != "" {
+			arches = []string{arch}
+		}
+		for _, candidateArch := range arches {
+			p := filepath.Join(dir, "initramfs-"+tag+"-"+candidateArch+".img")
 			if st, err := os.Stat(p); err == nil && !st.IsDir() {
 				return p
 			}
 		}
 	}
 	if matches, _ := filepath.Glob(filepath.Join(dir, "*.img")); len(matches) > 0 {
-		return matches[0]
+		for _, match := range matches {
+			if arch == "" || strings.HasSuffix(filepath.Base(match), "-"+arch+".img") {
+				return match
+			}
+		}
 	}
 	return ""
 }
 
 func kernelPathIn(dataDir string) string {
+	return kernelPathInForArch(dataDir, "")
+}
+
+func kernelPathInForArch(dataDir, arch string) string {
 	tag := kernelTagIn(dataDir)
 	dir := filepath.Join(dataDir, "kernels")
 	if tag != "" {
-		for _, name := range []string{"vmlinuz-" + tag, "vmlinuz-" + tag + "-amd64", "vmlinuz-" + tag + "-arm64"} {
+		names := []string{"vmlinuz-" + tag, "vmlinuz-" + tag + "-amd64", "vmlinuz-" + tag + "-arm64"}
+		if arch != "" {
+			names = []string{"vmlinuz-" + tag + "-" + arch}
+		}
+		for _, name := range names {
 			p := filepath.Join(dir, name)
 			if st, err := os.Stat(p); err == nil && !st.IsDir() {
 				return p
@@ -424,9 +475,12 @@ func kernelPathIn(dataDir string) string {
 		}
 	}
 	if matches, _ := filepath.Glob(filepath.Join(dir, "vmlinuz-*")); len(matches) > 0 {
-		for _, m := range matches {
-			if !strings.HasSuffix(m, ".info") {
-				return m
+		for _, match := range matches {
+			if strings.HasSuffix(match, ".info") {
+				continue
+			}
+			if arch == "" || strings.HasSuffix(filepath.Base(match), "-"+arch) {
+				return match
 			}
 		}
 	}
@@ -514,12 +568,13 @@ func qemuSearchDirs(exe string) []string {
 	add(os.Getenv("PWNBOX_QEMU_DIR"))
 	add(s.QemuDir)
 	home := currentDataDir()
-	add(filepath.Join(home, "qemu", "bin"))
-	add(filepath.Join(home, "qemu"))
+	for _, dir := range bundledQEMUDirs(home) {
+		add(dir)
+	}
 	if exe != "" {
-		dir := filepath.Dir(exe)
-		add(filepath.Join(dir, "qemu", "bin"))
-		add(filepath.Join(dir, "qemu"))
+		for _, dir := range bundledQEMUDirs(filepath.Dir(exe)) {
+			add(dir)
+		}
 	}
 	for _, d := range systemQEMUDirs() {
 		add(d)
@@ -531,7 +586,7 @@ func findQEMUBinary(exe string) string {
 	qemuName := qemuBinaryName()
 	for _, dir := range qemuSearchDirs(exe) {
 		p := filepath.Join(dir, qemuName)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		if isExecutableFile(p) {
 			return p
 		}
 	}
@@ -550,13 +605,13 @@ func validateSetupPaths(installDir, dataDir string) error {
 			continue
 		}
 		if strings.ContainsAny(p, ",\"") {
-			return fmt.Errorf("路径里不能包含英文逗号或双引号（QEMU 参数解析会失败）：%s\n请换一个目录，例如 D:\\pwnbox", p)
+			return fmt.Errorf("路径里不能包含英文逗号或双引号（QEMU 参数解析会失败）：%s\n请换一个目录，例如 %s", p, setupPathExample())
 		}
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			return fmt.Errorf("无法创建目录 %s：%w", p, err)
 		}
 		if !dirWritable(p) {
-			return fmt.Errorf("目录不可写：%s\n如果装在 Program Files 等受保护位置，请用管理员身份运行，或改到用户目录下（例如 D:\\pwnbox）", p)
+			return fmt.Errorf("目录不可写：%s\n如果装在受保护位置，请用管理员身份运行，或改到用户目录下（例如 %s）", p, setupPathExample())
 		}
 	}
 	if free, total := diskSpace(dataDir); total > 0 {

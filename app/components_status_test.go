@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -13,6 +14,9 @@ import (
 // 用真实发布清单验证状态判定：空目录下四个组件都该是 missing；
 // 把文件按清单大小放好后应转为 ok。顺带验证 schema 3 能被解析。
 func TestComponentsStatusAgainstRealManifest(t *testing.T) {
+	if goruntime.GOOS != "windows" {
+		t.Skip("当前发布清单仍是 Windows 文件清单")
+	}
 	raw, err := os.ReadFile("../dist/components/manifest.json")
 	if err != nil {
 		t.Skip("尚未生成发布清单")
@@ -86,13 +90,13 @@ func TestComponentsStatusToleratesOtherBuild(t *testing.T) {
 			Asset: "pwnbox-runtime-1.0.0-win64.zip", Size: 100,
 			Kind: "zip", Target: "install",
 			Files: []ManifestFile{{
-				Path: "runtime_windows_amd64.exe",
+				Path: runtimeFileName(),
 				Size: int64(len(official)), Sha256: sumOf(official),
 			}},
 		}},
 	}
 	installRoot, _ := setupImportEnv(t, manifest)
-	p := filepath.Join(installRoot, "runtime_windows_amd64.exe")
+	p := filepath.Join(installRoot, runtimeFileName())
 	if err := os.WriteFile(p, other, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +127,7 @@ func TestComponentsStatusMissingWhenAbsent(t *testing.T) {
 		Schema: 3,
 		Components: []ManifestComponent{{
 			ID: "runtime", Version: "1.0.0", Kind: "zip", Target: "install",
-			Files: []ManifestFile{{Path: "runtime_windows_amd64.exe", Size: 5, Sha256: sumOf([]byte("abcde"))}},
+			Files: []ManifestFile{{Path: runtimeFileName(), Size: 5, Sha256: sumOf([]byte("abcde"))}},
 		}},
 	}
 	installRoot, _ := setupImportEnv(t, manifest)
@@ -133,7 +137,7 @@ func TestComponentsStatusMissingWhenAbsent(t *testing.T) {
 	if len(st) != 1 || st[0].State != "missing" {
 		t.Fatalf("文件不存在应当 missing，实际 %+v", st)
 	}
-	if !strings.Contains(st[0].Detail, "缺少") {
+	if !strings.Contains(st[0].Detail, runtimeFileName()) {
 		t.Errorf("应当说明缺哪个文件，实际：%q", st[0].Detail)
 	}
 }

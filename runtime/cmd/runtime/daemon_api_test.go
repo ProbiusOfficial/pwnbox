@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,17 +17,22 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	agentv1 "pwnbox/runtime/api/agent/v1"
 	gbconfig "pwnbox/runtime/pkg/config"
 	"pwnbox/runtime/pkg/container"
 	"pwnbox/runtime/pkg/portutil"
 	vmlib "pwnbox/runtime/pkg/vm"
-	"google.golang.org/grpc"
+	"pwnbox/runtime/pkg/vm/kernel"
 )
 
 func startTestDaemonHTTP(t *testing.T, store *container.StateStore) (*http.Server, string) {
 	t.Helper()
-	sockDir, err := os.MkdirTemp("/tmp", "pwnbox-sock-*")
+	tempRoot := os.TempDir()
+	if runtime.GOOS != "windows" {
+		tempRoot = "/tmp" // 保持 Unix socket 路径短于 darwin 的 104 字节限制
+	}
+	sockDir, err := os.MkdirTemp(tempRoot, "pwnbox-sock-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +74,7 @@ func TestDaemonHTTPUnixSocketHealth(t *testing.T) {
 	}
 	if st, err := os.Stat(sock); err != nil {
 		t.Fatal(err)
-	} else if st.Mode().Perm()&0077 != 0 {
+	} else if runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 {
 		t.Fatalf("socket permissions = %o, want no group/other permissions", st.Mode().Perm())
 	}
 
@@ -177,20 +183,36 @@ func TestRecoverStaleGameboxDaemonPID_KillsChildProcess(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Skip("blocking helper:", err)
 	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	waited := false
 	t.Cleanup(func() {
-		if cmd.ProcessState == nil {
+		if !waited {
 			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
+			<-done
 		}
 	})
 	if err := os.WriteFile(daemonPIDPath(), []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if !daemonPIDFileMatches(cmd.Process.Pid, daemonPIDPath()) {
+		name, started, identityOK := processIdentity(cmd.Process.Pid)
+		info, _ := os.Stat(daemonPIDPath())
+		exe, _ := os.Executable()
+		var mtime any = "<missing>"
+		if info != nil {
+			mtime = info.ModTime()
+		}
+		t.Fatalf("test daemon PID should match: name=%q exe=%q start=%s identityOK=%v pidMtime=%v", name, exe, started, identityOK, mtime)
+	}
 	if err := recoverStaleGameboxDaemonPID(cmd.Process.Pid); err != nil {
 		t.Fatalf("recoverStaleGameboxDaemonPID: %v", err)
 	}
-	if _, err := cmd.Process.Wait(); err != nil {
-		t.Fatalf("child wait: %v", err)
+	select {
+	case <-done:
+		waited = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("recoverStaleGameboxDaemonPID did not kill matching child")
 	}
 }
 
@@ -208,12 +230,6 @@ func TestRecoverStaleGameboxDaemonPID_RefusesReusedPID(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Skip("blocking helper:", err)
 	}
-	t.Cleanup(func() {
-		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-		}
-	})
 	if daemonPIDFileMatches(cmd.Process.Pid, daemonPIDPath()) {
 		t.Fatal("daemonPIDFileMatches = true for non-pwnbox process")
 	}
@@ -228,8 +244,16 @@ func TestRecoverStaleGameboxDaemonPID_RefusesReusedPID(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	})
 	select {
 	case err := <-done:
+		waited = true
 		t.Fatalf("unrelated process was killed: %v", err)
 	case <-time.After(500 * time.Millisecond):
 	}
@@ -538,6 +562,248 @@ func TestDaemonVMEnsureEndpoint(t *testing.T) {
 	}
 }
 
+func TestValidateRuntimeArch(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: "", want: ""},
+		{in: "auto", want: ""},
+		{in: "amd64", want: "amd64"},
+		{in: "x86_64", want: "amd64"},
+		{in: "linux/amd64", want: "amd64"},
+		{in: "arm64", want: "arm64"},
+		{in: " ARM64 ", want: "arm64"},
+		{in: "linux/aarch64", want: "arm64"},
+		{in: "mips", wantErr: true},
+		{in: "386", wantErr: true},
+		{in: "ppc64le", wantErr: true},
+		{in: "amd64/v2", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := validateRuntimeArch(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("validateRuntimeArch(%q) = %q, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("validateRuntimeArch(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestAutoStartVMExplicitArchOverridesAndPersists(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+
+	cfg := gbconfig.DefaultConfig()
+	cfg.VMs["helloctf-vm"] = &gbconfig.VMDef{
+		Kernel: "6.12-lts",
+		Memory: 512,
+		CPUs:   1,
+		Arch:   "arm64",
+	}
+	if err := gbconfig.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	kernelDir := filepath.Join(home, "kernels")
+	if err := os.MkdirAll(kernelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kernelDir, "vmlinuz-"+kernel.DefaultVersion+"-amd64"), []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 旧配置为 arm64，显式指定 amd64 必须覆盖并落盘，且真正按 amd64 查找内核。
+	err := autoStartVM(context.Background(), "helloctf-vm", "amd64")
+	if err == nil || !strings.Contains(err.Error(), "initramfs") {
+		t.Fatalf("autoStartVM(amd64) error = %v, want missing initramfs after finding amd64 kernel", err)
+	}
+	saved, err := gbconfig.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := saved.VMs["helloctf-vm"].Arch; got != "amd64" {
+		t.Fatalf("persisted arch = %q, want amd64", got)
+	}
+
+	// 后续无显式 arch 的调用（如 resolveVMState）应沿用已落盘的 amd64，而不是退回宿主架构。
+	err = autoStartVM(context.Background(), "helloctf-vm", "")
+	if err == nil || !strings.Contains(err.Error(), "initramfs-"+kernel.DefaultVersion+"-amd64.img") {
+		t.Fatalf("autoStartVM(remembered) error = %v, want missing amd64 initramfs", err)
+	}
+}
+
+func TestAutoStartVMRejectsInvalidArch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+
+	if err := autoStartVM(context.Background(), "helloctf-vm", "mips"); err == nil || !strings.Contains(err.Error(), "unsupported arch") {
+		t.Fatalf("autoStartVM(mips) error = %v, want unsupported arch", err)
+	}
+	if _, err := os.Stat(gbconfig.ConfigPath()); !os.IsNotExist(err) {
+		t.Fatalf("config.json should not be written for invalid arch, stat err = %v", err)
+	}
+
+	cfg := gbconfig.DefaultConfig()
+	cfg.VMs["helloctf-vm"] = &gbconfig.VMDef{Arch: "mips"}
+	if err := gbconfig.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := autoStartVM(context.Background(), "helloctf-vm", ""); err == nil || !strings.Contains(err.Error(), "unsupported arch") {
+		t.Fatalf("autoStartVM(config mips) error = %v, want unsupported arch", err)
+	}
+}
+
+func TestAutoStartVMPersistArchError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+
+	// 悬空符号链接让 config.Load 按未初始化处理，而 config.Save 写入不存在的目标目录时失败。
+	if err := os.Symlink(filepath.Join(home, "missing", "config.json"), gbconfig.ConfigPath()); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	if err := autoStartVM(context.Background(), "helloctf-vm", "amd64"); err == nil || !strings.Contains(err.Error(), "persist VM arch") {
+		t.Fatalf("autoStartVM error = %v, want persist VM arch error", err)
+	}
+}
+
+func startFakeQEMUProcess(t *testing.T) int {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		exe = os.Args[0]
+	}
+	src, err := os.Open(exe)
+	if err != nil {
+		t.Skipf("open test binary: %v", err)
+	}
+	defer src.Close()
+
+	ext := filepath.Ext(exe)
+	if runtime.GOOS == "windows" && ext == "" {
+		ext = ".exe"
+	}
+	dstPath := filepath.Join(t.TempDir(), "qemu-system-test"+ext)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Skipf("create fake qemu binary: %v", err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		t.Skipf("copy fake qemu binary: %v", err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Skipf("close fake qemu binary: %v", err)
+	}
+
+	cmd := exec.Command(dstPath, "-test.run", "^TestDaemonHelperProcess$")
+	cmd.Env = append(os.Environ(), "PWNBOX_TEST_HELPER_PROCESS=1")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("start fake qemu process: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	return cmd.Process.Pid
+}
+
+func writeTestVMState(t *testing.T, name string, pid int, arch string) {
+	t.Helper()
+	if err := os.MkdirAll(gbconfig.VMDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(&vmlib.VMState{
+		Name:      name,
+		PID:       pid,
+		Arch:      arch,
+		AgentPort: 19099,
+		StartedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gbconfig.VMDir(), name+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDaemonVMEnsureArchHandling(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+	store, err := container.NewStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTestDaemonHTTP(t, store)
+
+	t.Run("reject invalid arch", func(t *testing.T) {
+		_, err := daemonRequest(context.Background(), http.MethodPost, "/v1/vm/ensure", vmEnsureRequest{Name: "helloctf-vm", Arch: "mips"})
+		if err == nil || !strings.Contains(err.Error(), "unsupported arch") {
+			t.Fatalf("ensure(mips) error = %v, want unsupported arch", err)
+		}
+		if _, statErr := os.Stat(gbconfig.ConfigPath()); !os.IsNotExist(statErr) {
+			t.Fatalf("config.json should not be written for invalid arch, stat err = %v", statErr)
+		}
+
+		_, err = daemonRequest(context.Background(), http.MethodPost, "/v1/containers/create", containerCreateRequest{Image: "busybox:latest", Arch: "mips"})
+		if err == nil || !strings.Contains(err.Error(), "unsupported arch") {
+			t.Fatalf("createContainer(mips) error = %v, want unsupported arch", err)
+		}
+	})
+
+	t.Run("explicit arch overrides and persists", func(t *testing.T) {
+		cfg := gbconfig.DefaultConfig()
+		cfg.VMs["helloctf-vm"] = &gbconfig.VMDef{Arch: "arm64", Memory: 512, CPUs: 1}
+		if err := gbconfig.Save(cfg); err != nil {
+			t.Fatal(err)
+		}
+		_, err := daemonRequest(context.Background(), http.MethodPost, "/v1/vm/ensure", vmEnsureRequest{Name: "helloctf-vm", Arch: "x86_64"})
+		if err == nil || !strings.Contains(err.Error(), "not found for arch amd64") {
+			t.Fatalf("ensure(x86_64) error = %v, want amd64 kernel lookup", err)
+		}
+		saved, err := gbconfig.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := saved.VMs["helloctf-vm"].Arch; got != "amd64" {
+			t.Fatalf("persisted arch = %q, want amd64", got)
+		}
+	})
+
+	t.Run("running VM reports actual arch", func(t *testing.T) {
+		pid := startFakeQEMUProcess(t)
+		writeTestVMState(t, "helloctf-vm", pid, "amd64")
+		if !getDaemon().IsRunning("helloctf-vm") {
+			t.Skip("fake qemu process not recognized on this platform")
+		}
+
+		for _, reqArch := range []string{"", "arm64", "amd64"} {
+			body, err := daemonRequest(context.Background(), http.MethodPost, "/v1/vm/ensure", vmEnsureRequest{Name: "helloctf-vm", Arch: reqArch})
+			if err != nil {
+				t.Fatalf("ensure(%q) on running VM: %v", reqArch, err)
+			}
+			var resp vmEnsureResponse
+			if err := json.Unmarshal(body, &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Name != "helloctf-vm" || !resp.Running || resp.Arch != "amd64" {
+				t.Fatalf("ensure(%q) resp = %+v, want running amd64 VM", reqArch, resp)
+			}
+		}
+
+		if _, err := daemonRequest(context.Background(), http.MethodPost, "/v1/vm/ensure", vmEnsureRequest{Name: "helloctf-vm", Arch: "mips"}); err == nil || !strings.Contains(err.Error(), "unsupported arch") {
+			t.Fatalf("ensure(mips) on running VM error = %v, want unsupported arch", err)
+		}
+	})
+}
+
 func TestAgentConnPoolClosePort(t *testing.T) {
 	p := newAgentConnPool()
 	p.conns["19090:aaa"] = &pooledAgentConn{}
@@ -589,7 +855,7 @@ func TestEnsureDaemonAdminToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm()&0077 != 0 {
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 {
 		t.Fatalf("token file permissions = %o, want no group/other permissions", st.Mode().Perm())
 	}
 	again, err := ensureDaemonAdminToken()

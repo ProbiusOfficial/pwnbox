@@ -5,136 +5,252 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # 供 release.yml 在发版前复用同一套检查，避免维护两份门禁。
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PR 推新提交即取消旧运行；main 按提交排队跑完，不留下 cancelled；
+  # 被 release 调用时按 run_id 隔离，不与 main/PR 互相取消。
+  group: ci-${{ github.event_name == 'workflow_call' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: 1.27.5
+  WAILS_VERSION: v2.17.2
 
 jobs:
   app-windows:
     name: App & Runtime (Windows)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: app/go.mod
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: |
             app/go.sum
             runtime/go.sum
 
-      - name: Test app
+      - name: Vet app (Windows)
         working-directory: app
-        run: go test -v ./...
+        run: go vet -tags "desktop,production" ./...
+
+      - name: Test app (Windows)
+        shell: bash
+        working-directory: app
+        run: |
+          set +e
+          out=$(go test -tags "desktop,production" ./... 2>&1)
+          code=$?
+          echo "$out"
+          if [ "$code" -ne 0 ]; then
+            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
+            echo "::error::go test (Windows) 失败（exit ${code}）：${fails}"
+          fi
+          exit "$code"
 
       - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
 
       - name: Build app (Wails)
         working-directory: app
         run: wails build -clean -s -o pwnbox.exe -ldflags "-X main.appVersion=0.0.0-ci"
 
+      - name: Vet runtime (Windows)
+        working-directory: runtime
+        run: go vet ./...
+
+      - name: Test runtime (Windows)
+        working-directory: runtime
+        run: go test ./...
+
       - name: Build runtime (Windows amd64)
         working-directory: runtime
-        run: |
-          $env:CGO_ENABLED = "0"
-          go build -ldflags="-s -w" -trimpath -o runtime_windows_amd64.exe ./cmd/runtime
+        env:
+          CGO_ENABLED: "0"
+        run: go build -ldflags="-s -w" -trimpath -o runtime_windows_amd64.exe ./cmd/runtime
 
   app-linux:
     name: App (Linux)
-    runs-on: ubuntu-latest
+    # 固定 22.04（glibc 2.35 + webkit2gtk-4.1），对齐最低支持基线，不随 ubuntu-latest 漂移。
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: app/go.mod
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: app/go.sum
+
+      # 先装 WebKitGTK 4.1，让 vet / test / build 共用 desktop,production,webkit2_41 编译缓存。
+      - name: Install WebKitGTK deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - name: Vet app (Linux)
         working-directory: app
-        run: go vet ./...
+        run: go vet -tags "desktop,production,webkit2_41" ./...
 
       - name: Test app (Linux)
         shell: bash
         working-directory: app
         run: |
-          # 失败原因写进 ::error:: 注解：Annotations API 公开可读，不用登录翻日志。
           set +e
-          out=$(go test -v ./... 2>&1)
+          out=$(go test -tags "desktop,production,webkit2_41" ./... 2>&1)
           code=$?
           echo "$out"
           if [ "$code" -ne 0 ]; then
-            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)" | head -15 | paste -sd " " -)
-            echo "::error::go test 失败（exit $code）：$fails"
+            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
+            echo "::error::go test (Linux) 失败（exit ${code}）：${fails}"
           fi
           exit "$code"
-
-      - name: Install WebKitGTK deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - name: Build app (Linux)
         working-directory: app
         run: go build -tags "desktop,production,webkit2_41" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o /dev/null .
 
   app-macos:
-    name: App (macOS)
-    runs-on: macos-14
+    name: App & Runtime (macOS)
+    # 使用 GitHub 当前 GA 的 macOS arm64 标签，避免固定版本 runner 长时间排队。
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: app/go.mod
-          cache-dependency-path: app/go.sum
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            app/go.sum
+            runtime/go.sum
 
       - name: Vet app (macOS)
         working-directory: app
-        run: go vet ./...
+        run: go vet -tags "desktop,production" ./...
 
       - name: Test app (macOS)
+        shell: bash
         working-directory: app
-        run: go test -v ./...
+        run: |
+          set +e
+          out=$(go test -tags "desktop,production" ./... 2>&1)
+          code=$?
+          echo "$out"
+          if [ "$code" -ne 0 ]; then
+            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
+            echo "::error::go test (macOS) 失败（exit ${code}）：${fails}"
+          fi
+          exit "$code"
 
-      # Wails 的 darwin 后端需要 cgo（Objective-C 桥），macos runner 自带 CLT。
-      - name: Build app (darwin/arm64)
-        working-directory: app
-        run: go build -tags "desktop,production" -ldflags "-s -w -X main.appVersion=0.0.0-ci" -o /dev/null .
+      - name: Vet runtime (macOS)
+        working-directory: runtime
+        run: go vet ./...
+
+      - name: Test runtime (macOS)
+        working-directory: runtime
+        run: go test ./...
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
+
+      # 直接走 scripts/build-macos.sh：验证 .app 打包、Info.plist 版本、runtime 内嵌与 ad-hoc 签名。
+      - name: Build & verify .app bundle (host architecture)
+        shell: bash
+        run: |
+          bash scripts/build-macos.sh 0.0.0-ci
+          host_arch="$(go env GOARCH)"
+          test -x app/build/bin/pwnbox.app/Contents/MacOS/pwnbox
+          test -x "app/build/bin/pwnbox.app/Contents/MacOS/runtime_darwin_${host_arch}"
+          codesign --verify --deep --strict app/build/bin/pwnbox.app
 
   runtime-linux:
-    name: Guest Agent & Runtime Vet (Linux)
+    name: Runtime & Guest Agent (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: runtime/go.mod
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: |
             runtime/go.sum
             runtime/guest-agent/go.sum
 
-      - name: Test guest-agent
+      - name: Vet guest-agent
         working-directory: runtime/guest-agent
-        run: go test -v ./...
+        run: go vet ./...
 
-      - name: Vet and build runtime
+      - name: Test guest-agent
+        shell: bash
+        working-directory: runtime/guest-agent
+        run: |
+          set +e
+          out=$(go test ./... 2>&1)
+          code=$?
+          echo "$out"
+          if [ "$code" -ne 0 ]; then
+            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
+            echo "::error::guest-agent go test 失败（exit ${code}）：${fails}"
+          fi
+          exit "$code"
+
+      - name: Vet runtime
+        working-directory: runtime
+        run: go vet ./...
+
+      - name: Test runtime
+        shell: bash
         working-directory: runtime
         run: |
-          go vet ./...
-          go build -ldflags="-s -w" -trimpath -o /dev/null ./cmd/runtime
+          set +e
+          out=$(go test ./... 2>&1)
+          code=$?
+          echo "$out"
+          if [ "$code" -ne 0 ]; then
+            fails=$(echo "$out" | grep -E "^(--- FAIL|FAIL)|_test\.go:[0-9]+:" | head -10 | paste -sd " " -)
+            echo "::error::runtime go test 失败（exit ${code}）：${fails}"
+          fi
+          exit "$code"
+
+      - name: Build runtime (Linux amd64)
+        working-directory: runtime
+        env:
+          CGO_ENABLED: "0"
+        run: go build -ldflags="-s -w" -trimpath -o /dev/null ./cmd/runtime
 
   scripts-validate:
     name: Scripts & Manifest Snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Syntax check Python scripts
-        run: python -m py_compile scripts/*.py
+      - name: Syntax check Python & shell scripts
+        run: |
+          python -m py_compile scripts/*.py
+          bash -n scripts/*.sh
 
       - name: Validate components.json and manifest_snapshot.json
         run: |
@@ -147,6 +263,9 @@ jobs:
               snap = json.load(f)
 
           assert snap.get("schema") == 3, f"unexpected schema: {snap.get('schema')}"
+          # 快照嵌进 exe：带 app/generated 会造成自引用哈希，每次启动都误判有更新。
+          assert "app" not in snap, "manifest_snapshot.json must not embed app node (self-referential hash)"
+          assert "generated" not in snap, "manifest_snapshot.json must not embed generated timestamp"
           comps = {c["id"]: c for c in snap.get("components", [])}
           expected_ids = ["runtime", "qemu", "kernel", "image"]
           assert list(comps.keys()) == expected_ids, f"unexpected components: {list(comps.keys())}"
@@ -157,5 +276,8 @@ jobs:
                   f"version mismatch for {cid}: components.json={versions[cid]} "
                   f"vs manifest_snapshot.json={comps[cid]['version']}"
               )
+              for field in ("asset", "kind", "target", "size", "sha256", "files"):
+                  assert field in comps[cid], f"component {cid} missing field {field}"
+              assert comps[cid]["size"] > 0, f"component {cid} has empty size"
           print("components.json and manifest_snapshot.json are in sync.")
           PY

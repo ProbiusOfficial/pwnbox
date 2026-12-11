@@ -89,16 +89,21 @@ func (p *selfPayload) extractTo(dst string, progress func(done, total int64)) er
 		total += int64(f.UncompressedSize64)
 	}
 	root := filepath.Clean(dst)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return err
+	}
 	var done int64
 	for _, f := range p.zip.File {
 		name := f.Name
 		if strings.HasSuffix(name, "/") || strings.HasPrefix(name, "__MACOSX/") {
 			continue
 		}
-		target := filepath.Join(root, filepath.FromSlash(name))
-		// 防目录穿越
-		if !strings.HasPrefix(filepath.Clean(target), root+string(os.PathSeparator)) {
+		target := safeJoin(root, name)
+		if target == "" {
 			continue
+		}
+		if err := ensureResolvedPathWithin(root, target); err != nil {
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
@@ -107,9 +112,18 @@ func (p *selfPayload) extractTo(dst string, progress func(done, total int64)) er
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(target)
+		mode := f.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 		if err != nil {
 			rc.Close()
+			return err
+		}
+		if err := out.Chmod(mode); err != nil {
+			rc.Close()
+			out.Close()
 			return err
 		}
 		buf := make([]byte, 1<<20)
@@ -160,14 +174,12 @@ func payloadRoot(onProgress func(done, total int64)) (dir string, isTemp bool, e
 		return "", false, fmt.Errorf("安装包不完整：exe 同级缺少 qemu/ 与 assets/，且自身没有内嵌 payload")
 	}
 	defer sp.file.Close()
-	dst := filepath.Join(os.TempDir(), "pwnbox-payload")
-	if err := os.RemoveAll(dst); err != nil {
-		return "", false, err
-	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	dst, err := os.MkdirTemp("", "pwnbox-payload-*")
+	if err != nil {
 		return "", false, err
 	}
 	if err := sp.extractTo(dst, onProgress); err != nil {
+		_ = os.RemoveAll(dst)
 		return "", false, fmt.Errorf("展开内嵌 payload 失败: %w", err)
 	}
 	return dst, true, nil

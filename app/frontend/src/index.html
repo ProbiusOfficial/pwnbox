@@ -71,16 +71,16 @@
 
       <div class="setup-body" id="setupStep1">
         <div class="setup-row">
-          <label for="setupInstallPath">安装位置</label>
+          <label for="setupInstallPath" id="setupInstallLabel">安装位置</label>
           <code id="setupInstallPath"></code>
           <button class="btn sm" id="setupPickInstall" type="button">选择</button>
         </div>
         <div class="setup-row">
           <label for="setupDataPath">运行数据目录</label>
           <code id="setupDataPath" class="derived"></code>
-          <span class="setup-tag">自动跟随</span>
+          <span class="setup-tag" id="setupDataTag">自动跟随</span>
         </div>
-        <p class="setup-hint">只需选择一次安装位置：数据目录固定为「安装位置\data」，默认位于用户目录的 .helloctf\pwnbox 下；如需安装到其他磁盘，请修改上方路径。</p>
+        <p class="setup-hint" id="setupPathHint">只需选择一次安装位置：数据目录固定为「安装位置/data」，默认位于用户目录的 .helloctf/pwnbox 下；如需安装到其他位置，请修改上方路径。</p>
         <ul class="setup-check" id="setupChecks"></ul>
       </div>
 
@@ -263,11 +263,11 @@
         <div class="panel">
           <div class="section-head"><span class="section-title">卸载</span><span class="meta">REMOVE</span></div>
           <div class="kv"><label>版本</label><span class="mono" id="setVersion">—</span></div>
-          <div class="kv"><label>入口</label><span>设置 → 应用 → 已安装的应用 → pwnbox</span></div>
+          <div class="kv"><label>入口</label><span id="uninstallEntry">设置 → 应用 → 已安装的应用 → pwnbox</span></div>
           <div class="panel-actions">
             <button class="btn sm danger" id="uninstallBtn" type="button">运行卸载脚本</button>
           </div>
-          <div class="hint">卸载会删除安装目录与数据目录（含虚拟机磁盘、镜像、做题文件），不可恢复。打开面板会先显示检测到的两个目录；找不到记录时可以自己指定。</div>
+          <div class="hint" id="uninstallHint">卸载会删除安装目录与数据目录（含虚拟机磁盘、镜像、做题文件），不可恢复。打开面板会先显示检测到的两个目录；找不到记录时可以自己指定。</div>
         </div>
       </div>
     </div>

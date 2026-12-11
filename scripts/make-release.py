@@ -17,7 +17,7 @@
     python scripts/make-release.py --version 0.1.1 --only app        # 只动 app 节点与补丁
     python scripts/make-release.py --version 0.1.1 --force           # 无视缓存重打
 
-缓存：dist/components/.release-state.json
+缓存：out/state/.release-state.json
 
     { "qemu": {"version", "content", "asset", "size", "sha256", "files": [...]}, ...,
       "_cache": {"<绝对路径>": {"size", "mtime", "sha256"}} }

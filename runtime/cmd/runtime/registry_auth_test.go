@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"pwnbox/runtime/pkg/image"
@@ -42,7 +43,7 @@ func TestCreateRequestIncludesTransientRegistryAuth(t *testing.T) {
 
 func TestLoginLogoutCommandsPersistPrivateAuth(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("PWNBOX_HOME", filepath.Join(home, ".helloctf"))
 	oldInput := passwordInput
 	passwordInput = bytes.NewBufferString("secret\n")
 	t.Cleanup(func() { passwordInput = oldInput })
@@ -62,7 +63,7 @@ func TestLoginLogoutCommandsPersistPrivateAuth(t *testing.T) {
 	authPath := filepath.Join(home, ".helloctf", "registry-auth.json")
 	if info, err := os.Stat(authPath); err != nil {
 		t.Fatal(err)
-	} else if got := info.Mode().Perm(); got != 0600 {
+	} else if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0600 {
 		t.Fatalf("auth file mode = %o, want 0600", got)
 	}
 

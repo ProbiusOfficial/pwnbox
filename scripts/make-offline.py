@@ -10,7 +10,7 @@
 和 make-release.py 的区别：那个是给 Release 用的分组件资产，
 这个是给「整台机器搬过去」用的单文件合并包。
 
-**内容一律从 dist/components 里的组件 zip 复制**，不从 dist/pwnbox-sandbox
+**内容一律从 out/components 里的组件 zip 复制**，不从 out/stage
 的源目录猜文件名——两处命名并不完全相同（源目录里是 vmlinuz-6.12-lts.info，
 清单要的是 kernels/vmlinuz-6.12-lts.info），照源目录拼路径会静默漏文件。
 """

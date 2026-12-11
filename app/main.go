@@ -70,6 +70,8 @@ func main() {
 		},
 		BackgroundColour: &options.RGBA{R: 244, G: 241, B: 233, A: 1},
 		OnStartup:        app.startup,
+		OnBeforeClose:    app.beforeClose,
+		OnShutdown:       app.shutdown,
 		Bind: []interface{}{
 			app,
 		},

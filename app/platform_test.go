@@ -31,12 +31,49 @@ func TestPlatformBinaryNames(t *testing.T) {
 	if got := runtimeFileName(); got != wantRT {
 		t.Fatalf("runtimeFileName() = %q, want %q", got, wantRT)
 	}
-	wantQEMU := "qemu-system-x86_64"
-	if goruntime.GOARCH == "arm64" {
-		wantQEMU = "qemu-system-aarch64"
-	}
+	wantQEMU := "qemu-system-x86_64" + exeSuffix()
 	if got := qemuBinaryName(); got != wantQEMU {
 		t.Fatalf("qemuBinaryName() = %q, want %q", got, wantQEMU)
+	}
+}
+
+func TestAppBundlePathFor(t *testing.T) {
+	exe := filepath.FromSlash("/Applications/Pwnbox.app/Contents/MacOS/pwnbox")
+	want := filepath.FromSlash("/Applications/Pwnbox.app")
+	if got := appBundlePathFor("darwin", exe); got != want {
+		t.Fatalf("appBundlePathFor(darwin) = %q, want %q", got, want)
+	}
+	if got := appBundlePathFor("linux", exe); got != "" {
+		t.Fatalf("non-macOS bundle path = %q, want empty", got)
+	}
+}
+
+func TestAppSupportDataDirFor(t *testing.T) {
+	exe := filepath.FromSlash("/Applications/Pwnbox.app/Contents/MacOS/pwnbox")
+	home := filepath.FromSlash("/Users/tester")
+	got, ok := appSupportDataDirFor("darwin", exe, home)
+	want := filepath.Join(home, "Library", "Application Support", "pwnbox", "data")
+	if !ok || got != want {
+		t.Fatalf("appSupportDataDirFor() = (%q, %v), want (%q, true)", got, ok, want)
+	}
+	if got, ok := appSupportDataDirFor("darwin", filepath.FromSlash("/tmp/pwnbox"), home); ok || got != "" {
+		t.Fatalf("bare executable should not use app support: (%q, %v)", got, ok)
+	}
+}
+
+func TestRuntimePathRejectsMissingEnvironmentOverride(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), runtimeFileName())
+	t.Setenv("PWNBOX_RUNTIME", missing)
+	if got, err := runtimePath(); err == nil {
+		t.Fatalf("runtimePath() = %q, want missing override error", got)
+	}
+	if goruntime.GOOS != "windows" {
+		if err := os.WriteFile(missing, []byte("runtime"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := runtimePath(); err == nil {
+			t.Fatalf("runtimePath() = %q, want non-executable override error", got)
+		}
 	}
 }
 
@@ -121,6 +158,10 @@ func TestCopyFileProgressPreservesExecMode(t *testing.T) {
 	if err := os.WriteFile(src, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// 覆盖已有文件时，OpenFile 的 mode 参数不会自动修改旧权限，必须显式 chmod。
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var done int64
 	if err := copyFileProgress(src, dst, "runtime", &done, func(string, int64) {}); err != nil {
 		t.Fatalf("copyFileProgress: %v", err)
@@ -131,6 +172,38 @@ func TestCopyFileProgressPreservesExecMode(t *testing.T) {
 	}
 	if st.Mode().Perm()&0o111 == 0 {
 		t.Fatalf("复制后丢了可执行权限: %v", st.Mode().Perm())
+	}
+}
+
+func TestCopyTreePreservesExecutableMode(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX permission bits test")
+	}
+	src := filepath.Join(t.TempDir(), "src")
+	dst := filepath.Join(t.TempDir(), "dst")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sourceFile := filepath.Join(src, "runtime")
+	targetFile := filepath.Join(dst, "runtime")
+	if err := os.WriteFile(sourceFile, []byte("runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetFile, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyTree(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(targetFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("copyTree lost executable mode: %v", st.Mode().Perm())
 	}
 }
 
@@ -188,7 +261,6 @@ func TestFetchComponentRejectsWindowsAssetOnUnix(t *testing.T) {
 		},
 	}
 	setupImportEnv(t, manifest)
-	t.Setenv("PWNBOX_OFFLINE", "")
 
 	a := &App{}
 	for _, id := range []string{"runtime", "qemu"} {
@@ -227,7 +299,16 @@ func TestQemuExecutableDirInCrossPlatform(t *testing.T) {
 	if got := qemuExecutableDirIn(dir); got != "" {
 		t.Fatalf("空目录不应命中 QEMU: %q", got)
 	}
-	if err := os.WriteFile(filepath.Join(dir, qemuBinaryName()), []byte("stub"), 0o755); err != nil {
+	qemu := filepath.Join(dir, qemuBinaryName())
+	if err := os.WriteFile(qemu, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if goruntime.GOOS != "windows" {
+		if got := qemuExecutableDirIn(dir); got != "" {
+			t.Fatalf("non-executable QEMU should not match: %q", got)
+		}
+	}
+	if err := os.Chmod(qemu, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if got := qemuExecutableDirIn(dir); got != dir {

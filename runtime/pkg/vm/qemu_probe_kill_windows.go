@@ -22,5 +22,4 @@ func killQemuAccelProbe(cmd *exec.Cmd) {
 	if err := cmd.Process.Kill(); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to kill %s probe process (PID %d): %v\n", accel, cmd.Process.Pid, err)
 	}
-	_ = cmd.Wait()
 }

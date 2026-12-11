@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	vmName       = "helloctf-vm"
-	containerID  = "pwnbox-shell"
-	containerImg = "pwnbox/pwn:ubuntu24"
-	workspaceDir = "/root"
+	vmName        = "helloctf-vm"
+	desktopVMArch = "amd64"
+	containerID   = "pwnbox-shell"
+	containerImg  = "pwnbox/pwn:ubuntu24"
+	workspaceDir  = "/root"
 
 	// guestPathEnv 与镜像里 pwn 环境的 PATH 对齐：pwntools 在 /opt/pwn-venv。
 	guestPathEnv = "/opt/pwn-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -472,7 +473,7 @@ func (a *App) ensureSandbox(progress bool) error {
 	}
 	emitBoot("vm")
 	if _, err := a.doJSON(http.MethodPost, "/v1/vm/ensure", map[string]any{
-		"name": vmName, "arch": "amd64",
+		"name": vmName, "arch": desktopVMArch,
 	}, 180*time.Second); err != nil {
 		return fmt.Errorf("ensure VM: %w", err)
 	}
@@ -497,7 +498,7 @@ func (a *App) ensureSandbox(progress bool) error {
 			"image":   image,
 			"command": []string{"/bin/sh", "-c", "sleep infinity"},
 			"vm":      vmName,
-			"arch":    "amd64",
+			"arch":    desktopVMArch,
 		}, 300*time.Second)
 		if createErr != nil && !strings.Contains(strings.ToLower(createErr.Error()), "already") {
 			return fmt.Errorf("create container: %w", createErr)
@@ -1400,11 +1401,15 @@ func startDaemonProcessAt(addr string) error {
 
 func runtimePath() (string, error) {
 	if p := strings.TrimSpace(os.Getenv("PWNBOX_RUNTIME")); p != "" {
-		return p, nil
+		if isExecutableFile(p) {
+			return filepath.Clean(p), nil
+		}
+		return "", fmt.Errorf("PWNBOX_RUNTIME 指向的运行时不存在或不可执行：%s", p)
 	}
+	settings := loadSettings()
 	// settings.runtimePath 是用户级覆盖（自定义安装位置/多版本共存时用），优先级仅次于环境变量。
-	if p := strings.TrimSpace(loadSettings().RuntimePath); p != "" {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+	if p := strings.TrimSpace(settings.RuntimePath); p != "" {
+		if isExecutableFile(p) {
 			return filepath.Clean(p), nil
 		}
 	}
@@ -1413,8 +1418,13 @@ func runtimePath() (string, error) {
 		return "", err
 	}
 	dir := filepath.Dir(exe)
-	// 同级（分发包形态）优先，其次向上逐层找 runtime/ 目录（开发时 app/build/bin 深三层）。
-	candidates := []string{filepath.Join(dir, runtimeFileName())}
+	// 同级（分发包形态）优先；在线安装已写入目标 InstallDir 时，当前进程尚未重启
+	// 也要能立即找到新目录里的 runtime。随后再向上找开发态目录。
+	candidates := []string{}
+	if appBundlePath() == "" && strings.TrimSpace(settings.InstallDir) != "" {
+		candidates = append(candidates, filepath.Join(settings.InstallDir, runtimeFileName()))
+	}
+	candidates = append(candidates, filepath.Join(dir, runtimeFileName()))
 	for up := 1; up <= 4; up++ {
 		prefix := dir
 		for i := 0; i < up; i++ {
@@ -1426,7 +1436,7 @@ func runtimePath() (string, error) {
 		)
 	}
 	for _, p := range candidates {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		if isExecutableFile(p) {
 			return filepath.Clean(p), nil
 		}
 	}
@@ -1473,8 +1483,16 @@ func defaultInstallDir() string {
 	return filepath.Join(os.TempDir(), "pwnbox")
 }
 
-// defaultDataDir 是默认数据目录：<默认安装位置>\data。
+// defaultDataDir 是默认数据目录。macOS .app 包内和 /Applications 都不适合作为
+// 可变数据目录，因此 bundle 形态固定使用 ~/Library/Application Support/pwnbox/data。
 func defaultDataDir() string {
+	if exe, err := os.Executable(); err == nil {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			if dir, ok := appSupportDataDirFor(goruntime.GOOS, exe, home); ok {
+				return dir
+			}
+		}
+	}
 	return filepath.Join(defaultInstallDir(), dataDirName)
 }
 
@@ -1494,9 +1512,9 @@ func derivedDataDir(installDir string) string {
 // 所以 .app 形态固定落到 ~/Library/Application Support/pwnbox/data。
 func PortableDataDir() string {
 	if exe, err := os.Executable(); err == nil {
-		if goruntime.GOOS == "darwin" && strings.Contains(filepath.ToSlash(exe), ".app/Contents/MacOS/") {
-			if home, herr := os.UserHomeDir(); herr == nil {
-				return filepath.Join(home, "Library", "Application Support", "pwnbox", dataDirName)
+		if home, herr := os.UserHomeDir(); herr == nil {
+			if dir, ok := appSupportDataDirFor(goruntime.GOOS, exe, home); ok {
+				return dir
 			}
 		}
 		return filepath.Join(filepath.Dir(exe), dataDirName)
@@ -1555,8 +1573,8 @@ type EnvStatus struct {
 	ImageOK     bool   `json:"image_ok"`
 	ImageTag    string `json:"image_tag"`
 	DataDir     string `json:"data_dir"`
-	// DefaultDataDir 是「没做任何自定义时的数据目录」= <用户目录>\.helloctf。
-	// 向导据此算「换安装位置时数据要不要跟着走」，前端不用自己拼 home 路径。
+	// DefaultDataDir 是「没做任何自定义时的数据目录」；Windows/Linux 跟随默认安装位置，
+	// macOS .app 使用 ~/Library/Application Support/pwnbox/data。前端不自行猜 home 路径。
 	DefaultDataDir string `json:"default_data_dir"`
 	InstallDir     string `json:"install_dir"`
 	// PayloadOK 表示当前 exe 旁边带着可释放的 qemu/ 与 assets/（分发包或 SFX 解压目录）。
@@ -1602,8 +1620,8 @@ func (a *App) EnvStatus() EnvStatus {
 		st.QemuPath = p
 	}
 
-	// 启动资产：initramfs 与内核，缺少任一则虚拟机无法启动。
-	if note := assetProblem(st.DataDir); note != "" {
+	// 启动资产：桌面端固定请求 amd64 客户机，不能把仅有 arm64 的资产误判为就绪。
+	if note := assetProblemForArch(st.DataDir, desktopVMArch); note != "" {
 		st.AssetsNote = note
 	} else {
 		st.AssetsOK = true
@@ -1751,14 +1769,27 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if len(setupAssets) == 0 {
 		return fmt.Errorf("安装包里缺少启动资产（assets 目录下没有 initramfs/vmlinuz）")
 	}
+	bundle := appBundlePath()
+	selfSrc := exe
+	destSelf := filepath.Join(installDir, appExeName())
+	launchExe := destSelf
 	runtimeSrc := filepath.Join(srcDir, runtimeFileName())
 	runtimeDst := filepath.Join(installDir, runtimeFileName())
-	copyRuntime := !samePath(runtimeSrc, runtimeDst)
 	qemuSrc := filepath.Join(srcDir, "qemu")
 	qemuDst := filepath.Join(installDir, "qemu")
+	copyRuntime := !samePath(runtimeSrc, runtimeDst)
 	copyQemu := !samePath(qemuSrc, qemuDst)
-	destExe := filepath.Join(installDir, appExeName())
-	needRestart := !samePath(exe, destExe)
+	if bundle != "" {
+		selfSrc = bundle
+		destSelf = filepath.Join(installDir, filepath.Base(bundle))
+		launchExe = filepath.Join(destSelf, "Contents", "MacOS", appExeName())
+		runtimeDst = filepath.Join(destSelf, "Contents", "MacOS", runtimeFileName())
+		qemuDst = filepath.Join(destSelf, "Contents", "MacOS", "qemu")
+		// runtime 与 QEMU 已包含在整包内，随 bundle 一起复制，避免破坏签名结构。
+		copyRuntime = false
+		copyQemu = false
+	}
+	needRestart := !samePath(selfSrc, destSelf)
 	total := int64(0)
 	if copyRuntime {
 		total += fileSize(runtimeSrc)
@@ -1770,8 +1801,11 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		total += fileSize(filepath.Join(assetsSrc, f))
 	}
 	if needRestart {
-		// 安装到别处时要把 150MB+ 的自身 exe 也复制过去，这段不短的 IO 同样计入进度
-		total += fileSize(exe)
+		if bundle != "" {
+			total += dirSize(bundle)
+		} else {
+			total += fileSize(exe)
+		}
 	}
 	if total <= 0 {
 		total = 1
@@ -1799,7 +1833,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 				return fmt.Errorf("释放 QEMU 失败: %w", err)
 			}
 		}
-	} else {
+	} else if goruntime.GOOS == "windows" || findQEMUBinary(exe) == "" {
 		return fmt.Errorf("找不到 qemu 目录，请在分发包内运行安装")
 	}
 	emit("qemu", done)
@@ -1838,9 +1872,13 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if err := saveSettingsIn(installDir, appSettings{DataDir: dataDir, InstallDir: installDir}); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
-	// 6) 若安装到别处，把自身复制过去，下次从新位置启动
+	// 6) 若安装到别处，复制裸程序或完整 .app，下次从新位置启动。
 	if needRestart {
-		if err := copyFileProgress(exe, destExe, "exe", &done, emit); err != nil {
+		if bundle != "" {
+			if err := copyTreeProgress(bundle, destSelf, &done, emit); err != nil {
+				return fmt.Errorf("释放 %s 失败: %w", filepath.Base(bundle), err)
+			}
+		} else if err := copyFileProgress(exe, destSelf, "exe", &done, emit); err != nil {
 			return fmt.Errorf("释放 %s 失败: %w", appExeName(), err)
 		}
 	}
@@ -1852,8 +1890,8 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	emit("daemon", total)
 
 	// 8) 启动 daemon 并等它就绪
-	rt := filepath.Join(installDir, runtimeFileName())
-	if _, err := os.Stat(rt); err != nil {
+	rt := runtimeDst
+	if !isExecutableFile(rt) {
 		rt, _ = runtimePath()
 	}
 	tokenPath := filepath.Join(dataDir, "run", "admin.token")
@@ -1912,10 +1950,14 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if needRestart {
 		// 带上旧进程 PID：新实例会先等这里退出再初始化（单实例锁才不会把自己挡掉），
 		// 同时避开「旧 daemon 还没释放端口，新实例已开始探测」的竞态。
-		next := exec.Command(filepath.Join(installDir, appExeName()),
-			fmt.Sprintf("--after-update=%d", os.Getpid()))
+		var next *exec.Cmd
+		if bundle != "" {
+			next = exec.Command("/usr/bin/open", "-n", destSelf, "--args", fmt.Sprintf("--after-update=%d", os.Getpid()))
+		} else {
+			next = exec.Command(launchExe, fmt.Sprintf("--after-update=%d", os.Getpid()))
+			next.SysProcAttr = procAttrs(false)
+		}
 		next.Dir = installDir
-		next.SysProcAttr = procAttrs(false)
 		if err := next.Start(); err != nil {
 			return fmt.Errorf("安装完成，但从新位置启动失败: %w", err)
 		}
@@ -1947,7 +1989,7 @@ func (a *App) DataDir() string {
 	return currentDataDir()
 }
 
-// DefaultDataDir 返回默认数据目录（<用户目录>\.helloctf\pwnbox\data），设置页「恢复默认位置」用。
+// DefaultDataDir 返回当前平台的默认数据目录，设置页「恢复默认位置」用。
 func (a *App) DefaultDataDir() string {
 	return defaultDataDir()
 }
@@ -1974,7 +2016,7 @@ func (a *App) OpenDataDir() error {
 	return openInFileManager(dir)
 }
 
-// SetDataDir 持久化新的数据目录；迁移时把镜像/内核/QEMU 一并搬过去，避免重建后无镜像可用。
+// SetDataDir 持久化新的数据目录；迁移时把镜像、内核、initramfs、QEMU 与 VM 磁盘一并搬过去。
 //
 // 三件事以前是缺的，缺一件就会出「数据看着还在、其实已经分裂」的事故：
 //  1. 迁移前先优雅停掉旧目录的 daemon —— 带锁文件/磁盘镜像边跑边复制会复制出损坏的盘；
@@ -1994,15 +2036,22 @@ func (a *App) SetDataDir(dir string) error {
 	return a.switchDataDir(dir)
 }
 
+func dataDirPathsOverlap(oldDir, newDir string) bool {
+	return !samePath(oldDir, newDir) && (isInside(oldDir, newDir) || isInside(newDir, oldDir))
+}
+
 func (a *App) switchDataDir(dir string) error {
 	dataDirMigrationMu.Lock()
 	defer dataDirMigrationMu.Unlock()
 
 	old := currentDataDir()
-	if filepath.Clean(old) == filepath.Clean(dir) {
+	if samePath(old, dir) {
 		s := loadSettings()
 		s.DataDir = dir
 		return saveSettings(s)
+	}
+	if dataDirPathsOverlap(old, dir) {
+		return fmt.Errorf("新旧数据目录不能互相包含：%s ↔ %s", old, dir)
 	}
 
 	// 1) 先让旧 daemon 收尾（保留 token 文件，方便失败时回退）
@@ -2014,8 +2063,9 @@ func (a *App) switchDataDir(dir string) error {
 		}
 	}
 
-	// 2) 复制能搬的数据（跨盘符靠流式复制，不靠 rename）
-	for _, sub := range []string{"images", "kernels", "qemu", "incoming"} {
+	// 2) 复制能搬的数据（跨盘符靠流式复制，不靠 rename）。run/ 中是锁、token
+	// 与地址等瞬态文件，不迁移；虚拟机磁盘 vms/ 与启动资产 initramfs/ 必须迁移。
+	for _, sub := range []string{"images", "kernels", "initramfs", "qemu", "incoming", "vms"} {
 		src := filepath.Join(old, sub)
 		dst := filepath.Join(dir, sub)
 		if st, err := os.Stat(src); err != nil || !st.IsDir() {
@@ -2023,11 +2073,33 @@ func (a *App) switchDataDir(dir string) error {
 		}
 		if st, err := os.Stat(dst); err == nil && st.IsDir() {
 			if entries, _ := os.ReadDir(dst); len(entries) > 0 {
-				continue // 目标已有数据，不覆盖
+				continue // 目标已有完整数据时保留，不静默覆盖
 			}
 		}
+		_ = os.RemoveAll(dst)
 		if err := copyTree(src, dst); err != nil {
+			_ = os.RemoveAll(dst)
 			return fmt.Errorf("复制 %s 失败: %w", sub, err)
+		}
+	}
+	for _, name := range []string{"config.json", "registry-auth.json"} {
+		src := filepath.Join(old, name)
+		if st, err := os.Stat(src); err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		dst := filepath.Join(dir, name)
+		if err := ensureResolvedPathWithin(dir, dst); err != nil {
+			return err
+		}
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		mode := os.FileMode(0o600)
+		if st, err := os.Stat(src); err == nil {
+			mode = st.Mode().Perm()
+		}
+		if err := copyFile(src, dst, mode); err != nil {
+			return fmt.Errorf("复制 %s 失败: %w", name, err)
 		}
 	}
 
@@ -2045,6 +2117,9 @@ func (a *App) switchDataDir(dir string) error {
 }
 
 func copyTree(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -2054,29 +2129,54 @@ func copyTree(src, dst string) error {
 			return err
 		}
 		target := filepath.Join(dst, rel)
+		if err := ensureResolvedPathWithin(dst, target); err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
 		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
 		}
 		if d.Type()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			_ = os.RemoveAll(target)
+			return os.Symlink(linkTarget, target)
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		in, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		defer in.Close()
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		out, err := os.Create(target)
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
 		if err != nil {
+			in.Close()
 			return err
 		}
-		if _, err := io.Copy(out, in); err != nil {
+		if err := out.Chmod(info.Mode().Perm()); err != nil {
+			in.Close()
 			out.Close()
 			return err
 		}
-		return out.Close()
+		_, copyErr := io.Copy(out, in)
+		inErr := in.Close()
+		outErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if inErr != nil {
+			return inErr
+		}
+		return outErr
 	})
 }
 
@@ -2332,6 +2432,9 @@ func copyFileSimple(src, dst string) error {
 
 // copyTreeProgress 递归复制目录，按 4MB 分块累计并节流上报进度。
 func copyTreeProgress(src, dst string, done *int64, emit func(string, int64)) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -2341,8 +2444,22 @@ func copyTreeProgress(src, dst string, done *int64, emit func(string, int64)) er
 			return rerr
 		}
 		target := filepath.Join(dst, rel)
+		if err := ensureResolvedPathWithin(dst, target); err != nil {
+			return err
+		}
 		if info.IsDir() {
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			_ = os.RemoveAll(target)
+			return os.Symlink(linkTarget, target)
 		}
 		if !info.Mode().IsRegular() {
 			return nil
@@ -2366,6 +2483,10 @@ func copyFileProgress(src, dst, phase string, done *int64, emit func(string, int
 	}
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		out.Close()
 		return err
 	}
 	buf := make([]byte, 4<<20)

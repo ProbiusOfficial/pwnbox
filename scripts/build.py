@@ -12,7 +12,7 @@
     python scripts/build.py clean [--all]               # 清中间件（--all 清整个 out/）
 
 约定见 scripts/paths.py：除工具链镜像外，上传物只在 out/release/ 里；
-单文件安装器的中间件（out/state/installer，约 240MB）成功后自动删除。
+单文件安装器的中间件（out/state/payload-<ver>.zip，约 240MB）成功后自动删除。
 """
 
 import argparse
@@ -75,7 +75,7 @@ def build_runtime():
     paths.ensure(paths.STAGE)
     out = os.path.join(paths.STAGE, "runtime_windows_amd64.exe")
     run(["go", "build", "-ldflags=-s -w", "-trimpath", "-o", out, "./cmd/runtime"],
-        cwd=RUNTIME, env={"CGO_ENABLED": "0"})
+        cwd=RUNTIME, env={"CGO_ENABLED": "0", "GOOS": "windows", "GOARCH": "amd64"})
     # 源码树里那份 go build 默认产物是历史遗留，别留
     stale = os.path.join(RUNTIME, "runtime_windows_amd64.exe")
     if os.path.exists(stale):
@@ -85,6 +85,9 @@ def build_runtime():
 
 
 def build_app(version):
+    if os.name != "nt":
+        sys.exit("build.py app 面向 Windows 分发包（out/stage/pwnbox.exe）；"
+                 "Linux 请按 docs/build.md 加 -tags webkit2_41 构建，macOS 请用 scripts/build-macos.sh")
     print(f"[app] 版本 {version} → out/stage/pwnbox.exe")
     need_tool("wails", "go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2")
     paths.ensure(paths.STAGE)
@@ -275,9 +278,13 @@ def clean(all_out=False):
         if not os.path.isdir(paths.OUT):
             print("out/ 本来就不存在")
             return
-        # 整树删除走系统命令：一条 rmdir 比逐个删几千个文件稳，也不撞批量删除阈值
-        rc = subprocess.call(["cmd", "/c", "rmdir", "/s", "/q", paths.OUT])
-        print("已删除整个 out/" if rc == 0 else f"删除失败（exit {rc}），请手动删 out/")
+        # Windows 整树删除走系统命令：一条 rmdir 比逐个删几千个文件稳，也不撞批量删除阈值
+        if os.name == "nt":
+            rc = subprocess.call(["cmd", "/c", "rmdir", "/s", "/q", paths.OUT])
+            print("已删除整个 out/" if rc == 0 else f"删除失败（exit {rc}），请手动删 out/")
+        else:
+            shutil.rmtree(paths.OUT)
+            print("已删除整个 out/")
         return
 
     removed = 0

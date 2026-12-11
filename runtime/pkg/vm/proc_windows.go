@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	sysprocess "pwnbox/runtime/pkg/sys/process"
 	"golang.org/x/sys/windows"
+	sysprocess "pwnbox/runtime/pkg/sys/process"
 )
 
 // killProcess 停止进程（Windows: 直接 Kill）
@@ -82,6 +82,11 @@ func isQEMUProcess(pid int) bool {
 
 // isKVMAvailable Windows 上不支持 KVM
 func isKVMAvailable() bool {
+	return false
+}
+
+// isZombieProcess Windows 由 GetExitCodeProcess 判断退出，无 Unix 僵尸态。
+func isZombieProcess(pid int) bool {
 	return false
 }
 

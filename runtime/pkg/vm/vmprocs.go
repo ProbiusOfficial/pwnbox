@@ -34,8 +34,8 @@ func KillQEMUProcess(pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("invalid pid %d", pid)
 	}
-	if !isProcessAlive(pid) {
-		return nil // 已经没了，按成功处理
+	if !isProcessAlive(pid) || isZombieProcess(pid) {
+		return nil // 已经退出（含待父进程回收的僵尸），按成功处理
 	}
 	if !isQEMUProcess(pid) {
 		return fmt.Errorf("process %d is not a qemu-system process", pid)

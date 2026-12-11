@@ -3,6 +3,9 @@
 package main
 
 import (
+	"net"
+	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -17,10 +20,21 @@ import (
 //	HTTPPort : 7890
 //	HTTPProxy : 127.0.0.1
 func readSystemProxy() string {
-	out, err := exec.Command("scutil", "--proxy").Output()
+	scutil := "/usr/sbin/scutil"
+	if _, err := os.Stat(scutil); err != nil {
+		scutil = "scutil"
+	}
+	out, err := exec.Command(scutil, "--proxy").Output()
 	if err != nil {
 		return ""
 	}
+	return parseDarwinSystemProxy(out)
+}
+
+// parseDarwinSystemProxy 按 HTTPS → HTTP → SOCKS 的优先级取第一个可用的静态代理。
+// PAC（ProxyAutoConfigEnable）需要 JS 引擎求值，Go 的 http.Transport 不支持，这里跳过，
+// 交由 proxy_common.go 的环境变量与本地端口探测兜底。
+func parseDarwinSystemProxy(out []byte) string {
 	get := func(key string) string {
 		for _, line := range strings.Split(string(out), "\n") {
 			name, value, ok := strings.Cut(line, ":")
@@ -32,19 +46,65 @@ func readSystemProxy() string {
 		return ""
 	}
 
-	for _, scheme := range []string{"HTTPS", "HTTP", "SOCKS"} {
-		if get(scheme+"Enable") != "1" {
+	for _, candidate := range []struct {
+		key    string
+		scheme string
+	}{
+		{key: "HTTPS", scheme: "http"},
+		{key: "HTTP", scheme: "http"},
+		{key: "SOCKS", scheme: "socks5"},
+	} {
+		if get(candidate.key+"Enable") != "1" {
 			continue
 		}
-		host := get(scheme + "Proxy")
-		port := get(scheme + "Port")
-		if host == "" || port == "" {
+		host := normalizeProxyHost(get(candidate.key + "Proxy"))
+		port, ok := normalizeProxyPort(get(candidate.key + "Port"))
+		if host == "" || !ok {
 			continue
 		}
-		if _, err := strconv.Atoi(port); err != nil {
-			continue
-		}
-		return "http://" + host + ":" + port
+		// 走 url.URL 构造而不是字符串拼接：IPv6 zone（fe80::1%en0）里的 %
+		// 必须编码成 %25，否则 url.Parse 会报 invalid URL escape 并静默退回直连。
+		return (&url.URL{
+			Scheme: candidate.scheme,
+			Host:   net.JoinHostPort(host, port),
+		}).String()
 	}
 	return ""
+}
+
+func normalizeProxyHost(host string) string {
+	bracketed := strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && len(host) >= 2
+	if bracketed {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" || strings.ContainsAny(host, " \t\r\n/@?#\\") {
+		return ""
+	}
+	if bracketed && !strings.Contains(host, ":") {
+		return ""
+	}
+	if ip, _, ok := strings.Cut(host, "%"); ok {
+		if ip == "" || net.ParseIP(ip) == nil {
+			return ""
+		}
+	} else if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+		return ""
+	}
+	return host
+}
+
+func normalizeProxyPort(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(n), true
 }

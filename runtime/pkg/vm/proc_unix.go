@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	sysprocess "pwnbox/runtime/pkg/sys/process"
 )
 
 // killProcess 优雅停止进程（Unix: SIGTERM → 等待 → SIGKILL）
@@ -21,26 +23,31 @@ func killProcess(pid int) error {
 		return err
 	}
 
-	if err := proc.Signal(syscall.SIGTERM); err != nil && isProcessAlive(pid) {
+	if err := proc.Signal(syscall.SIGTERM); err != nil && !hasProcessExited(pid) {
 		return fmt.Errorf("send SIGTERM to process %d: %w", pid, err)
 	}
 	for i := 0; i < 50; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if !isProcessAlive(pid) {
+		if hasProcessExited(pid) {
 			return nil
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
-	if err := proc.Kill(); err != nil && isProcessAlive(pid) {
+	if err := proc.Kill(); err != nil && !hasProcessExited(pid) {
 		return fmt.Errorf("kill process %d: %w", pid, err)
 	}
 	for i := 0; i < 50; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if !isProcessAlive(pid) {
+		if hasProcessExited(pid) {
 			return nil
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("process %d did not exit after SIGKILL", pid)
+}
+
+// hasProcessExited 把僵尸进程视为已退出：kill(pid, 0) 在父进程 waitpid 前仍返回成功。
+func hasProcessExited(pid int) bool {
+	return !isProcessAlive(pid) || isZombieProcess(pid)
 }
 
 // isProcessAlive 检查进程是否存活（Unix: kill -0）
@@ -109,6 +116,9 @@ func probeAccelUnix(qemuBin, accel string) bool {
 	if runtime.GOARCH == "arm64" {
 		machine = "virt"
 	}
-	cmd := exec.Command(qemuBin, "-accel", accel, "-machine", machine, "-display", "none", "-S")
+	args := []string{"-accel", accel, "-machine", machine, "-display", "none", "-S"}
+	args = append(args, qemuBiosDirArgs(qemuBin)...)
+	cmd := exec.Command(qemuBin, args...)
+	sysprocess.SetHidden(cmd)
 	return qemuAccelProbeOK(cmd)
 }

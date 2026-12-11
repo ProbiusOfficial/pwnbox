@@ -156,3 +156,94 @@ func TestIsInside(t *testing.T) {
 		}
 	}
 }
+
+// 空参数（--data= / "--install="）必须返回空字符串，不能被 filepath.Clean 变成 "."，
+// 否则当前工作目录会被当成程序/数据目录删除。
+func TestParseUninstallArgsEmptyAndCase(t *testing.T) {
+	args := []string{
+		"pwnbox.exe",
+		"--UNINSTALL",
+		`"--install="`,
+		"--data=",
+		"--QUIET",
+	}
+	if got := parseFlagValue(args, "install"); got != "" {
+		t.Fatalf("空 install 应返回空字符串，实际 %q", got)
+	}
+	if got := parseFlagValue(args, "data"); got != "" {
+		t.Fatalf("空 data 应返回空字符串，实际 %q", got)
+	}
+	if !hasFlag(args, "uninstall") || !hasFlag(args, "quiet") {
+		t.Fatal("Windows 命令行开关应大小写不敏感")
+	}
+}
+
+// 同名普通文件、空标记、乱写标记都不能作为删除整个目录的依据。
+func TestLooksLikePwnboxDataRejectsForgedProbes(t *testing.T) {
+	asFile := t.TempDir()
+	if err := os.WriteFile(filepath.Join(asFile, "initramfs"), []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if looksLikePwnboxData(asFile) {
+		t.Fatal("initramfs 是普通文件时不应通过")
+	}
+
+	for _, content := range [][]byte{nil, []byte("random text")} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, dataDirMarker), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if looksLikePwnboxData(dir) {
+			t.Fatalf("无效标记 %q 不应通过", content)
+		}
+	}
+
+	dirMarker := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dirMarker, dataDirMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if looksLikePwnboxData(dirMarker) {
+		t.Fatal("同名目录不应被当成归属标记")
+	}
+}
+
+// 递归删除前的硬安全闸：根目录、相对路径、系统目录、用户配置根一律拒绝。
+func TestValidatePurgeTarget(t *testing.T) {
+	prev := userConfigDir
+	roam := t.TempDir()
+	userConfigDir = func() (string, error) { return roam, nil }
+	t.Cleanup(func() { userConfigDir = prev })
+
+	t.Setenv("SystemRoot", `C:\Windows`)
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	t.Setenv("USERPROFILE", `C:\Users\Alice`)
+	t.Setenv("TEMP", `C:\Users\Alice\AppData\Local\Temp`)
+
+	for _, bad := range []string{
+		"", ".", "data", `C:\`, `\\server\share`,
+		`C:\Windows`, `C:\Windows\System32`,
+		`C:\Program Files`, `C:\Users`, `C:\Users\Alice`,
+		`C:\Users\Alice\AppData\Local\Temp`,
+		filepath.Join(roam, "pwnbox"),
+	} {
+		if err := validatePurgeTarget(bad); err == nil {
+			t.Fatalf("危险路径 %q 未被拦截", bad)
+		}
+		// 空路径在 removeDirWithRetry 中按空操作返回 nil，其余危险路径必须返回错误且不删任何文件。
+		if bad != "" {
+			if err := removeDirWithRetry(bad, 0); err == nil {
+				t.Fatalf("removeDirWithRetry 未拦截危险路径 %q", bad)
+			}
+		}
+	}
+
+	for _, ok := range []string{
+		t.TempDir(),
+		`C:\Program Files\pwnbox`,
+		`D:\pwnbox\data`,
+	} {
+		if err := validatePurgeTarget(ok); err != nil {
+			t.Fatalf("合法目录 %q 被误拦: %v", ok, err)
+		}
+	}
+}

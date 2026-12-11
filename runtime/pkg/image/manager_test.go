@@ -225,7 +225,7 @@ func TestParseImageReference(t *testing.T) {
 		explicit bool
 	}{
 		{"busybox", "docker.io", "library/busybox", "latest", "busybox", false},
-		{"example.com/lab/pwn-challenge:latest", "example.com", "lab/challenge", "latest", "example.com/lab/pwn-challenge", true},
+		{"example.com/lab/pwn-challenge:latest", "example.com", "lab/pwn-challenge", "latest", "example.com/lab/pwn-challenge", true},
 		{"localhost:5000/ns/img:tag", "localhost:5000", "ns/img", "tag", "localhost:5000/ns/img", true},
 	}
 	for _, tt := range tests {

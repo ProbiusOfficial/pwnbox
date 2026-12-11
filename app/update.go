@@ -161,7 +161,7 @@ func (a *App) CheckUpdate() UpdateStatus {
 }
 
 func (a *App) checkUpdateIn(dir string) UpdateStatus {
-	st := UpdateStatus{Current: appVersion, CanAutoUpdate: dirWritable(dir)}
+	st := UpdateStatus{Current: appVersion, CanAutoUpdate: dirWritable(dir) && supportsInPlaceAppUpdate()}
 	m, err := loadManifest()
 	if err != nil {
 		st.Note = err.Error()
@@ -173,7 +173,7 @@ func (a *App) checkUpdateIn(dir string) UpdateStatus {
 		return st
 	}
 	if goruntime.GOOS != "windows" && isWindowsOnlyAsset(m.App.Asset) {
-		st.Note = "当前发布通道仅提供 Windows 主程序，Linux 请从源码更新"
+		st.Note = "当前发布通道仅提供 Windows 主程序，当前平台请从源码更新"
 		return st
 	}
 	st.Latest = m.App.Version
@@ -202,7 +202,7 @@ func (a *App) checkUpdateIn(dir string) UpdateStatus {
 		st.DownloadSize = m.App.Size
 	}
 	if !st.CanAutoUpdate {
-		st.Note = "安装目录不可写，更新时会请求一次管理员授权"
+		st.Note = "安装目录不可写；更新时会按当前平台能力请求授权或提示手动替换"
 	}
 
 	// 顺带提示组件落后情况，不阻塞应用更新
@@ -265,7 +265,7 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 
 	// 暂存目录优先放安装目录（同卷，替换最快）；安装目录不可写（Program Files 等）时退到 %TEMP%，
 	// 后面的替换走提权助手，不再「先在这里撞个权限错误」。
-	writable := dirWritable(dir)
+	writable := dirWritable(dir) && supportsInPlaceAppUpdate()
 	staging := filepath.Join(dir, ".update")
 	if !writable {
 		staging = filepath.Join(os.TempDir(), fmt.Sprintf("pwnbox-update-%d", os.Getpid()))
@@ -322,7 +322,7 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 	if !writable {
 		// 目标目录只读：请求一次管理员授权，由提权后的新版本自己完成替换并重启。
 		if err := applyUpdateElevated(next, dir); err != nil {
-			return fmt.Errorf("当前安装目录不可写（%s），自动更新需要管理员权限：%w", dir, err)
+			return fmt.Errorf("当前安装目录不可写（%s），自动更新未完成：%w", dir, err)
 		}
 		a.emitUpdate("install", 95, "已请求管理员授权，请在系统弹窗中确认")
 		// 立即退出，让提权助手能在旧进程释放文件句柄后完成替换。
@@ -426,6 +426,10 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	defer in.Close()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		out.Close()
 		return err
 	}
 	if _, err := io.CopyBuffer(out, in, make([]byte, fetchBuffer)); err != nil {

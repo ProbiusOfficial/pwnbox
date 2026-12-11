@@ -90,7 +90,7 @@ func TestVMDef_Arch(t *testing.T) {
 
 func TestLoadNormalizesNilMapsAndDefaults(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("PWNBOX_HOME", filepath.Join(home, ".helloctf"))
 	if err := os.MkdirAll(filepath.Dir(ConfigPath()), 0755); err != nil {
 		t.Fatal(err)
 	}

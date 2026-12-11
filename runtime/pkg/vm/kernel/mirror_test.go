@@ -3,6 +3,8 @@ package kernel
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -28,18 +30,24 @@ func TestDefaultMirrors(t *testing.T) {
 }
 
 func TestSelectFastestMirror(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping network test in short mode")
-	}
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fast.Close()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-
-	mirror := SelectFastestMirror(ctx, DefaultMirrors)
-	t.Logf("Fastest mirror: %s (%s)", mirror.Name, mirror.URL)
-
-	if mirror.Name == "" {
-		t.Error("should select a mirror")
+	mirror := SelectFastestMirror(ctx, []Mirror{
+		{Name: "slow", URL: slow.URL},
+		{Name: "fast", URL: fast.URL},
+	})
+	if mirror.Name != "fast" {
+		t.Fatalf("selected mirror = %q, want fast", mirror.Name)
 	}
 }
 

@@ -16,6 +16,14 @@ import (
 
 // ---------- 可执行文件名 ----------
 
+func isExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	return runtime.GOOS == "windows" || st.Mode().Perm()&0o111 != 0
+}
+
 func exeSuffix() string {
 	if runtime.GOOS == "windows" {
 		return ".exe"
@@ -38,19 +46,48 @@ func appBundlePath() string {
 	if err != nil {
 		return ""
 	}
-	clean := filepath.Clean(exe)
-	if idx := strings.Index(clean, ".app/Contents/MacOS/"); idx > 0 {
-		return clean[:idx+len(".app")]
+	return appBundlePathFor(runtime.GOOS, exe)
+}
+
+func appBundlePathFor(goos, exe string) string {
+	if goos != "darwin" || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	clean := filepath.ToSlash(filepath.Clean(exe))
+	const marker = ".app/Contents/MacOS/"
+	if idx := strings.Index(clean, marker); idx > 0 {
+		return filepath.FromSlash(clean[:idx+len(".app")])
 	}
 	return ""
 }
 
+func appSupportDataDirFor(goos, exe, home string) (string, bool) {
+	if appBundlePathFor(goos, exe) == "" || strings.TrimSpace(home) == "" {
+		return "", false
+	}
+	return filepath.Join(home, "Library", "Application Support", "pwnbox", dataDirName), true
+}
+
+func supportsInPlaceAppUpdate() bool {
+	return appBundlePath() == ""
+}
+
+func setupPathExample() string {
+	if runtime.GOOS == "windows" {
+		return `D:\pwnbox`
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, "pwnbox")
+	}
+	return filepath.Join(os.TempDir(), "pwnbox")
+}
+
 // ---------- QEMU ----------
 
-// qemuBinaryName 返回本机该用的 qemu-system-* 文件名。宿主是 arm64 时装的是 aarch64 版，
-// 但客户机仍可以是 amd64（TCG 模拟），两者是不同维度，别混。
+// qemuBinaryName 返回桌面端当前客户机架构对应的 QEMU。qemu-system-* 的后缀是
+// 客户机架构，不是宿主架构：Apple Silicon 跑固定 amd64 镜像时仍需要 qemu-system-x86_64。
 func qemuBinaryName() string {
-	if runtime.GOARCH == "arm64" {
+	if desktopVMArch == "arm64" {
 		return "qemu-system-aarch64" + exeSuffix()
 	}
 	return "qemu-system-x86_64" + exeSuffix()
@@ -61,6 +98,17 @@ func qemuExecutableNames() []string {
 }
 
 func qemuExecutableGlob() string { return "qemu-system-*" + exeSuffix() }
+
+func bundledQEMUDirs(base string) []string {
+	if strings.TrimSpace(base) == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(base, "qemu", "bin"),
+		filepath.Join(base, "qemu", runtime.GOOS+"_"+runtime.GOARCH, "bin"),
+		filepath.Join(base, "qemu"),
+	}
+}
 
 // systemQEMUDirs 是「系统装了 QEMU」时可能出现的位置。
 func systemQEMUDirs() []string {
@@ -80,7 +128,11 @@ func systemQEMUDirs() []string {
 	case "darwin":
 		return []string{"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"}
 	default:
-		return []string{"/usr/local/bin", "/usr/bin", "/bin"}
+		dirs := []string{"/usr/local/bin", "/usr/bin", "/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin"}
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+		}
+		return dirs
 	}
 }
 

@@ -25,6 +25,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	agentv1 "pwnbox/runtime/api/agent/v1"
 	gbconfig "pwnbox/runtime/pkg/config"
 	"pwnbox/runtime/pkg/container"
@@ -34,9 +37,6 @@ import (
 	"pwnbox/runtime/pkg/portutil"
 	sysprocess "pwnbox/runtime/pkg/sys/process"
 	vmlib "pwnbox/runtime/pkg/vm"
-	"github.com/spf13/cobra"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const (
@@ -822,10 +822,10 @@ func (s *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{
-		"ready":        true,
-		"version":      version,
-		"socket":       pwnboxSockPath(),
-		"address":      pwnboxTCPAddr(),
+		"ready":   true,
+		"version": version,
+		"socket":  pwnboxSockPath(),
+		"address": pwnboxTCPAddr(),
 		// home 随 health 明文返回（该端点本就免鉴权，只暴露目录名），
 		// 桌面端据此判断「这个端口上应答的是不是我那个数据目录的实例」。
 		"home":         gbconfig.BaseDir(),
@@ -1528,11 +1528,11 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 	if err := validatePortPublishesWithUsage(req.ID, req.Network, req.Ports, portUsage.owners); err != nil {
 		return nil, err
 	}
-	requestedArch := normalizeRuntimeArch(req.Arch)
-	imagePlatform := ""
-	if requestedArch != "" && requestedArch != "auto" {
-		imagePlatform = platformForArch(requestedArch)
+	requestedArch, err := validateRuntimeArch(req.Arch)
+	if err != nil {
+		return nil, err
 	}
+	imagePlatform := platformForArch(requestedArch)
 	// 拉镜像与 VM 启动可能耗时数分钟，在 s.mu 之外执行；resolveVMState 内部走 per-VM 锁，
 	// 与 /v1/vm/ensure 共用，并发 create 同一架构只起一台 VM
 	if ref, err := image.ParseImageReference(req.Image); err == nil {
@@ -2725,7 +2725,11 @@ func (s *daemonServer) handleVMEnsure(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	arch := normalizeRuntimeArch(req.Arch)
+	arch, err := validateRuntimeArch(req.Arch)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" || isDefaultVMName(name) {
 		name = defaultVMNameForArch(arch)
@@ -2737,12 +2741,12 @@ func (s *daemonServer) handleVMEnsure(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := vmEnsureResponse{Name: name, Arch: arch, Running: true}
-	if resp.Arch == "" || resp.Arch == "auto" {
-		if state, err := getDaemon().GetState(name); err == nil {
-			resp.Arch = normalizeRuntimeArch(state.Arch)
+	if state, err := getDaemon().GetState(name); err == nil {
+		if stateArch := normalizeRuntimeArch(state.Arch); stateArch != "" && stateArch != "auto" {
+			resp.Arch = stateArch
 		}
 	}
-	if resp.Arch == "" || resp.Arch == "auto" {
+	if resp.Arch == "" {
 		resp.Arch = hostRuntimeArch()
 	}
 	writeJSON(w, http.StatusOK, resp)

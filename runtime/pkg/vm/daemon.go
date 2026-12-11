@@ -16,6 +16,7 @@ import (
 
 	agentv1 "pwnbox/runtime/api/agent/v1"
 	gbconfig "pwnbox/runtime/pkg/config"
+	"pwnbox/runtime/pkg/paths"
 	sysprocess "pwnbox/runtime/pkg/sys/process"
 	"pwnbox/runtime/pkg/vm/qemusetup"
 )
@@ -191,6 +192,7 @@ func (d *Daemon) Start(name, kernelPath, initrdPath, arch string, memory int64, 
 	if arch == "" {
 		arch = runtime.GOARCH
 	}
+	arch = paths.NormalizeArch(arch)
 
 	// 确保 QEMU 可用（自动安装）
 	qemuBin, err := qemusetup.EnsureQEMU(arch)
@@ -301,7 +303,7 @@ func (d *Daemon) runQEMU(name, qemuBin string, args []string, qemuAccel, arch st
 		return nil, nil, err
 	}
 
-	logFd, err := os.Create(logFile)
+	logFd, err := openPrivateLogFile(logFile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create log file: %w", err)
 	}
@@ -396,7 +398,7 @@ func (d *Daemon) runQEMU(name, qemuBin string, args []string, qemuAccel, arch st
 
 // chooseAccel 根据环境与架构选择 QEMU 加速器。
 func chooseAccel(qemuBin, arch string) string {
-	if arch != runtime.GOARCH {
+	if paths.NormalizeArch(arch) != paths.NormalizeArch(runtime.GOARCH) {
 		return "tcg"
 	}
 	if forced := strings.ToLower(strings.TrimSpace(os.Getenv("PWNBOX_QEMU_ACCEL"))); forced != "" {
@@ -460,6 +462,7 @@ func qemuBiosDirArgs(qemuBin string) []string {
 
 // buildQEMUBootArgs 构造启动/恢复 VM 的 QEMU 参数（不含日志与 -incoming）。
 func buildQEMUBootArgs(qemuAccel, arch string, memory int64, cpus, agentPort, hostRegistryPort int, kernelPath, initrdPath, tokenPath, diskPath, monitorAddr string) []string {
+	arch = paths.NormalizeArch(arch)
 	args := []string{"-nographic"}
 
 	if arch == "arm64" {
@@ -584,11 +587,24 @@ func qemuArgsWithAccel(args []string, accel string) []string {
 	return out
 }
 
+func openPrivateLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func startQEMUFallback(qemuBin string, args []string, logFile string, failedAccel string, startErr error) (*exec.Cmd, <-chan error, error) {
-	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFd, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open QEMU log for fallback: %w", err)
 	}
+	_ = logFd.Chmod(0o600)
 	if startErr != nil {
 		_, _ = fmt.Fprintf(logFd, "\nQEMU accel %s start failed: %v\n", failedAccel, startErr)
 	}
@@ -842,7 +858,7 @@ func (d *Daemon) qemuProcessMatchesState(state *VMState) bool {
 }
 
 func (d *Daemon) isAlive(pid int) bool {
-	return isProcessAlive(pid) && isQEMUProcess(pid)
+	return isProcessAlive(pid) && !isZombieProcess(pid) && isQEMUProcess(pid)
 }
 
 func (d *Daemon) IsAlive(pid int) bool {
