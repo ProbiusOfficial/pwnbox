@@ -122,8 +122,8 @@ jobs:
 
   app-macos:
     name: App & Runtime (macOS)
-    # macos-13 / macos-14 已退役（macos-14 调度直接报 configuration not supported）。
-    runs-on: macos-15
+    # 使用 GitHub 当前 GA 的 macOS arm64 标签，避免固定版本 runner 长时间排队。
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
