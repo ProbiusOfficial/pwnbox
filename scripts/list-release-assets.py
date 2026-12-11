@@ -56,8 +56,11 @@ def main():
         if not os.path.exists(path):
             missing.append(rel)
             continue
-        # 统一输出正斜杠，PowerShell 的 Test-Path 同样认
-        print(rel.replace(os.sep, "/"))
+        # 输出「相对仓库根」的路径（dist/...），调用方（workflow 的 Test-Path / gh）
+        # 都以仓库根为工作目录。之前输出的是相对 dist/ 的路径，Test-Path 全 False，
+        # 资产被静默过滤成空列表，发布步骤就只剩一句「没有找到任何可上传的资产」。
+        out = os.path.relpath(path, ROOT).replace(os.sep, "/")
+        print(out)
     for rel in missing:
         print(f"warning: 缺少资产 {rel}", file=sys.stderr)
 
