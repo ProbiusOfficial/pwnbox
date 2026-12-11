@@ -515,10 +515,21 @@ func qemuSearchDirs(exe string) []string {
 		add(filepath.Join(dir, "qemu", "bin"))
 		add(filepath.Join(dir, "qemu"))
 	}
-	add(filepath.Join(os.Getenv("ProgramFiles"), "qemu"))
-	add(filepath.Join(os.Getenv("ProgramFiles(x86)"), "qemu"))
-	add(filepath.Join(os.Getenv("LocalAppData"), "Programs", "qemu"))
+	for _, d := range systemQEMUDirs() {
+		add(d)
+	}
 	return out
+}
+
+func findQEMUBinary(exe string) string {
+	qemuName := qemuBinaryName()
+	for _, dir := range qemuSearchDirs(exe) {
+		p := filepath.Join(dir, qemuName)
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
 }
 
 // ---------- 路径合法性 ----------

@@ -151,7 +151,7 @@ func validateQemuDir(dir string) error {
 		return fmt.Errorf("QEMU 目录不存在或是文件：%s", dir)
 	}
 	if found := qemuExecutableDirIn(dir); found == "" {
-		return fmt.Errorf("这个目录里没有 qemu-system-*.exe：%s\n请选 QEMU 安装目录下的 bin（或包含可执行文件的目录）", dir)
+		return fmt.Errorf("这个目录里没有 %s：%s\n请选 QEMU 安装目录下的 bin（或包含可执行文件的目录）", qemuExecutableGlob(), dir)
 	}
 	return nil
 }
@@ -227,13 +227,12 @@ func qemuExecutableDir(exe string) string {
 }
 
 func qemuExecutableDirIn(dir string) string {
-	names := []string{"qemu-system-x86_64.exe", "qemu-system-aarch64.exe"}
-	for _, name := range names {
+	for _, name := range qemuExecutableNames() {
 		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
 			return dir
 		}
 	}
-	if matches, _ := filepath.Glob(filepath.Join(dir, "qemu-system-*.exe")); len(matches) > 0 {
+	if matches, _ := filepath.Glob(filepath.Join(dir, qemuExecutableGlob())); len(matches) > 0 {
 		return dir
 	}
 	return ""

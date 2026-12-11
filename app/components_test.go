@@ -92,14 +92,14 @@ func TestApplyUpdateDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "pwnbox.exe"), oldExe, 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, appBinaryName()), oldExe, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	m := ManifestV3{
 		Schema: 3,
 		App: ManifestApp{
-			Version: "9.9.9", Asset: "pwnbox.exe",
+			Version: "9.9.9", Asset: appBinaryName(),
 			Size: int64(len(newExe)), Sha256: sum(newExe),
 			Patches: []ManifestPatch{{From: appVersion, Asset: "delta.bsdiff",
 				Size: int64(len(patch)), Sha256: sum(patch)}},
@@ -121,7 +121,7 @@ func TestApplyUpdateDelta(t *testing.T) {
 	if err := a.applyUpdateTo(dir, false); err != nil {
 		t.Fatalf("applyUpdateTo: %v", err)
 	}
-	got, _ := os.ReadFile(filepath.Join(dir, "pwnbox.exe"))
+	got, _ := os.ReadFile(filepath.Join(dir, appBinaryName()))
 	if !bytes.Equal(got, newExe) {
 		t.Fatalf("更新后不一致：%d 字节 vs %d", len(got), len(newExe))
 	}
@@ -135,22 +135,22 @@ func TestApplyUpdateFallsBackToFullExe(t *testing.T) {
 	dir := t.TempDir()
 	oldExe, _ := os.ReadFile("testdata/old.bin")
 	newExe, _ := os.ReadFile("testdata/new.bin")
-	if err := os.WriteFile(filepath.Join(dir, "pwnbox.exe"), oldExe, 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, appBinaryName()), oldExe, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	m := ManifestV3{
 		Schema: 3,
 		App: ManifestApp{
-			Version: "9.9.9", Asset: "pwnbox.exe",
+			Version: "9.9.9", Asset: appBinaryName(),
 			Size: int64(len(newExe)), Sha256: sum(newExe),
 			Patches: []ManifestPatch{{From: appVersion, Asset: "bad.bsdiff",
 				Size: 5, Sha256: sum([]byte("bad!!"))}},
 		},
 	}
 	srv := newReleaseServer(t, m, map[string][]byte{
-		"bad.bsdiff": []byte("bad!!"),
-		"pwnbox.exe": newExe,
+		"bad.bsdiff":    []byte("bad!!"),
+		appBinaryName(): newExe,
 	})
 	defer srv.Close()
 	t.Setenv("PWNBOX_UPDATE_URL", srv.URL+"/manifest.json")
@@ -159,7 +159,7 @@ func TestApplyUpdateFallsBackToFullExe(t *testing.T) {
 	if err := a.applyUpdateTo(dir, false); err != nil {
 		t.Fatalf("应当退回完整 exe 并成功：%v", err)
 	}
-	got, _ := os.ReadFile(filepath.Join(dir, "pwnbox.exe"))
+	got, _ := os.ReadFile(filepath.Join(dir, appBinaryName()))
 	if !bytes.Equal(got, newExe) {
 		t.Fatal("退回完整 exe 后仍未更新")
 	}

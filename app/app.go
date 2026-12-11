@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -220,7 +219,7 @@ func (a *App) releaseSandbox() {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "vm", "stop", vmName)
 	cmd.Env = BuildRuntimeEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	hideWindow(cmd)
 	_, _ = cmd.CombinedOutput()
 }
 func (a *App) shutdown(ctx context.Context) {
@@ -1236,7 +1235,7 @@ func (a *App) OpenRawLog() error {
 		return err
 	}
 	_ = f.Close()
-	return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path).Start()
+	return openFile(path)
 }
 
 func (a *App) stopRawServer() {
@@ -1379,7 +1378,7 @@ func startDaemonProcessAt(addr string) error {
 	}
 	cmd := exec.Command(path, "daemon", "start")
 	cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr})
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	hideWindow(cmd)
 	// daemon start 自身会 daemonize 并立即返回 0，因此这里可以安全等待其结束以拿到失败原因。
 	out, err := cmd.CombinedOutput()
 	if err != nil && !strings.Contains(string(out), "already running") {
@@ -1404,15 +1403,16 @@ func runtimePath() (string, error) {
 	}
 	dir := filepath.Dir(exe)
 	// 同级（分发包形态）优先，其次向上逐层找 runtime/ 目录（开发时 app/build/bin 深三层）。
-	candidates := []string{filepath.Join(dir, "runtime_windows_amd64.exe")}
+	rtName := runtimeBinaryName()
+	candidates := []string{filepath.Join(dir, rtName)}
 	for up := 1; up <= 4; up++ {
 		prefix := dir
 		for i := 0; i < up; i++ {
 			prefix = filepath.Join(prefix, "..")
 		}
 		candidates = append(candidates,
-			filepath.Join(prefix, "runtime", "runtime_windows_amd64.exe"),
-			filepath.Join(prefix, "runtime_windows_amd64.exe"),
+			filepath.Join(prefix, "runtime", rtName),
+			filepath.Join(prefix, rtName),
 		)
 	}
 	for _, p := range candidates {
@@ -1553,14 +1553,9 @@ func (a *App) EnvStatus() EnvStatus {
 	}
 
 	// QEMU：与 runtime 侧完全一致的搜索顺序（pkg/paths），不再另写一套候选。
-	qemuName := "qemu-system-x86_64"
-	for _, dir := range qemuSearchDirs(exe) {
-		p := filepath.Join(dir, qemuName+".exe")
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			st.QemuOK = true
-			st.QemuPath = p
-			break
-		}
+	if p := findQEMUBinary(exe); p != "" {
+		st.QemuOK = true
+		st.QemuPath = p
 	}
 
 	// 启动资产：initramfs 与内核，缺一 VM 起不来。
@@ -1712,13 +1707,15 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if len(setupAssets) == 0 {
 		return fmt.Errorf("安装包里缺少启动资产（assets 目录下没有 initramfs/vmlinuz）")
 	}
-	runtimeSrc := filepath.Join(srcDir, "runtime_windows_amd64.exe")
-	runtimeDst := filepath.Join(installDir, "runtime_windows_amd64.exe")
+	rtName := runtimeBinaryName()
+	appName := appBinaryName()
+	runtimeSrc := filepath.Join(srcDir, rtName)
+	runtimeDst := filepath.Join(installDir, rtName)
 	copyRuntime := !samePath(runtimeSrc, runtimeDst)
 	qemuSrc := filepath.Join(srcDir, "qemu")
 	qemuDst := filepath.Join(installDir, "qemu")
 	copyQemu := !samePath(qemuSrc, qemuDst)
-	destExe := filepath.Join(installDir, "pwnbox.exe")
+	destExe := filepath.Join(installDir, appName)
 	needRestart := !samePath(exe, destExe)
 	total := int64(0)
 	if copyRuntime {
@@ -1802,7 +1799,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	// 6) 若安装到别处，把自身复制过去，下次从新位置启动
 	if needRestart {
 		if err := copyFileProgress(exe, destExe, "exe", &done, emit); err != nil {
-			return fmt.Errorf("释放 pwnbox.exe 失败: %w", err)
+			return fmt.Errorf("释放 %s 失败: %w", appName, err)
 		}
 	}
 	emit("exe", done)
@@ -1813,7 +1810,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	emit("daemon", total)
 
 	// 8) 启动 daemon 并等它就绪
-	rt := filepath.Join(installDir, "runtime_windows_amd64.exe")
+	rt := filepath.Join(installDir, rtName)
 	if _, err := os.Stat(rt); err != nil {
 		rt, _ = runtimePath()
 	}
@@ -1850,7 +1847,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		}
 		cmd := exec.Command(rt, "daemon", "start")
 		cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr, "PWNBOX_HOME": dataDir})
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		hideWindow(cmd)
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil && !strings.Contains(string(out), "already running") {
 			return fmt.Errorf("本地服务启动失败（端口 %s 可能被占用）：%v %s", addr, runErr, strings.TrimSpace(string(out)))
@@ -1871,9 +1868,9 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	emit("done", total)
 
 	if needRestart {
-		next := exec.Command(filepath.Join(installDir, "pwnbox.exe"))
+		next := exec.Command(destExe)
 		next.Dir = installDir
-		next.SysProcAttr = &syscall.SysProcAttr{HideWindow: false, CreationFlags: 0x00000008}
+		detachProcess(next)
 		if err := next.Start(); err != nil {
 			return fmt.Errorf("安装完成，但从新位置启动失败: %w", err)
 		}
@@ -1929,7 +1926,7 @@ func (a *App) OpenDataDir() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return exec.Command("explorer.exe", dir).Start()
+	return openDir(dir)
 }
 
 // SetDataDir 持久化新的数据目录；迁移时把镜像/内核/QEMU 一并搬过去，避免重建后无镜像可用。
@@ -2100,7 +2097,7 @@ func readPref(name string) (string, error) {
 	if err == nil {
 		return strings.TrimSpace(string(data)), nil
 	}
-	if legacy := legacyPrefPath(name); legacy != "" && !strings.EqualFold(legacy, prefPath(name)) {
+	if legacy := legacyPrefPath(name); legacy != "" && !samePath(legacy, prefPath(name)) {
 		if b, e2 := os.ReadFile(legacy); e2 == nil {
 			return strings.TrimSpace(string(b)), nil
 		}
@@ -2261,10 +2258,6 @@ func writeFrame(w io.Writer, frameType byte, payload []byte) error {
 
 // ---------- 安装用文件操作小工具 ----------
 
-func samePath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-}
-
 func fileSize(p string) int64 {
 	if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 		return fi.Size()
@@ -2319,10 +2312,14 @@ func copyFileProgress(src, dst, phase string, done *int64, emit func(string, int
 		return err
 	}
 	defer in.Close()
+	mode := os.FileMode(0o644)
+	if st, serr := in.Stat(); serr == nil {
+		mode = st.Mode().Perm()
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
