@@ -1,5 +1,5 @@
 {
-  "runtime": "1.0.3",
+  "runtime": "1.0.4",
   "qemu": "8.2.0-r2",
   "kernel": "6.12-lts-r1",
   "image": "ubuntu24-r3"
