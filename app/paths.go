@@ -236,7 +236,8 @@ func containsPath(list []string, p string) bool {
 // ---------- app → runtime 环境契约 ----------
 
 // BuildRuntimeEnv 是 app 调 runtime 时唯一的环境构造器。
-// startDaemonProcess / releaseSandbox / InstallTo 全部走它，杜绝「改了一处漏两处」。
+// startDaemonProcess / releaseSandbox / InstallTo 全部走它；完整包的 canonical QEMU
+// 也在这里注入 PWNBOX_QEMU_DIR，避免 runtime 仍只搜索 Contents/MacOS。
 func BuildRuntimeEnv() []string {
 	s := loadSettings()
 	env := append([]string{}, os.Environ()...)
@@ -248,7 +249,13 @@ func BuildRuntimeEnv() []string {
 		env = append(env, "PWNBOX_RUNTIME="+v)
 	}
 	if v := strings.TrimSpace(s.QemuDir); v != "" {
-		env = append(env, "PWNBOX_QEMU_DIR="+v)
+		env = setEnv(env, "PWNBOX_QEMU_DIR", v)
+	} else if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR")) == "" {
+		if exe, err := os.Executable(); err == nil {
+			if qemu, ok := bundledQEMUFilesForCurrentPayload(exe); ok {
+				env = setEnv(env, "PWNBOX_QEMU_DIR", filepath.Dir(qemu.System))
+			}
+		}
 	}
 	if v := strings.TrimSpace(s.QemuBios); v != "" {
 		env = append(env, "PWNBOX_QEMU_BIOS="+v)
@@ -523,10 +530,16 @@ func setupAssetFiles(assetsSrc string) []string {
 	if len(out) > 0 {
 		return out
 	}
+	seen := make(map[string]bool, 4)
 	for _, pattern := range []string{"initramfs-*.img", "initramfs-*.build-version", "vmlinuz-*", "vmlinuz-*.info"} {
 		matches, _ := filepath.Glob(filepath.Join(assetsSrc, pattern))
 		for _, m := range matches {
-			out = append(out, filepath.Base(m))
+			name := filepath.Base(m)
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
 		}
 	}
 	return out
@@ -548,7 +561,8 @@ func kernelTagFromAssets(files []string) string {
 }
 
 // qemuSearchDirs 与 runtime/pkg/paths 的 QEMUDirs() 保持相同顺序，
-// 确保桌面端自检结果与 runtime 实际解析结果一致。
+// 确保桌面端自检结果与 runtime 实际解析结果一致。应用包层使用 canonical payload 根：
+// macOS 为 Contents/Resources/payload，Windows/Linux 为 exe 同级目录。
 // 系统位置一律通过 ProgramFiles 等环境变量获取，不硬编码 C:\。
 func qemuSearchDirs(exe string) []string {
 	s := loadSettings()
@@ -572,10 +586,8 @@ func qemuSearchDirs(exe string) []string {
 	for _, dir := range bundledQEMUDirs(home) {
 		add(dir)
 	}
-	if exe != "" {
-		for _, dir := range bundledQEMUDirs(filepath.Dir(exe)) {
-			add(dir)
-		}
+	for _, dir := range bundledQEMUDirs(bundledPayloadRootForCurrent(exe)) {
+		add(dir)
 	}
 	for _, d := range systemQEMUDirs() {
 		add(d)

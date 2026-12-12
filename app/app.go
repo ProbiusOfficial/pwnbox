@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -293,10 +294,8 @@ func (a *App) UseImage(tag string) error {
 	return nil
 }
 
-// ImportImage 让用户选择一个离线 OCI 镜像包并导入。
-// 返回零值 ImageInfo 表示用户取消了选择。
-// bundledImagePath 找随包携带的工具链镜像（分发包里的 assets\*.oci.tar）。
-// 单文件安装器形态没有 assets/ 目录，返回空字符串。
+// bundledImagePath 查找随包携带的工具链镜像（assets/*.oci.tar）。
+// 在线安装包没有 assets/ 目录时返回空字符串。
 func bundledImagePath(dir string) string {
 	cands, _ := filepath.Glob(filepath.Join(dir, "assets", "*.oci.tar"))
 	if len(cands) == 0 {
@@ -306,15 +305,100 @@ func bundledImagePath(dir string) string {
 	return cands[0]
 }
 
-// ImportBundledImage 直接用包内镜像导入，省掉学员在文件对话框里翻目录。
+func bundledImageManifestFile(m *ManifestV3) (ManifestFile, error) {
+	if m == nil {
+		return ManifestFile{}, fmt.Errorf("当前组件清单不可用，无法校验包内镜像")
+	}
+	component, err := m.componentForOperation("image")
+	if err != nil {
+		return ManifestFile{}, fmt.Errorf("当前组件清单没有可用的 image 组件，无法校验包内镜像: %w", err)
+	}
+	if len(component.Files) == 0 {
+		return ManifestFile{}, fmt.Errorf("当前组件清单的 image.files 为空，无法校验包内镜像")
+	}
+	expected := component.Files[0]
+	if expected.Size <= 0 {
+		return ManifestFile{}, fmt.Errorf("当前组件清单的 image.files[0].size 无效，无法校验包内镜像")
+	}
+	expected.Sha256 = strings.TrimSpace(expected.Sha256)
+	decoded, err := hex.DecodeString(expected.Sha256)
+	if err != nil || len(decoded) != 32 {
+		return ManifestFile{}, fmt.Errorf("当前组件清单的 image.files[0].sha256 无效，无法校验包内镜像")
+	}
+	return expected, nil
+}
+
+func verifyBundledImageFile(path string, expected ManifestFile) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("读取包内镜像失败: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("包内镜像不是普通文件: %s", path)
+	}
+	if st.Size() != expected.Size {
+		return fmt.Errorf("包内镜像大小与当前清单不符（实际 %d，期望 %d）", st.Size(), expected.Size)
+	}
+	got, err := fileSHASum(path)
+	if err != nil {
+		return fmt.Errorf("计算包内镜像 SHA-256 失败: %w", err)
+	}
+	if !strings.EqualFold(got, expected.Sha256) {
+		return fmt.Errorf("包内镜像 SHA-256 与当前清单不符")
+	}
+	return nil
+}
+
+// selectBundledImageFile 优先使用构建时嵌入的当前 channel 清单。
+// 只有内嵌快照不可用（或没有可用 image.files[0] 元数据）时，才调用 fallback。
+func selectBundledImageFile(embedded *ManifestV3, embeddedErr error, fallback func() (*ManifestV3, error)) (ManifestFile, error) {
+	embeddedReason := embeddedErr
+	if embeddedReason == nil {
+		if expected, err := bundledImageManifestFile(embedded); err == nil {
+			return expected, nil
+		} else {
+			embeddedReason = err
+		}
+	}
+	if fallback == nil {
+		return ManifestFile{}, fmt.Errorf("内嵌组件清单不可用，且没有回退清单: %w", embeddedReason)
+	}
+	fallbackManifest, err := fallback()
+	if err != nil {
+		return ManifestFile{}, fmt.Errorf("内嵌组件清单不可用（%v），回退清单也不可用: %w", embeddedReason, err)
+	}
+	expected, err := bundledImageManifestFile(fallbackManifest)
+	if err != nil {
+		return ManifestFile{}, fmt.Errorf("内嵌组件清单不可用（%v），回退清单的 image 元数据也不可用: %w", embeddedReason, err)
+	}
+	return expected, nil
+}
+
+func bundledImageFileFromManifests() (ManifestFile, error) {
+	embedded, embeddedErr := parseEmbeddedManifest()
+	return selectBundledImageFile(embedded, embeddedErr, loadManifest)
+}
+
+func verifyBundledImage(path string) error {
+	expected, err := bundledImageFileFromManifests()
+	if err != nil {
+		return fmt.Errorf("当前组件清单不可用，无法校验包内镜像: %w", err)
+	}
+	return verifyBundledImageFile(path, expected)
+}
+
+// ImportBundledImage 校验并导入包内镜像，省掉在文件对话框里翻找 assets 目录。
 func (a *App) ImportBundledImage() (ImageInfo, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return ImageInfo{}, err
 	}
-	p := bundledImagePath(filepath.Dir(exe))
+	p := bundledImagePath(bundledPayloadRootFor(goruntime.GOOS, exe))
 	if p == "" {
-		return ImageInfo{}, fmt.Errorf("安装包里没有找到镜像文件（assets\\*.oci.tar）")
+		return ImageInfo{}, fmt.Errorf("安装包里没有找到镜像文件（assets/*.oci.tar）")
+	}
+	if err := verifyBundledImage(p); err != nil {
+		return ImageInfo{}, err
 	}
 	return a.importImageFrom(p)
 }
@@ -339,8 +423,26 @@ func (a *App) ImportImage() (ImageInfo, error) {
 // 同一个 545MB 包：界面被拖到「未响应」，daemon 还要抢同一把导入锁，最后表现为闪退。
 var importMu sync.Mutex
 
-// importImageFrom 流式上传镜像包。不能先 ReadFile：单个包 500MB+，会顶满内存。
+// importImageFrom 确保当前 daemon 就绪后，把镜像包流式上传到它。
 func (a *App) importImageFrom(path string) (ImageInfo, error) {
+	if err := a.ensureDaemon(); err != nil {
+		return ImageInfo{}, err
+	}
+	token, err := readAdminToken()
+	if err != nil {
+		return ImageInfo{}, err
+	}
+	return a.importImageFromAt(path, daemonAddress(), token)
+}
+
+// importImageFromAt 使用调用方已经确认的 daemon 地址和 token，供安装流程连接目标数据目录。
+// 不能先 ReadFile：单个镜像包 500MB+，会顶满内存。
+func (a *App) importImageFromAt(path, addr, token string) (ImageInfo, error) {
+	ref := a.CurrentImage()
+	return a.importImageFromAtRef(path, addr, token, ref)
+}
+
+func (a *App) importImageFromAtRef(path, addr, token, ref string) (ImageInfo, error) {
 	if !importMu.TryLock() {
 		return ImageInfo{}, fmt.Errorf("正在导入镜像，请等待当前导入完成")
 	}
@@ -356,26 +458,22 @@ func (a *App) importImageFrom(path string) (ImageInfo, error) {
 	if err != nil {
 		return ImageInfo{}, err
 	}
-	if st.IsDir() {
+	if !st.Mode().IsRegular() {
 		return ImageInfo{}, fmt.Errorf("请选择一个镜像包文件")
 	}
 	total := st.Size()
-
-	if err := a.ensureDaemon(); err != nil {
-		return ImageInfo{}, err
-	}
-	token, err := readAdminToken()
-	if err != nil {
-		return ImageInfo{}, err
+	addr = strings.TrimSpace(addr)
+	token = strings.TrimSpace(token)
+	if addr == "" || token == "" {
+		return ImageInfo{}, fmt.Errorf("daemon 地址或认证信息为空")
 	}
 
-	ref := a.CurrentImage()
+	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		ref = containerImg
 	}
-
 	req, err := http.NewRequest(http.MethodPost,
-		"http://"+daemonAddress()+"/v1/images/load?tag="+url.QueryEscape(ref),
+		"http://"+addr+"/v1/images/load?tag="+url.QueryEscape(ref),
 		&importProgressReader{r: f, total: total, ctx: a.ctx})
 	if err != nil {
 		return ImageInfo{}, err
@@ -400,16 +498,52 @@ func (a *App) importImageFrom(path string) (ImageInfo, error) {
 	}
 
 	var raw struct {
-		Digest string `json:"digest"`
-		Tag    string `json:"tag"`
+		Digest string      `json:"digest"`
+		Tag    string      `json:"tag"`
+		Images []ImageInfo `json:"images"`
 	}
 	_ = json.Unmarshal(body, &raw)
+	if len(raw.Images) > 0 {
+		raw.Digest = raw.Images[0].Digest
+		raw.Tag = raw.Images[0].Tag
+	}
 
 	name, tag := ref, ""
 	if i := strings.LastIndex(ref, ":"); i > 0 {
 		name, tag = ref[:i], ref[i+1:]
 	}
+	if strings.TrimSpace(raw.Tag) != "" {
+		tag = strings.TrimSpace(raw.Tag)
+	}
 	return ImageInfo{Name: name, Tag: tag, Digest: raw.Digest, Size: total}, nil
+}
+
+// ensureBundledImageImported 在目标 daemon 中重新导入包内镜像。
+// full 安装每次都按内嵌清单校验并上传，固定使用默认 containerImg；返回 true 表示本次完成导入。
+func (a *App) ensureBundledImageImported(srcDir, addr, token string) (bool, error) {
+	path := bundledImagePath(srcDir)
+	if path == "" {
+		return false, fmt.Errorf("安装包里没有找到镜像文件（assets/*.oci.tar）")
+	}
+	if err := verifyBundledImage(path); err != nil {
+		return false, err
+	}
+	if _, err := a.importImageFromAtRef(path, addr, token, containerImg); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ensureInstallBundledImage 兼容没有镜像 tar 的旧式 full payload。
+// 只有发现包内镜像时才发 image 事件并访问 daemon；显式 ImportBundledImage 仍单独负责报错。
+func (a *App) ensureInstallBundledImage(srcDir, addr, token string, emit func()) (bool, error) {
+	if bundledImagePath(srcDir) == "" {
+		return false, nil
+	}
+	if emit != nil {
+		emit()
+	}
+	return a.ensureBundledImageImported(srcDir, addr, token)
 }
 
 // importProgressReader 按 300ms 节流上报进度，避免逐块事件把前端淹了。
@@ -1577,10 +1711,10 @@ type EnvStatus struct {
 	// macOS .app 使用 ~/Library/Application Support/pwnbox/data。前端不自行猜 home 路径。
 	DefaultDataDir string `json:"default_data_dir"`
 	InstallDir     string `json:"install_dir"`
-	// PayloadOK 表示当前 exe 旁边带着可释放的 qemu/ 与 assets/（分发包或 SFX 解压目录）。
+	// PayloadOK 表示 canonical payload 根目录带着可释放的 qemu/ 与 assets/，或存在 SFX 内嵌 payload。
 	PayloadOK  bool   `json:"payload_ok"`
 	PayloadDir string `json:"payload_dir"`
-	// BundleImage 是随包携带的镜像 tar 路径（分发包里的 assets\*.oci.tar）。
+	// BundleImage 是随包携带的镜像 tar 路径（分发包里的 assets/*.oci.tar）。
 	// 非空时向导第一步就能"用内置镜像"，不用让学员去文件对话框里翻目录。
 	BundleImage string `json:"bundle_image"`
 	// Ready 四项全绿时才算"装好了"。
@@ -1596,9 +1730,10 @@ type EnvStatus struct {
 func (a *App) EnvStatus() EnvStatus {
 	st := EnvStatus{DataDir: currentDataDir(), DefaultDataDir: defaultDataDir()}
 	exe, _ := os.Executable()
+	payloadDir := bundledPayloadRootFor(goruntime.GOOS, exe)
 	if exe != "" {
 		exeDir := filepath.Dir(exe)
-		st.PayloadDir = exeDir
+		st.PayloadDir = payloadDir
 		// 默认安装位置是 ~/.helloctf\pwnbox；已经装在这里时显示真实路径。
 		// 单文件安装包会把自己解到 %TEMP%\pwnbox-payload 再从那里运行，
 		// 所以绝不能把「当前 exe 目录」当成默认安装位置。
@@ -1628,13 +1763,10 @@ func (a *App) EnvStatus() EnvStatus {
 		st.AssetsNote = "initramfs 与内核就绪（" + kernelTagIn(st.DataDir) + "）"
 	}
 
-	// 可释放的 payload
+	// 可释放的 payload：macOS .app 位于 Contents/Resources/payload，Windows/Linux 位于 exe 同级。
 	if exe != "" {
-		dir := filepath.Dir(exe)
-		_, qerr := os.Stat(filepath.Join(dir, "qemu"))
-		_, aerr := os.Stat(filepath.Join(dir, "assets"))
-		st.PayloadOK = (qerr == nil && aerr == nil) || hasEmbeddedPayload()
-		st.BundleImage = bundledImagePath(dir)
+		st.PayloadOK = hasBundledPayloadAt(payloadDir) || hasEmbeddedPayload()
+		st.BundleImage = bundledImagePath(payloadDir)
 	}
 
 	// 镜像：先看磁盘上的 manifest，不依赖 daemon 是否在跑。
@@ -1718,8 +1850,44 @@ func (a *App) PickFolder(title, def string) (string, error) {
 	return strings.TrimSpace(dir), nil
 }
 
-// InstallTo 把当前 exe 旁边的最小运行文件释放到 installDir，启动资产铺到 dataDir。
-// 不处理镜像：镜像由界面「导入离线包」或用户后续操作完成，避免安装包膨胀到 800MB。
+func installProgressDone(total, done int64, hasImage bool, phase string) int64 {
+	if !hasImage || phase == "done" || total <= 0 {
+		return done
+	}
+	limit := total * 9 / 10
+	if done > limit {
+		return limit
+	}
+	return done
+}
+
+var macOpenCombinedOutput = func(cmd *exec.Cmd) ([]byte, error) {
+	return cmd.CombinedOutput()
+}
+
+// startInstalledApp 启动安装后的新实例。macOS 必须等 open 返回并检查状态，
+// 这样 open 失败时旧进程仍可继续运行；裸程序保持异步 Start。
+func startInstalledApp(bundle, destSelf, launchExe, installDir string, pid int) error {
+	if bundle != "" {
+		cmd := exec.Command("/usr/bin/open", "-n", destSelf, "--args", fmt.Sprintf("--after-update=%d", pid))
+		cmd.Dir = installDir
+		out, err := macOpenCombinedOutput(cmd)
+		if err != nil {
+			if msg := strings.TrimSpace(string(out)); msg != "" {
+				return fmt.Errorf("macOS open 失败: %w: %s", err, msg)
+			}
+			return fmt.Errorf("macOS open 失败: %w", err)
+		}
+		return nil
+	}
+	cmd := exec.Command(launchExe, fmt.Sprintf("--after-update=%d", pid))
+	cmd.Dir = installDir
+	cmd.SysProcAttr = procAttrs(false)
+	return cmd.Start()
+}
+
+// InstallTo 把完整分发包中的运行文件与启动资产释放到目标目录，
+// 并在目标 daemon 就绪后校验、导入包内 OCI 镜像（旧 payload 没有镜像时跳过）。
 func (a *App) InstallTo(installDir, dataDir string) error {
 	installDir = strings.TrimSpace(installDir)
 	dataDir = strings.TrimSpace(dataDir)
@@ -1734,9 +1902,6 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if err := validateSetupPaths(installDir, dataDir); err != nil {
 		return err
 	}
-	srcDir := filepath.Dir(exe)
-	_ = srcDir
-
 	if err := os.MkdirAll(installDir, 0o755); err != nil {
 		return fmt.Errorf("创建安装目录失败: %w", err)
 	}
@@ -1746,7 +1911,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		}
 	}
 
-	// payload 源：分发包直接用 exe 同级目录；单文件安装包先展开到临时目录
+	// payload 源：macOS 用 Contents/Resources/payload，Windows/Linux 用 exe 同级；单文件包先展开到临时目录。
 	srcDir, tempPayload, err := payloadRoot(func(done, total int64) {
 		runtime.EventsEmit(a.ctx, "pwnbox:install", map[string]any{
 			"phase": "unpack", "done": done, "total": total,
@@ -1759,11 +1924,12 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		defer func() { _ = os.RemoveAll(srcDir) }()
 	}
 
-	// 统计"实际会复制"的字节数：原地安装时 runtime/qemu 不复制就不计入，
-	// assets 里那个 545MB 的镜像 tar 也不计入（它不随安装释放）。
+	// 统计“实际会复制”的字节数：原地安装时 runtime/qemu 不复制就不计入；
+	// assets 里的镜像 tar 由 daemon 直接读取，也不计入文件释放进度。
 	// 注意分母与分子必须用同一份清单：之前 runtime 计进了 total 却没累加进 done，
 	// 进度条永远到不了 100%，最后会停在 90% 让人以为卡死。
 	assetsSrc := filepath.Join(srcDir, "assets")
+	hasBundledImage := bundledImagePath(srcDir) != ""
 	// 资产清单按「已知名 -> 通配兜底」解析：内核升版本后不必再回来改这里。
 	setupAssets := setupAssetFiles(assetsSrc)
 	if len(setupAssets) == 0 {
@@ -1811,8 +1977,9 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		total = 1
 	}
 	emit := func(phase string, done int64) {
+		reportedDone := installProgressDone(total, done, hasBundledImage, phase)
 		runtime.EventsEmit(a.ctx, "pwnbox:install", map[string]any{
-			"phase": phase, "done": done, "total": total,
+			"phase": phase, "done": reportedDone, "total": total,
 		})
 	}
 	var done int64
@@ -1826,15 +1993,16 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	}
 	emit("runtime", done)
 
-	// 2) QEMU（包内便携版）
-	if _, serr := os.Stat(qemuSrc); serr == nil {
-		if copyQemu {
-			if err := copyTreeProgress(qemuSrc, qemuDst, &done, emit); err != nil {
-				return fmt.Errorf("释放 QEMU 失败: %w", err)
-			}
+	// 2) QEMU（包内便携版）：system provider 的宽搜索不能代替包内组件完整性。
+	if _, ok := bundledQEMUFilesIn(
+		bundledQEMUDirsFor(srcDir, goruntime.GOOS, goruntime.GOARCH), nil, goruntime.GOOS,
+	); !ok {
+		return fmt.Errorf("安装包内的 QEMU 不完整：需要 qemu-system-x86_64、qemu-img 与 x86 BIOS")
+	}
+	if copyQemu {
+		if err := copyTreeProgress(qemuSrc, qemuDst, "qemu", &done, emit); err != nil {
+			return fmt.Errorf("释放 QEMU 失败: %w", err)
 		}
-	} else if goruntime.GOOS == "windows" || findQEMUBinary(exe) == "" {
-		return fmt.Errorf("找不到 qemu 目录，请在分发包内运行安装")
 	}
 	emit("qemu", done)
 
@@ -1875,7 +2043,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	// 6) 若安装到别处，复制裸程序或完整 .app，下次从新位置启动。
 	if needRestart {
 		if bundle != "" {
-			if err := copyTreeProgress(bundle, destSelf, &done, emit); err != nil {
+			if err := copyTreeProgress(bundle, destSelf, "exe", &done, emit); err != nil {
 				return fmt.Errorf("释放 %s 失败: %w", filepath.Base(bundle), err)
 			}
 		} else if err := copyFileProgress(exe, destSelf, "exe", &done, emit); err != nil {
@@ -1886,7 +2054,8 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 
 	// 7) 卸载脚本与 Windows 卸载项（失败不阻断安装，只是少了入口）
 	_ = registerInstall(installDir, dataDir)
-	// 启动服务这段可能等几十秒，先把阶段文字切过去，进度条保持满格
+	// 启动服务这段可能等几十秒；有包内镜像时 emit 会把进度限制在 90%，
+	// 为后续 pwnbox:import 的 90→100 尾段留出空间。
 	emit("daemon", total)
 
 	// 8) 启动 daemon 并等它就绪
@@ -1926,7 +2095,16 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 			}
 		}
 		cmd := exec.Command(rt, "daemon", "start")
-		cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr, "PWNBOX_HOME": dataDir})
+		envOverrides := map[string]string{"PWNBOX_ADDR": addr, "PWNBOX_HOME": dataDir}
+		if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR")) == "" {
+			if qemu, ok := bundledQEMUFilesForPayload(goruntime.GOOS, goruntime.GOARCH, launchExe); ok {
+				envOverrides["PWNBOX_QEMU_DIR"] = filepath.Dir(qemu.System)
+				if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")) == "" {
+					envOverrides["PWNBOX_QEMU_BIOS"] = qemu.BIOSDir
+				}
+			}
+		}
+		cmd.Env = runtimeEnvFor(envOverrides)
 		cmd.SysProcAttr = procAttrs(true)
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil && !strings.Contains(string(out), "already running") {
@@ -1945,20 +2123,25 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	if token == "" {
 		return fmt.Errorf("daemon 未生成 admin.token：请检查 %s 是否可写，或先退出其他 pwnbox 实例后重试", filepath.Join(dataDir, "run"))
 	}
+
+	// 9) daemon 就绪后按目标地址重新导入包内镜像；旧 payload 没有镜像时跳过。
+	imported, err := a.ensureInstallBundledImage(srcDir, addr, token, func() {
+		emit("image", total)
+	})
+	if err != nil {
+		return fmt.Errorf("校验并导入包内镜像失败: %w", err)
+	}
+	if imported {
+		if err := a.setImagePreferenceIn(dataDir, containerImg); err != nil {
+			return fmt.Errorf("写入目标镜像偏好失败: %w", err)
+		}
+	}
 	emit("done", total)
 
 	if needRestart {
 		// 带上旧进程 PID：新实例会先等这里退出再初始化（单实例锁才不会把自己挡掉），
 		// 同时避开「旧 daemon 还没释放端口，新实例已开始探测」的竞态。
-		var next *exec.Cmd
-		if bundle != "" {
-			next = exec.Command("/usr/bin/open", "-n", destSelf, "--args", fmt.Sprintf("--after-update=%d", os.Getpid()))
-		} else {
-			next = exec.Command(launchExe, fmt.Sprintf("--after-update=%d", os.Getpid()))
-			next.SysProcAttr = procAttrs(false)
-		}
-		next.Dir = installDir
-		if err := next.Start(); err != nil {
+		if err := startInstalledApp(bundle, destSelf, launchExe, installDir, os.Getpid()); err != nil {
 			return fmt.Errorf("安装完成，但从新位置启动失败: %w", err)
 		}
 		runtime.Quit(a.ctx)
@@ -2250,12 +2433,29 @@ func readPref(name string) (string, error) {
 	return "", err
 }
 
-func writePref(name, value string) error {
-	p := prefPath(name)
+func writePrefAt(dir, name, value string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("偏好目录为空")
+	}
+	p := filepath.Join(dir, name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(p, []byte(value), 0o644)
+}
+
+func writePref(name, value string) error {
+	return writePrefAt(currentDataDir(), name, value)
+}
+
+func (a *App) setImagePreferenceIn(dataDir, ref string) error {
+	if err := writePrefAt(dataDir, "pwnbox-image", ref); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.image = ref
+	a.mu.Unlock()
+	return nil
 }
 
 func readImagePreference() string {
@@ -2430,8 +2630,8 @@ func copyFileSimple(src, dst string) error {
 	return out.Close()
 }
 
-// copyTreeProgress 递归复制目录，按 4MB 分块累计并节流上报进度。
-func copyTreeProgress(src, dst string, done *int64, emit func(string, int64)) error {
+// copyTreeProgress 递归复制目录，按 4MB 分块累计并使用调用方指定的阶段上报进度。
+func copyTreeProgress(src, dst, phase string, done *int64, emit func(string, int64)) error {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
@@ -2464,7 +2664,7 @@ func copyTreeProgress(src, dst string, done *int64, emit func(string, int64)) er
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		return copyFileProgress(path, target, "qemu", done, emit)
+		return copyFileProgress(path, target, phase, done, emit)
 	})
 }
 

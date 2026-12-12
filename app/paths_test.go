@@ -117,10 +117,11 @@ func TestSetupAssetFilesFallback(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "initramfs-7.0-lts-amd64.img"), "initrd")
 	mustWrite(t, filepath.Join(dir, "vmlinuz-7.0-lts-amd64"), "kernel")
+	mustWrite(t, filepath.Join(dir, "vmlinuz-7.0-lts.info"), "version")
 
 	files := setupAssetFiles(dir)
-	if len(files) != 2 {
-		t.Fatalf("应找到 2 个资产，实际 %v", files)
+	if len(files) != 3 {
+		t.Fatalf("应找到 3 个去重资产，实际 %v", files)
 	}
 	if tag := kernelTagFromAssets(files); tag != "7.0-lts" {
 		t.Fatalf("kernelTagFromAssets = %q", tag)
