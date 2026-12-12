@@ -77,6 +77,11 @@ jobs:
               root = '    root_url "https://ghcr.io/v2/homebrew/core"\n'
               if text.count(bottle) != 1 or "    sha256 cellar: :any," not in text:
                   raise SystemExit(f"historical bottle formula markers changed: {path.name}")
+              if path.name == "snappy.rb":
+                  no_autobump = "  no_autobump! because: :requires_manual_review\n\n"
+                  if text.count(no_autobump) != 1:
+                      raise SystemExit("historical snappy no_autobump marker changed")
+                  text = text.replace(no_autobump, "", 1)
               path.write_text(text.replace(bottle, bottle + root, 1), encoding="utf-8")
           PY
           ruby -c "$dependency_tap/Formula/libslirp.rb"
