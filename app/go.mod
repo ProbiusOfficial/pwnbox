@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/wailsapp/wails/v2 v2.17.2
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
