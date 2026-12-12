@@ -163,7 +163,8 @@ jobs:
               '    inreplace "python/scripts/mkvenv.py",\n'
               '              "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import",\n'
               '              "        from pip._vendor.distlib import scripts as _distlib_scripts\\n'
-              '        distlib.scripts = _distlib_scripts"\n\n'
+              '        distlib.scripts = _distlib_scripts"\n'
+              '    args << "--target-list=x86_64-softmmu"\n\n'
           )
           if text.count(marker) != 1:
               raise SystemExit("Homebrew qemu formula configure marker changed; refusing an unreviewed patch")
