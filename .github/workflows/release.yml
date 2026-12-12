@@ -74,7 +74,7 @@ jobs:
           version="${raw#v}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
-      - name: Resolve and download locked shared components
+      - name: Resolve locked shared components
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -124,6 +124,11 @@ jobs:
                   output.write(f"{key}={value}\n")
           print(f"reusing {source}: {values['KERNEL_ASSET']}, {values['IMAGE_ASSET']}")
           PY
+      - name: Download locked shared components
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
           mkdir -p out/component-assets out/platform-meta
           gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
             --dir out/component-assets \
@@ -230,7 +235,7 @@ jobs:
           version="${raw#v}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
-      - name: Resolve and download locked shared components
+      - name: Resolve locked shared components
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -280,6 +285,11 @@ jobs:
                   output.write(f"{key}={value}\n")
           print(f"reusing {source}: {values['KERNEL_ASSET']}, {values['IMAGE_ASSET']}")
           PY
+      - name: Download locked shared components
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
           mkdir -p out/component-assets out/platform-meta
           gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
             --dir out/component-assets \
