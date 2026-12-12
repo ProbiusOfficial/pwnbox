@@ -80,14 +80,18 @@ func TestDarwinFullPayloadQEMUResolution(t *testing.T) {
 		t.Fatalf("full payload QEMU 来源应为 exe，实际 %s", got)
 	}
 
-	qemu := r.QEMUBinary("arm64")
-	if !qemu.Found || filepath.Clean(qemu.Path) != filepath.Clean(qemuPath) || qemu.Source != SourceExe {
-		t.Fatalf("full payload QEMU 解析错误: %+v，want %s (exe)", qemu, qemuPath)
-	}
+	// Windows 文件系统不保留 Unix execute mode；在 Windows runner 上验证候选
+	// 路径和来源，在 Unix runner 上再验证可执行文件解析。
+	if runtime.GOOS != "windows" {
+		qemu := r.QEMUBinary("arm64")
+		if !qemu.Found || filepath.Clean(qemu.Path) != filepath.Clean(qemuPath) || qemu.Source != SourceExe {
+			t.Fatalf("full payload QEMU 解析错误: %+v，want %s (exe)", qemu, qemuPath)
+		}
 
-	qemuImg, source := r.FindExecutable(r.QEMUDirs(), "qemu-img")
-	if filepath.Clean(qemuImg) != filepath.Clean(qemuImgPath) || source != SourceExe {
-		t.Fatalf("full payload qemu-img 解析错误: path=%s source=%s，want %s (exe)", qemuImg, source, qemuImgPath)
+		qemuImg, source := r.FindExecutable(r.QEMUDirs(), "qemu-img")
+		if filepath.Clean(qemuImg) != filepath.Clean(qemuImgPath) || source != SourceExe {
+			t.Fatalf("full payload qemu-img 解析错误: path=%s source=%s，want %s (exe)", qemuImg, source, qemuImgPath)
+		}
 	}
 
 	bios := r.QEMUBios()
