@@ -182,14 +182,23 @@ jobs:
             git -C "$tap_root" add Formula/qemu.rb
             git -C "$tap_root" commit -qm "pin qemu formula"
             brew tap pwnbox/local "$tap_root"
-            if ! HOMEBREW_NO_ENV_FILTERING=1 \
-              PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
-              brew install --ignore-dependencies pwnbox/local/qemu; then
-              echo "QEMU build with preinstalled dependencies failed; retrying with Homebrew dependency resolution"
-              brew uninstall --ignore-dependencies pwnbox/local/qemu >/dev/null 2>&1 || true
-              HOMEBREW_NO_ENV_FILTERING=1 \
-                PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
-                brew install pwnbox/local/qemu
+            qemu_install_env=(HOMEBREW_NO_ENV_FILTERING=1 PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}")
+            qemu_ok() {
+              local prefix
+              prefix="$(brew --prefix qemu 2>/dev/null || true)"
+              [[ -n "$prefix" && -x "$prefix/bin/qemu-system-x86_64" && -x "$prefix/bin/qemu-img" ]] || return 1
+              "$prefix/bin/qemu-system-x86_64" --version >/dev/null 2>&1 || return 1
+              "$prefix/bin/qemu-img" --version >/dev/null 2>&1
+            }
+            if [[ "${{ matrix.arch }}" == "amd64" ]]; then
+              env "${qemu_install_env[@]}" brew install --ignore-dependencies pwnbox/local/qemu || true
+              if ! qemu_ok; then
+                echo "QEMU build with preinstalled dependencies failed; retrying with Homebrew dependency resolution"
+                brew uninstall --ignore-dependencies pwnbox/local/qemu >/dev/null 2>&1 || true
+                env "${qemu_install_env[@]}" brew install pwnbox/local/qemu
+              fi
+            else
+              env "${qemu_install_env[@]}" brew install pwnbox/local/qemu
             fi
           fi
           python scripts/stage-qemu.py \
