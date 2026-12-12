@@ -14,6 +14,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -40,6 +42,17 @@ class QEMUComponentTests(unittest.TestCase):
     component_version = "9.1.0-r1"
     source_commit = "a" * 40
     runner = "macos-latest"
+
+    def test_windows_stat_identity_uses_stable_fields(self):
+        info = SimpleNamespace(
+            st_dev=1,
+            st_ino=2,
+            st_size=3,
+            st_mtime_ns=4,
+            st_ctime_ns=5,
+        )
+        with mock.patch.object(qemu_component.os, "name", "nt"):
+            self.assertEqual(qemu_component._stat_identity(info), (3, 4))
 
     def test_importlib_load_from_repository_root(self):
         root = Path(SCRIPT_DIR).parent

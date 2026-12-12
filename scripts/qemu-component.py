@@ -96,13 +96,16 @@ class VerifiedArchive:
 
 
 def _stat_identity(info):
-    return (
-        info.st_dev,
-        info.st_ino,
-        info.st_size,
-        getattr(info, "st_mtime_ns", int(info.st_mtime * 1e9)),
-        getattr(info, "st_ctime_ns", int(info.st_ctime * 1e9)),
-    )
+    size = info.st_size
+    mtime = getattr(info, "st_mtime_ns", None)
+    if mtime is None:
+        mtime = int(info.st_mtime * 1e9)
+    if os.name == "nt":
+        return size, mtime
+    ctime = getattr(info, "st_ctime_ns", None)
+    if ctime is None:
+        ctime = int(info.st_ctime * 1e9)
+    return info.st_dev, info.st_ino, size, mtime, ctime
 
 
 def _object_without_duplicates(pairs):
