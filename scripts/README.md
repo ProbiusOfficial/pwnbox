@@ -25,6 +25,7 @@ out/state       缓存、metadata 与中间件（artifacts.json、payload-*.zip 
 | `make-installer.py` | 按 Windows channel 的精确 manifest 文件集生成单文件 full `.exe`；payload 含 app、runtime、QEMU、kernel/initramfs 与 OCI image。 |
 | `make-package.py` | 把 `out/stage` 打成学员分发包 `out/bundle/pwnbox-sandbox-win64.zip`（仅本地/离线用）。 |
 | `make-offline.py` | 把组件包合成离线一键包 `out/bundle/pwnbox-offline-<ver>-win64.zip`。 |
+| `install-macos-intel-qemu.sh` | 在 Intel macOS runner 上按固定 formula、 bottle 与 SHA 安装 QEMU 运行时依赖，避免 Homebrew 当前 formula 触发整棵源构建。 |
 | `stage-qemu.py` | 在目标原生 runner 上把 Homebrew 或 Ubuntu 22.04 dpkg QEMU 便携化；收集二进制、依赖、插件、x86 固件、许可/来源 metadata，并校验架构、文件哈希、动态依赖与 `--version`。 |
 | `platform-components.py` | 用 QEMU metadata、`components.json` 与已评审 Windows schema 4 快照生成 Unix full fragment；full 的 runtime/QEMU 为 bundled，瘦 snapshot 的 QEMU 为 system provider，kernel/image 复用共享锁定节点。 |
 | `materialize-full-assets.py` | 按平台 fragment 校验 kernel ZIP 与 OCI tar，物化恰好一对 amd64 kernel/initramfs 和一个镜像，输出逐文件 metadata。 |

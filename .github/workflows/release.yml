@@ -136,6 +136,9 @@ jobs:
       - name: Install and stage native QEMU
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1
+          if [[ "${{ matrix.arch }}" == "amd64" ]]; then
+            bash scripts/install-macos-intel-qemu.sh
+          fi
           if ! brew list --versions qemu >/dev/null 2>&1; then
             build_python="$RUNNER_TEMP/pwnbox-qemu-build-python"
             requirements="$RUNNER_TEMP/pwnbox-qemu-build-requirements.txt"
