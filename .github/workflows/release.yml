@@ -1547,9 +1547,12 @@ jobs:
           info = release_info(required=False)
           if info and info.get("isDraft"):
               if str(info.get("targetCommitish") or "").lower() != target_sha:
-                  raise SystemExit(
-                      f"existing draft target {info.get('targetCommitish')} differs from {target_sha}"
-                  )
+                  if not republish:
+                      raise SystemExit(
+                          f"existing draft target {info.get('targetCommitish')} differs from {target_sha}"
+                      )
+                  gh(["release", "edit", tag, "--repo", repo, "--target", target_sha])
+                  info = release_info()
           if info and not info.get("isDraft"):
               problems = differences(info)
               if info.get("isPrerelease"):
@@ -1562,7 +1565,10 @@ jobs:
                       f"published release {tag} differs; rerun workflow_dispatch with republish=true: "
                       + ", ".join(problems)
                   )
-              gh(["release", "edit", tag, "--repo", repo, "--draft"])
+              gh([
+                  "release", "edit", tag, "--repo", repo,
+                  "--draft", "--target", target_sha,
+              ])
               info = release_info()
               if not info.get("isDraft"):
                   raise SystemExit(f"failed to demote {tag} to a draft")
