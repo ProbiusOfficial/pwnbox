@@ -1,0 +1,71 @@
+name: Intel QEMU bottle smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+      - name: Install pinned Intel QEMU bottle
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          formula="$RUNNER_TEMP/qemu.rb"
+          formula_commit="4ff8918b7cc9a77c14722823070800d1759abb24"
+          formula_sha256="c2b2a601c24e7ad48a87b405b240e183b88aaf84e9431b3364602fdad289ff4a"
+          curl --fail --location --silent --show-error \
+            "https://raw.githubusercontent.com/Homebrew/homebrew-core/${formula_commit}/Formula/q/qemu.rb" \
+            --output "$formula"
+          printf '%s  %s\n' "$formula_sha256" "$formula" | shasum -a 256 -c -
+          python - "$formula" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          bottle = "  bottle do\n"
+          root = '    root_url "https://ghcr.io/v2/homebrew/core"\n'
+          if text.count(bottle) != 1 or text.count("    sha256 sonoma:") != 1:
+              raise SystemExit("historical QEMU bottle formula markers changed")
+          text = text.replace(bottle, bottle + root, 1)
+          text = text.replace("    sha256 sonoma:", "    sha256 sequoia:", 1)
+          path.write_text(text, encoding="utf-8")
+          PY
+          ruby -c "$formula"
+          tap_root="$RUNNER_TEMP/pwnbox-intel-bottle-tap"
+          mkdir -p "$tap_root/Formula"
+          cp "$formula" "$tap_root/Formula/qemu.rb"
+          git -C "$tap_root" init -q
+          git -C "$tap_root" config user.email "release@pwnbox.invalid"
+          git -C "$tap_root" config user.name "pwnbox release"
+          git -C "$tap_root" add Formula/qemu.rb
+          git -C "$tap_root" commit -qm "pin Intel qemu bottle formula"
+          brew tap pwnbox/intel-bottle "$tap_root"
+          brew install --force-bottle --ignore-dependencies pwnbox/intel-bottle/qemu
+          prefix="$(brew --prefix qemu)"
+          "$prefix/bin/qemu-system-x86_64" --version
+          "$prefix/bin/qemu-img" --version
+      - name: Stage and verify portable QEMU
+        run: |
+          set -euo pipefail
+          python scripts/stage-qemu.py \
+            --platform darwin-amd64 \
+            --output out/qemu-payload \
+            --metadata out/qemu-darwin-amd64.json
+          python scripts/stage-qemu.py verify \
+            --platform darwin-amd64 \
+            --output out/qemu-payload \
+            --metadata out/qemu-darwin-amd64.json
+          out/qemu-payload/bin/qemu-system-x86_64 --version
+          out/qemu-payload/bin/qemu-img --version
