@@ -663,8 +663,8 @@ def _validate_bundle(bundle, label):
     if (not isinstance(bundle["sha256"], str) or
             re.fullmatch(r"[0-9a-f]{64}", bundle["sha256"]) is None):
         raise ValueError(label + ".sha256 必须是小写 SHA256")
-    if bundle["format"] not in ("zip", "tar.gz"):
-        raise ValueError(label + ".format 必须是 zip 或 tar.gz")
+    if bundle["format"] not in ("exe", "zip", "tar.gz"):
+        raise ValueError(label + ".format 必须是 exe、zip 或 tar.gz")
     if bundle["updateMode"] != "manual":
         raise ValueError(label + ".updateMode 必须是 manual")
     if bundle["includes"] != _BUNDLE_INCLUDES:

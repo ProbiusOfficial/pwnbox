@@ -324,6 +324,54 @@ class ArtifactUtilsTests(unittest.TestCase):
             with zipfile.ZipFile(output) as archive:
                 self.assertEqual(archive.namelist(), ["qemu/share/listed"])
 
+    def test_windows_installer_records_full_bundle_in_manifest(self):
+        installer = load_script("make_installer_bundle_test", "make-installer.py")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            components = root / "components"
+            release = root / "release"
+            app = {"version": "1.2.3", "asset": "pwnbox.exe"}
+            manifest = {
+                "schema": 4,
+                "generated": "now",
+                "app": app,
+                "components": [],
+                "channels": {
+                    "windows-amd64": {"app": app, "components": []},
+                },
+            }
+            components.mkdir(parents=True)
+            au.atomic_write_json(components / "manifest.json", manifest)
+            setup = write_fixture(
+                release / "pwnbox-full-setup-1.2.3-win64.exe",
+                b"installer",
+                0o755,
+            )
+            with mock.patch.multiple(
+                    installer.paths,
+                    COMPONENTS=os.fspath(components),
+                    RELEASE=os.fspath(release)):
+                bundle = installer._record_full_bundle(setup, "1.2.3")
+
+            self.assertEqual(bundle, {
+                "version": "1.2.3",
+                "asset": setup.name,
+                "size": setup.stat().st_size,
+                "sha256": au.sha256_file(setup),
+                "format": "exe",
+                "updateMode": "manual",
+                "includes": ["app", "runtime", "qemu", "kernel", "image"],
+            })
+            loaded = au.load_manifest(components / "manifest.json")
+            self.assertEqual(
+                loaded["channels"]["windows-amd64"]["bundles"]["full"],
+                bundle,
+            )
+            self.assertEqual(
+                (components / "manifest.json").read_bytes(),
+                (release / "manifest.json").read_bytes(),
+            )
+
     def test_windows_installer_manifest_includes_exact_image(self):
         installer = load_script("make_installer_image_test", "make-installer.py")
         with tempfile.TemporaryDirectory() as temporary:
@@ -668,7 +716,7 @@ class ArtifactUtilsTests(unittest.TestCase):
                 "zero size": changed("size", 0),
                 "boolean size": changed("size", True),
                 "uppercase sha": changed("sha256", "A" * 64),
-                "bad format": changed("format", "exe"),
+                "bad format": changed("format", "dmg"),
                 "bad update mode": changed("updateMode", "in-place"),
                 "bad includes order": changed(
                     "includes", ["runtime", "app", "qemu", "kernel", "image"]

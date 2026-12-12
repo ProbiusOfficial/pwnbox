@@ -399,6 +399,40 @@ def _payload_records(entries, hasher):
     return records
 
 
+def _record_full_bundle(setup_path, version):
+    manifest = _load_manifest()
+    if manifest is None or int(manifest.get("schema", 0)) != 4:
+        return None
+    channels = manifest.get("channels")
+    windows = channels.get("windows-amd64") if isinstance(channels, dict) else None
+    if not isinstance(windows, dict):
+        raise SystemExit("schema 4 manifest 缺少 windows-amd64 channel")
+    app = windows.get("app") or {}
+    if (app.get("version"), app.get("asset")) != (version, "pwnbox.exe"):
+        raise SystemExit("Windows full installer 与 channel app 版本不一致")
+    setup_path = os.path.abspath(setup_path)
+    if not os.path.isfile(setup_path) or os.path.islink(setup_path):
+        raise SystemExit("Windows full installer 不是 regular file")
+    bundles = windows.get("bundles") or {}
+    if not isinstance(bundles, dict):
+        raise SystemExit("windows-amd64 bundles 必须是对象")
+    bundle = {
+        "version": version,
+        "asset": os.path.basename(setup_path),
+        "size": os.path.getsize(setup_path),
+        "sha256": au.sha256_file(setup_path),
+        "format": "exe",
+        "updateMode": "manual",
+        "includes": ["app", "runtime", "qemu", "kernel", "image"],
+    }
+    bundles["full"] = bundle
+    windows["bundles"] = bundles
+    au.atomic_write_json(_manifest_path(), manifest)
+    paths.ensure(paths.RELEASE)
+    au.atomic_copy_file(_manifest_path(), os.path.join(paths.RELEASE, "manifest.json"))
+    return bundle
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", type=_validate_version, default=VERSION,
@@ -438,6 +472,7 @@ def main():
         print(f"[3/3] 单文件安装器：{paths.rel(setup_path)}  "
               f"{cached_setup['size'] / (1024 * 1024):.0f} MB（复用）")
         print(f"      SHA256 {cached_setup['sha256']}")
+        _record_full_bundle(setup_path, args.version)
         if not args.keep and os.path.isfile(archive):
             os.remove(archive)
         return
@@ -470,6 +505,7 @@ def main():
     print(f"[3/3] 单文件安装器：{paths.rel(setup_path)}  "
           f"{os.path.getsize(setup_path) / (1024 * 1024):.0f} MB（payload 偏移 {offset}）")
     print(f"      SHA256 {digest}")
+    _record_full_bundle(setup_path, args.version)
 
     if args.keep:
         print(f"      payload.zip 保留在 {paths.rel(archive)}（--keep）")

@@ -1199,6 +1199,18 @@ jobs:
           channel = channels.get("windows-amd64") or {}
           if channel.get("app") != app or channel.get("components") != components:
               raise SystemExit("schema 4 Windows channel must mirror top-level app/components")
+          windows_full = ((channel.get("bundles") or {}).get("full") or {})
+          windows_full_asset = f"pwnbox-full-setup-{version}-win64.exe"
+          if (windows_full.get("version"), windows_full.get("asset"),
+                  windows_full.get("format"), windows_full.get("updateMode"),
+                  windows_full.get("includes")) != (
+                      version, windows_full_asset, "exe", "manual",
+                      ["app", "runtime", "qemu", "kernel", "image"]):
+              raise SystemExit("invalid windows-amd64 full bundle node")
+          au.verify_file(
+              Path("out/release") / windows_full_asset,
+              windows_full.get("size"), windows_full.get("sha256"),
+          )
           shared_platforms = [
               "windows-amd64", "windows-arm64", "darwin-amd64", "darwin-arm64",
               "linux-amd64", "linux-arm64",
