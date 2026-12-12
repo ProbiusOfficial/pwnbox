@@ -429,6 +429,29 @@ func TestRuntimeBundledQEMUPrefersCanonicalDataRoot(t *testing.T) {
 	}
 }
 
+func TestDaemonHealthyAtHomeRequiresMatchingHome(t *testing.T) {
+	home := t.TempDir()
+	other := t.TempDir()
+	var reported atomic.Value
+	reported.Store(other)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"home": reported.Load().(string)})
+	}))
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "http://")
+	if daemonHealthyAtHome(addr, "token", home) {
+		t.Fatal("其它 PWNBOX_HOME 的 health 不应被复用")
+	}
+	reported.Store(home)
+	if !daemonHealthyAtHome(addr, "token", home) {
+		t.Fatal("匹配 PWNBOX_HOME 的 health 应复用")
+	}
+}
+
 func TestBundledQEMURequiresSystemImageAndX86BIOS(t *testing.T) {
 	goos := goruntime.GOOS
 	root := t.TempDir()
