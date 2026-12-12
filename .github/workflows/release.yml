@@ -136,7 +136,19 @@ jobs:
       - name: Install and stage native QEMU
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1
-          if ! brew list --versions qemu >/dev/null 2>&1; then brew install qemu; fi
+          if ! brew list --versions qemu >/dev/null 2>&1; then
+            build_python="$RUNNER_TEMP/pwnbox-qemu-build-python"
+            requirements="$RUNNER_TEMP/pwnbox-qemu-build-requirements.txt"
+            rm -rf "$build_python"
+            printf '%s\n' \
+              'distlib==0.4.0 --hash=sha256:9659f7d87e46584a30b5780e43ac7a2143098441670ff0a49d5f9034c54a6c16' \
+              > "$requirements"
+            python -m pip install --disable-pip-version-check --no-deps \
+              --require-hashes --target "$build_python" -r "$requirements"
+            HOMEBREW_NO_ENV_FILTERING=1 \
+              PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
+              brew install qemu
+          fi
           python scripts/stage-qemu.py \
             --platform "darwin-${{ matrix.arch }}" \
             --output out/qemu-payload \
