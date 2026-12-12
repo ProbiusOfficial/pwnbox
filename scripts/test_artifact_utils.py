@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tarfile
@@ -1869,6 +1870,25 @@ class PlatformAssetScriptsTests(unittest.TestCase):
                     fixture["image"], root / "bad/out-image", None,
                 )
             self.assertFalse((root / "bad/out-image").exists())
+
+
+class ReleaseWorkflowInlinePythonTests(unittest.TestCase):
+    def test_artifact_utils_alias_is_imported_in_each_inline_block(self):
+        workflow = Path(SCRIPT_DIR).parent / ".github" / "workflows" / "release.yml"
+        text = workflow.read_text(encoding="utf-8")
+        blocks = re.findall(
+            r"^[ \t]*python(?: [^\n]*)? <<'PY'\n(.*?)^[ \t]*PY[ \t]*$",
+            text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        self.assertTrue(blocks)
+        checked = 0
+        for block in blocks:
+            if re.search(r"\bau\.", block) is None:
+                continue
+            checked += 1
+            self.assertIn("import artifact_utils as au", block)
+        self.assertGreater(checked, 0)
 
 
 if __name__ == "__main__":

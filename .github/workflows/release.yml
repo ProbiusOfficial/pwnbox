@@ -1159,9 +1159,13 @@ jobs:
           import json
           import os
           import re
+          import sys
           import tarfile
           import zipfile
           from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import artifact_utils as au
 
           version = os.environ["VERSION"]
           manifest_path = Path("out/components/manifest.json")
