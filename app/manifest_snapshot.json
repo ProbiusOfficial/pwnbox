@@ -3,12 +3,12 @@
     "windows-amd64": {
       "components": [
         {
-          "asset": "pwnbox-runtime-1.0.2-win64.zip",
+          "asset": "pwnbox-runtime-1.0.3-win64.zip",
           "files": [
             {
               "path": "runtime_windows_amd64.exe",
-              "sha256": "9caf9150023313c3261009a14433f40d42b840b72b09b4a42f3a4d52a0bed3ce",
-              "size": 28738048
+              "sha256": "e3363847b73319c625722d30f693a8891e1e369506b3403bf8b428dbfdda8a24",
+              "size": 28739072
             }
           ],
           "id": "runtime",
@@ -17,11 +17,11 @@
             "windows-amd64"
           ],
           "required": true,
-          "sha256": "b1d02979fd0fd71b8202b218599779cf8dddc2ff89c2e5a410a6c2ef22a3c35e",
-          "size": 18342322,
+          "sha256": "d115b7b1bf8bb4aa3a9588f48a1936dd50e7862ef08d7ec2cec4a122a58495e1",
+          "size": 18343054,
           "target": "install",
           "tier": 1,
-          "version": "1.0.2"
+          "version": "1.0.3"
         },
         {
           "asset": "pwnbox-qemu-8.2.0-r2-win64.zip",
@@ -1126,12 +1126,12 @@
   },
   "components": [
     {
-      "asset": "pwnbox-runtime-1.0.2-win64.zip",
+      "asset": "pwnbox-runtime-1.0.3-win64.zip",
       "files": [
         {
           "path": "runtime_windows_amd64.exe",
-          "sha256": "9caf9150023313c3261009a14433f40d42b840b72b09b4a42f3a4d52a0bed3ce",
-          "size": 28738048
+          "sha256": "e3363847b73319c625722d30f693a8891e1e369506b3403bf8b428dbfdda8a24",
+          "size": 28739072
         }
       ],
       "id": "runtime",
@@ -1140,11 +1140,11 @@
         "windows-amd64"
       ],
       "required": true,
-      "sha256": "b1d02979fd0fd71b8202b218599779cf8dddc2ff89c2e5a410a6c2ef22a3c35e",
-      "size": 18342322,
+      "sha256": "d115b7b1bf8bb4aa3a9588f48a1936dd50e7862ef08d7ec2cec4a122a58495e1",
+      "size": 18343054,
       "target": "install",
       "tier": 1,
-      "version": "1.0.2"
+      "version": "1.0.3"
     },
     {
       "asset": "pwnbox-qemu-8.2.0-r2-win64.zip",

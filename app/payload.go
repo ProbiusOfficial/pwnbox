@@ -155,23 +155,30 @@ func (p *selfPayload) extractTo(dst string, progress func(done, total int64)) er
 	return nil
 }
 
+func hasBundledPayloadAt(root string) bool {
+	if strings.TrimSpace(root) == "" {
+		return false
+	}
+	qemuInfo, qerr := os.Stat(filepath.Join(root, "qemu"))
+	assetsInfo, aerr := os.Stat(filepath.Join(root, "assets"))
+	return qerr == nil && aerr == nil && qemuInfo.IsDir() && assetsInfo.IsDir()
+}
+
 // payloadRoot 返回可用的 payload 源目录：
-// 分发包形态直接用 exe 同级目录；单文件形态先展开到临时目录。
-// isTemp 为 true 时调用方可在安装结束后清理。
+// macOS .app 使用 Contents/Resources/payload，Windows/Linux 使用 exe 同级目录；
+// 单文件形态先展开到临时目录。isTemp 为 true 时调用方可在安装结束后清理。
 func payloadRoot(onProgress func(done, total int64)) (dir string, isTemp bool, err error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", false, err
 	}
-	exeDir := filepath.Dir(exe)
-	if _, qerr := os.Stat(filepath.Join(exeDir, "qemu")); qerr == nil {
-		if _, aerr := os.Stat(filepath.Join(exeDir, "assets")); aerr == nil {
-			return exeDir, false, nil
-		}
+	payloadDir := bundledPayloadRootForCurrent(exe)
+	if hasBundledPayloadAt(payloadDir) {
+		return payloadDir, false, nil
 	}
 	sp, err := openSelfPayload()
 	if err != nil {
-		return "", false, fmt.Errorf("安装包不完整：exe 同级缺少 qemu/ 与 assets/，且自身没有内嵌 payload")
+		return "", false, fmt.Errorf("安装包不完整：canonical payload 缺少 qemu/ 与 assets/，且自身没有内嵌 payload")
 	}
 	defer sp.file.Close()
 	dst, err := os.MkdirTemp("", "pwnbox-payload-*")

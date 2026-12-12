@@ -30,6 +30,7 @@ import artifact_utils as au  # noqa: E402
 
 ROOT = paths.ROOT
 DIST = paths.STAGE
+ASSETS = os.path.join(DIST, "assets")
 OUT = paths.RELEASE
 
 PAYLOAD_FILES = ["pwnbox.exe", "runtime_windows_amd64.exe", "LICENSE", "NOTICE"]
@@ -156,8 +157,60 @@ def _component_member_entries(manifest, component_id, hasher, mapper):
         return result
 
 
+def _required_file_metadata(record, label):
+    size = record.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise ValueError(label + " size 必须是非负整数")
+    digest = record.get("sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError(label + " SHA256 无效")
+    return size, digest
+
+
+def _image_file_entry(manifest, hasher=None):
+    component = au.component_for_target(
+        manifest, "image", TARGET_PLATFORM, TARGET_ARCH
+    )
+    if not component:
+        raise SystemExit("manifest 缺少 image 组件")
+    if component.get("kind") != "file":
+        raise SystemExit("manifest image 组件 kind 必须是 file")
+
+    records = component.get("files")
+    if (not isinstance(records, list) or len(records) != 1 or
+            not isinstance(records[0], dict)):
+        raise SystemExit("manifest image 组件 files 必须恰有一项")
+
+    try:
+        component_size, component_digest = _required_file_metadata(
+            component, "manifest image 组件"
+        )
+        record_size, record_digest = _required_file_metadata(
+            records[0], "manifest image 条目"
+        )
+        if (record_size != component_size or
+                record_digest != component_digest):
+            raise ValueError("manifest image 组件与条目 size/SHA256 不一致")
+        record_path = au.normalize_rel(records[0].get("path") or "")
+        arc = au.normalize_rel("assets/" + record_path.rsplit("/", 1)[-1])
+        source_value = component.get("source")
+        if source_value:
+            source = au.resolve_manifest_source(source_value, ASSETS)
+        else:
+            asset = component.get("asset")
+            if not asset:
+                raise ValueError("manifest image 组件缺少 asset/source")
+            source = au.safe_join(ASSETS, asset)
+        au.verify_file(
+            source, component_size, component_digest, hasher=hasher
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit("manifest image 组件无效：{}".format(exc))
+    return source, arc
+
+
 def _manifest_entries(manifest, hasher=None):
-    """按 manifest 的组件 ZIP 成员构造安装器所需的平面 payload。"""
+    """按 manifest 精确构造安装器 payload，包括 ZIP 成员和镜像文件。"""
     entries = []
     seen = set()
     app, _components, _available = au.manifest_target(
@@ -196,8 +249,12 @@ def _manifest_entries(manifest, hasher=None):
         return "assets/" + name.rsplit("/", 1)[1]
 
     entries.extend(_component_member_entries(manifest, "kernel", hasher, kernel_arc))
+
+    image_source, image_arc = _image_file_entry(manifest, hasher)
+    _add_entry(entries, seen, image_source, image_arc)
+
     # Component members were checked for duplicates within each archive; check
-    # mapped names once more after combining the three archives.
+    # mapped names once more after combining every component.
     combined = set()
     for entry in entries:
         arc = entry[1] if len(entry) == 2 else entry[2]
@@ -244,6 +301,29 @@ def _fallback_entries(hasher):
         if not os.path.isfile(source):
             raise SystemExit(f"缺少 assets/{name}")
         _add_entry(entries, seen, source, "assets/" + name)
+
+    try:
+        image_names = sorted(
+            name for name in os.listdir(ASSETS) if name.endswith(".oci.tar")
+        ) if os.path.isdir(ASSETS) else []
+    except OSError as exc:
+        raise SystemExit("无法读取 assets 镜像列表：{}".format(exc))
+    if len(image_names) > 1:
+        raise SystemExit(
+            "fallback assets/*.oci.tar 必须恰有一项，实际 {} 项".format(
+                len(image_names)
+            )
+        )
+    if image_names:
+        try:
+            image_source = au.safe_join(ASSETS, image_names[0])
+        except (OSError, ValueError, TypeError) as exc:
+            raise SystemExit("fallback 镜像路径异常：{}".format(exc))
+        if not os.path.isfile(image_source):
+            raise SystemExit("fallback 镜像不是文件: " + image_source)
+        _add_entry(
+            entries, seen, image_source, "assets/" + image_names[0]
+        )
     return entries
 
 
@@ -334,7 +414,7 @@ def main():
                                arch=TARGET_ARCH)
     entries = payload_entries(hasher, expected_version=args.version)
     total = sum(_entry_size(entry) for entry in entries)
-    print(f"[1/3] payload 就绪：{paths.human(total)}，{len(entries)} 个条目（已排除工具链镜像 tar）")
+    print(f"[1/3] payload 就绪：{paths.human(total)}，{len(entries)} 个条目")
 
     records = _payload_records(entries, hasher)
     key = au.artifact_key(

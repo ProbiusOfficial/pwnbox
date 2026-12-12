@@ -2050,7 +2050,7 @@ function joinHostPath(base, ...parts) {
 function isMacAppBundle(st) {
   if (!st) return false;
   const payloadDir = String(st.payload_dir || '').replace(/\\/g, '/');
-  if (/\.app\/Contents\/MacOS$/.test(payloadDir)) return true;
+  if (/\.app\/Contents\/(?:MacOS|Resources\/payload)$/i.test(payloadDir)) return true;
   return hostPlatform === 'darwin' && /\/Library\/Application Support\/pwnbox\/data\/?$/.test(String(st.default_data_dir || ''));
 }
 
@@ -2647,7 +2647,7 @@ function wizRenderChecks(st) {
   const el = $('#setupChecks');
   if (!el) return;
   el.innerHTML = items.map((i) => `<li data-ok="${i.ok ? 1 : 0}"><span class="mark">${i.ok ? '●' : '○'}</span><b>${esc(i.label)}</b><span>${esc(i.note)}</span></li>`).join('');
-  // exe 同级 qemu/ 与 assets/ 是 Windows 分发包约定；macOS .app 与 Linux 用系统 QEMU 或组件下载。
+  // 完整包的 payload 根包含 qemu/ 与 assets/；macOS 位于 Resources/payload，Windows/Linux 位于 exe 同级。
   if (hostPlatform === 'windows' && !st.payload_ok && (!st.runtime_ok || !st.qemu_ok || !st.assets_ok)) {
     el.insertAdjacentHTML('beforeend', '<li data-ok="0"><span class="mark">○</span><b>安装包</b><span>当前目录没有 qemu/ 与 assets/，请用完整安装包运行</span></li>');
   }
@@ -2675,7 +2675,7 @@ function wizShow(step) {
   if (x) x.hidden = step === 2;
   if (step === 1) {
     $('#setupTitle').textContent = '安装 pwnbox';
-    $('#setupSub').textContent = '只释放运行所需的文件，工具链镜像单独导入，安装包保持最小。';
+    $('#setupSub').textContent = '释放运行文件与启动资产；完整包会在服务就绪后自动校验并导入工具链镜像。';
     const hasPayload = Boolean(wizard.status && wizard.status.payload_ok);
     next.textContent = hasPayload ? '开始安装' : '下一步（在线下载组件）';
     next.disabled = false;
@@ -2683,7 +2683,7 @@ function wizShow(step) {
     $('#setupBundle').hidden = true;
   } else if (step === 2) {
     $('#setupTitle').textContent = '正在释放文件';
-    $('#setupSub').textContent = '把运行时、QEMU 与启动资产铺到选定目录。';
+    $('#setupSub').textContent = '释放运行时、QEMU 与启动资产，随后启动服务并导入包内镜像。';
     next.textContent = '安装中…';
     next.disabled = true;
     skip.hidden = true;
@@ -2789,7 +2789,8 @@ window.runtime.EventsOn('pwnbox:install', (p) => {
   if (fill) fill.style.width = pct + '%';
   const names = {
     start: '准备释放…', runtime: '释放运行时…', qemu: '释放 QEMU…',
-    assets: '铺启动资产…', exe: '写入程序…', daemon: '启动服务…', done: '已释放完成',
+    assets: '铺启动资产…', exe: '写入程序…', daemon: '启动服务…',
+    image: '校验并导入包内镜像…', done: '安装完成',
   };
   const el = $('#setupPhase');
   if (el) {
@@ -2857,6 +2858,19 @@ function renderWizardImport() {
 window.runtime.EventsOn('pwnbox:import', (p) => {
   importLast = { pct: p.percent || 0, read: p.read || 0, total: p.total || 0, done: !!p.done };
   if ((p.total || 0) > 0) transferActive = true;
+  if (wizard.busy && wizard.step === 2) {
+    const pct = Math.max(0, Math.min(100, p.percent || 0));
+    // InstallTo 为有包内镜像预留 90% 后的尾段，传输事件只负责 90→100。
+    const installPct = Math.max(90, Math.min(100, 90 + Math.round(pct * 0.1)));
+    const fill = $('#setupFill');
+    const phase = $('#setupPhase');
+    if (fill) fill.style.width = installPct + '%';
+    if (phase) {
+      phase.textContent = p.done
+        ? '镜像传输完成，正在解包校验…'
+        : `导入包内镜像 ${pct}%（${fmtMB(p.read || 0)} / ${fmtMB(p.total || 0)} MB）`;
+    }
+  }
   if (!importBusy) return;
   renderWizardImport();
 });
@@ -2939,7 +2953,7 @@ $('#setupNext')?.addEventListener('click', async () => {
   if (wizard.step === 3) { finishComponents(); return; }
 });
 
-// 分发包自带镜像时的一键导入（不用学员去文件对话框里翻 assets\）
+// 分发包自带镜像时的一键导入（不用学员去文件对话框里翻 assets/）
 $('#setupBundle')?.addEventListener('click', () => {
   if (wizard.busy) return;
   importFromWizard(() => api.ImportBundledImage());

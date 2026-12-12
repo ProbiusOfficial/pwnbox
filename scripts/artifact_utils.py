@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 
@@ -442,7 +443,9 @@ def zip_info(name, compress_type=zipfile.ZIP_DEFLATED, mode=0o644):
     info = zipfile.ZipInfo(normalize_rel(name), date_time=FIXED_ZIP_TIME)
     info.compress_type = compress_type
     info.create_system = 3
-    info.external_attr = (int(mode) & 0xFFFF) << 16
+    # Include the Unix regular-file type as well as permission bits. Apple's
+    # ditto treats a bare 0755 value as an unspecified type and extracts 0644.
+    info.external_attr = (stat.S_IFREG | (int(mode) & 0o7777)) << 16
     return info
 
 
@@ -627,6 +630,49 @@ def _validate_components(components, label):
             raise ValueError(label + " 组件 files 不是数组")
 
 
+_BUNDLE_FIELDS = {
+    "version", "asset", "size", "sha256", "format", "updateMode", "includes",
+}
+_BUNDLE_INCLUDES = ["app", "runtime", "qemu", "kernel", "image"]
+
+
+def _validate_bundle(bundle, label):
+    if not isinstance(bundle, dict):
+        raise ValueError(label + " 不是对象")
+    if set(bundle) != _BUNDLE_FIELDS:
+        raise ValueError(
+            label + " 字段必须恰为 version/asset/size/sha256/format/updateMode/includes"
+        )
+
+    try:
+        validate_version(bundle["version"])
+    except ValueError as exc:
+        raise ValueError(label + ".version 无效: {}".format(exc))
+
+    asset = bundle["asset"]
+    try:
+        normalized_asset = normalize_rel(asset)
+    except ValueError as exc:
+        raise ValueError(label + ".asset 无效: {}".format(exc))
+    if normalized_asset != asset or "/" in asset:
+        raise ValueError(label + ".asset 必须是规范 basename")
+
+    size = bundle["size"]
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise ValueError(label + ".size 必须是正整数")
+    if (not isinstance(bundle["sha256"], str) or
+            re.fullmatch(r"[0-9a-f]{64}", bundle["sha256"]) is None):
+        raise ValueError(label + ".sha256 必须是小写 SHA256")
+    if bundle["format"] not in ("zip", "tar.gz"):
+        raise ValueError(label + ".format 必须是 zip 或 tar.gz")
+    if bundle["updateMode"] != "manual":
+        raise ValueError(label + ".updateMode 必须是 manual")
+    if bundle["includes"] != _BUNDLE_INCLUDES:
+        raise ValueError(
+            label + ".includes 必须依次包含 app/runtime/qemu/kernel/image"
+        )
+
+
 def load_manifest(path, minimum_schema=3):
     with open(path, "r", encoding="utf-8") as stream:
         manifest = json.load(stream)
@@ -654,6 +700,21 @@ def load_manifest(path, minimum_schema=3):
                 raise ValueError("manifest channel 不是对象: " + str(key))
             _validate_app(channel.get("app"), "channel {} app".format(key))
             _validate_components(channel.get("components"), "channel {} components".format(key))
+            if "bundles" in channel:
+                bundles = channel["bundles"]
+                if not isinstance(bundles, dict):
+                    raise ValueError("channel {} bundles 不是对象".format(key))
+                unknown = set(bundles) - {"full"}
+                if unknown:
+                    raise ValueError(
+                        "channel {} bundles 含有未知节点: {}".format(
+                            key, ", ".join(sorted(unknown))
+                        )
+                    )
+                if "full" in bundles:
+                    _validate_bundle(
+                        bundles["full"], "channel {} bundles.full".format(key)
+                    )
             normalized[canonical] = channel
         windows = normalized.get("windows-amd64")
         if windows is None:
@@ -677,7 +738,17 @@ def manifest_channels(manifest):
 
 
 def manifest_references(manifest):
-    """Collect every asset/app/patch reference from every manifest channel."""
+    """Collect every app/patch/component/bundle reference in stable order."""
+    bundles = {}
+    if int(manifest.get("schema", 0)) >= 4:
+        for key, channel in manifest.get("channels", {}).items():
+            if not isinstance(channel, dict):
+                continue
+            bundle_group = channel.get("bundles")
+            if (isinstance(bundle_group, dict) and
+                    isinstance(bundle_group.get("full"), dict)):
+                bundles[_channel_key(key)] = bundle_group["full"]
+
     references = []
     for channel, app, components in manifest_channels(manifest):
         if app.get("asset"):
@@ -688,6 +759,8 @@ def manifest_references(manifest):
         for component in components:
             if component.get("asset"):
                 references.append({"channel": channel, "type": "component", "node": component})
+        if channel in bundles:
+            references.append({"channel": channel, "type": "bundle", "node": bundles[channel]})
     return references
 
 

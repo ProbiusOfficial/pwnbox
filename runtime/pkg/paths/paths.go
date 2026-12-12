@@ -5,7 +5,7 @@
 // 此处将契约收敛为单一优先级链，每次解析均返回「命中来源 + 完整搜索顺序」，
 // 供 `runtime doctor --json` 与桌面端环境自检直接展示，无需再推测。
 //
-// 优先级：环境变量覆盖 > <PWNBOX_HOME>/<组件> > <exeDir>/<组件> > 系统标准路径
+// 优先级：环境变量覆盖 > <PWNBOX_HOME>/<组件> > 可执行文件推导的便携目录 > 系统标准路径
 package paths
 
 import (
@@ -25,7 +25,7 @@ type Source string
 const (
 	SourceEnv    Source = "env"    // 环境变量显式覆盖
 	SourceHome   Source = "home"   // <PWNBOX_HOME>/<组件>
-	SourceExe    Source = "exe"    // 与 runtime 可执行文件同级（便携分发）
+	SourceExe    Source = "exe"    // 由 runtime 可执行文件位置推导的便携目录
 	SourceSystem Source = "system" // 系统标准安装位置（ProgramFiles / PATH / brew ...）
 
 	ArchAMD64 = "amd64"
@@ -82,9 +82,16 @@ func (r *Resolver) exeSub(rel ...string) string {
 	return filepath.Join(append([]string{r.ExeDir}, rel...)...)
 }
 
+func (r *Resolver) macFullPayloadQEMUDir() string {
+	if r.GOOS != "darwin" {
+		return ""
+	}
+	return r.exeSub("..", "Resources", "payload", "qemu", "bin")
+}
+
 // QEMUDirs 返回 QEMU 可执行文件的候选目录（有序、去重）。
 // 顺序与历史行为保持一致：显式覆盖 → home/qemu/bin → home/qemu/<goos>_<goarch>/bin → home/qemu
-// → exeDir/qemu/bin → exeDir/qemu/<goos>_<goarch>/bin。
+// → exeDir/qemu/bin → exeDir/qemu/<goos>_<goarch>/bin；darwin 随后追加 full payload 布局。
 func (r *Resolver) QEMUDirs() []string {
 	seen := make(map[string]struct{})
 	out := make([]string, 0, 8)
@@ -106,6 +113,7 @@ func (r *Resolver) QEMUDirs() []string {
 	add(r.homeSub("qemu"))
 	add(r.exeSub("qemu", "bin"))
 	add(r.exeSub("qemu", r.GOOS+"_"+r.GOARCH, "bin"))
+	add(r.macFullPayloadQEMUDir())
 	return out
 }
 
@@ -191,6 +199,10 @@ func (r *Resolver) sourceOf(dir string) Source {
 				filepath.Clean(os.ExpandEnv(env)) == clean {
 				return SourceEnv
 			}
+			if fullPayloadDir := r.macFullPayloadQEMUDir(); fullPayloadDir != "" &&
+				filepath.Clean(fullPayloadDir) == clean {
+				return SourceExe
+			}
 			if strings.HasPrefix(clean, filepath.Clean(r.Home+string(os.PathSeparator))) {
 				return SourceHome
 			}
@@ -211,7 +223,7 @@ type pathCandidate struct {
 // QEMUBios 解析 QEMU 固件目录（BIOS）。
 //
 // 两种布局的固件位置不同，弄错就会让 doctor 误报「缺固件」：
-//   - 便携布局：候选目录是 <bundle>/qemu/bin，固件在 <bundle>/qemu/share/qemu（bin/../share/qemu）；
+//   - 便携布局：候选目录是 qemu/bin，固件在 bin/../share/qemu；
 //   - 系统安装：候选目录就是安装根（如 ProgramFiles 下的 qemu），固件在 <root>/share。
 func (r *Resolver) QEMUBios() Resolution {
 	res := Resolution{Kind: "qemu-bios", Searched: []string{}}

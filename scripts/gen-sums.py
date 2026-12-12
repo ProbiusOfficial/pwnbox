@@ -32,6 +32,8 @@ def kind_of(name, manifest):
             return "patch"
         if reference["type"] == "app":
             return "app"
+        if reference["type"] == "bundle":
+            return "installer"
         return "image" if node.get("kind") == "file" else "component"
     return "manifest" if name == "manifest.json" else "file"
 
@@ -151,6 +153,9 @@ def collect(version, with_context=False):
             elif reference_type == "patch":
                 path = au.safe_join(paths.COMPONENTS, asset)
                 kind = "patch"
+            elif reference_type == "bundle":
+                path = au.safe_join(paths.RELEASE, asset)
+                kind = "installer"
             elif node.get("kind") == "file":
                 source = node.get("source")
                 path = (au.resolve_manifest_source(
@@ -170,8 +175,8 @@ def collect(version, with_context=False):
             raise SystemExit("channel {} 资产 {} 无效：{}".format(
                 channel, asset, exc))
 
-    # The legacy self-extracting installer is not a manifest node. Select only
-    # the exact current-version Windows name; never scan stale *.exe files.
+    # The legacy Windows installer may have no manifest node. Select only the
+    # exact current-version name; _add merges a matching bundles.full entry.
     channel_names = {channel for channel, _app, _components
                      in au.manifest_channels(manifest)}
     if "windows-amd64" in channel_names:
