@@ -145,9 +145,33 @@ jobs:
               > "$requirements"
             python -m pip install --disable-pip-version-check --no-deps \
               --require-hashes --target "$build_python" -r "$requirements"
+            formula="$RUNNER_TEMP/qemu.rb"
+            formula_commit="02626e3c0bf0ab4321ab0cc23363f9d507d9f64e"
+            formula_sha256="f2fb4d4265da6f44e633d84104159a29724e9f2d91f969dfb9d9e61ee3d229b3"
+            curl --fail --location --silent --show-error \
+              "https://raw.githubusercontent.com/Homebrew/homebrew-core/${formula_commit}/Formula/q/qemu.rb" \
+              --output "$formula"
+            printf '%s  %s\n' "$formula_sha256" "$formula" | shasum -a 256 -c -
+            python - "$formula" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          marker = '    system "./configure", *args'
+          insertion = (
+              '    inreplace "python/scripts/mkvenv.py",\n'
+              '              "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import",\n'
+              '              "        from pip._vendor.distlib import scripts as _distlib_scripts\\n'
+              '        distlib.scripts = _distlib_scripts"\n\n'
+          )
+          if text.count(marker) != 1:
+              raise SystemExit("Homebrew qemu formula configure marker changed; refusing an unreviewed patch")
+          path.write_text(text.replace(marker, insertion + marker), encoding="utf-8")
+          PY
             HOMEBREW_NO_ENV_FILTERING=1 \
               PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
-              brew install qemu
+              brew install --formula "$formula"
           fi
           python scripts/stage-qemu.py \
             --platform "darwin-${{ matrix.arch }}" \
