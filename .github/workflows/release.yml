@@ -153,28 +153,31 @@ jobs:
               "https://raw.githubusercontent.com/Homebrew/homebrew-core/${formula_commit}/Formula/q/qemu.rb" \
               --output "$formula"
             printf '%s  %s\n' "$formula_sha256" "$formula" | shasum -a 256 -c -
-            python - "$formula" <<'PY'
+            python - "$formula" "$build_python" <<'PY'
           from pathlib import Path
+          import json
           import sys
 
           path = Path(sys.argv[1])
+          build_python = sys.argv[2]
           text = path.read_text(encoding="utf-8")
           marker = '    system "./configure", *args'
           insertion = (
-              '    build_python = ENV["PWNBOX_QEMU_BUILD_PYTHON"]\n'
+              '    build_python = ' + json.dumps(build_python) + '\n'
               '    pythonpath = [build_python, ENV["PYTHONPATH"]].compact.reject(&:empty?).join(":")\n'
-              '    ENV["PYTHONPATH"] = pythonpath unless pythonpath.empty?\n'
+              '    ENV["PYTHONPATH"] = pythonpath\n'
               '    mkvenv = "python/scripts/mkvenv.py"\n'
               '    mkvenv_text = File.read(mkvenv)\n'
+              '    old_venv = "import venv\\n"\n'
+              '    new_venv = "import venv\\nsys.path.insert(0, " + build_python.dump + ")\\n"\n'
+              '    odie "QEMU mkvenv venv import marker changed" unless mkvenv_text.include?(old_venv)\n'
+              '    mkvenv_text = mkvenv_text.sub(old_venv, new_venv)\n'
+              '    odie "QEMU mkvenv build Python path patch did not apply" unless mkvenv_text.include?("sys.path.insert(0, " + build_python.dump + ")")\n'
               '    old_import = "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import"\n'
               '    new_import = "        from pip._vendor.distlib import scripts as _distlib_scripts\\n        distlib.scripts = _distlib_scripts"\n'
               '    mkvenv_text = mkvenv_text.sub(old_import, new_import) if mkvenv_text.include?(old_import)\n'
               '    odie "QEMU mkvenv distlib import marker changed" unless mkvenv_text.include?("distlib.scripts = _distlib_scripts")\n'
-              '    old_maker = "    maker = distlib.scripts.ScriptMaker(None, bin_path)"\n'
-              '    new_maker = "    from pip._vendor.distlib.scripts import ScriptMaker\\n    maker = ScriptMaker(None, bin_path)"\n'
-              '    odie "QEMU mkvenv ScriptMaker marker changed" unless mkvenv_text.include?(old_maker)\n'
-              '    mkvenv_text = mkvenv_text.sub(old_maker, new_maker)\n'
-              '    odie "QEMU mkvenv ScriptMaker patch did not apply" unless mkvenv_text.include?("maker = ScriptMaker(None, bin_path)")\n'
+              '    odie "QEMU mkvenv ScriptMaker marker changed" unless mkvenv_text.include?("maker = distlib.scripts.ScriptMaker(None, bin_path)")\n'
               '    File.write(mkvenv, mkvenv_text)\n'
               '    args << "--target-list=x86_64-softmmu"\n\n'
           )
@@ -191,7 +194,7 @@ jobs:
             git -C "$tap_root" add Formula/qemu.rb
             git -C "$tap_root" commit -qm "pin qemu formula"
             brew tap pwnbox/local "$tap_root"
-            qemu_install_env=(HOMEBREW_NO_ENV_FILTERING=1 PWNBOX_QEMU_BUILD_PYTHON="$build_python" PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}")
+            qemu_install_env=(HOMEBREW_NO_ENV_FILTERING=1 PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}")
             qemu_ok() {
               local prefix
               prefix="$(brew --prefix qemu 2>/dev/null || true)"
