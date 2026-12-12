@@ -1,12 +1,12 @@
 # pwnbox
 
-> 便携、开箱即用的 Windows PWN 练习与教学沙箱环境。
+> 便携、开箱即用的跨平台 PWN 练习与教学沙箱环境。
 
 [![Release](https://img.shields.io/github/v/release/ProbiusOfficial/pwnbox?label=Release)](https://github.com/ProbiusOfficial/pwnbox/releases/latest)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)
+![Platform: Windows, macOS, Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6.svg)
 
-**无需安装 Docker，无需配置 WSL2 / Hyper-V。** 内置 QEMU 与真实 Linux 内核，将目录拷进 U 盘即可在任意 Windows 机器上双击做题，专为 PWN 入门教学与统一环境分发设计。
+**无需安装 Docker。** Windows 无需配置 WSL2 / Hyper-V；Windows、macOS、Linux 的 full 包均内置便携 QEMU、真实 Linux 内核与工具链镜像，适合 PWN 入门教学和统一环境分发。
 
 - 源码与问题反馈：<https://github.com/ProbiusOfficial/pwnbox>
 - 快速跳转：[界面与功能](#界面与功能) · [内置工具链](#内置工具链) · [为什么选择 pwnbox](#为什么选择-pwnbox) · [快速开始](#快速开始) · [离线与便携](#离线与便携) · [仓库结构](#仓库结构) · [相关文档](#相关文档)
@@ -109,90 +109,77 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 
 ## 快速开始
 
-### 方式一：只下主程序（推荐）
+### 方式一：下载 full 包（离线首装推荐）
 
-1. 下载 `pwnbox.exe` —— **约 13 MB**
-   —— <https://github.com/ProbiusOfficial/pwnbox/releases/latest>
-2. 双击运行，向导里选安装位置 → 「下一步（在线下载组件）」
-3. 向导会列出所需的四个组件，点「下载」即可：
+从 [Releases](https://github.com/ProbiusOfficial/pwnbox/releases/latest) 选择对应平台：
 
-   | 组件 | 体积 | 说明 |
-   |---|---|---|
-   | 运行时 | 约 18 MB | 本地服务，**装完才能进主界面** |
-   | QEMU 虚拟机体 | 约 53 MB | 起虚拟机（已去除重复固件） |
-   | 启动内核 | 55 MB | vmlinuz + initramfs |
-   | 工具链镜像 | 546 MB | pwntools / pwndbg / gdb，可以稍后再装 |
+| 平台 | full 资产 |
+|---|---|
+| Windows amd64 | `pwnbox-full-setup-<版本>-win64.exe` |
+| macOS Intel | `pwnbox-full-setup-<版本>-darwin-amd64.zip` |
+| macOS Apple Silicon | `pwnbox-full-setup-<版本>-darwin-arm64.zip` |
+| Linux amd64 | `pwnbox-full-setup-<版本>-linux-amd64.tar.gz` |
 
-4. 前三个就绪后就能进沙箱；镜像装完才能做题，首次启动解包约 1 分钟。
+所有 full 包都包含桌面 app、对应宿主 runtime、平台原生便携 QEMU、amd64
+kernel/initramfs 与 OCI 工具链镜像。首次安装时，应用会按构建时内嵌快照校验包内镜像的
+大小与 SHA-256，启动 daemon 后自动导入；重新安装 full 时会再次导入，确保同 tag 的新镜像生效。
 
-> **网络不好或机房没网**：每一行都有「导入」按钮，把从别的机器拷来的
-> `pwnbox-<组件>-<版本>.zip` 选进去即可，和在线下载装出来的结果一样。
-> 也可以点「导入离线包」，一次性导入别人用「导出离线包」打出来的整合包。
+- Windows：运行 `.exe`，选择安装位置后按向导完成。
+- macOS：解压后打开 `pwnbox.app`。瘦包要求 macOS 13+；full 的最低版本取包内原生 QEMU
+  的实际 `minos`，并写入 `Info.plist`。当前包使用 ad-hoc 签名且未公证；如 Gatekeeper 拦截，到
+  「系统设置 → 隐私与安全性 → 仍要打开」，或执行
+  `xattr -dr com.apple.quarantine /path/to/pwnbox.app`。
+- Linux：解压后运行 `pwnbox/pwnbox`。full 已含 QEMU 与启动资产，但仍需系统提供
+  WebKitGTK 4.1 GUI 运行库。
 
-之后的小更新无需重下这些组件：**设置 → 更新 → 检查更新**，日常界面与交互改动走差分补丁，
-通常 **1 MB 以内**，装完自动重启。
+### 方式二：Unix 瘦包 / Windows 按需组件
+
+Unix 瘦包继续使用以下名字，runtime 已内置：
+
+```text
+pwnbox-<版本>-darwin-amd64.zip
+pwnbox-<版本>-darwin-arm64.zip
+pwnbox-<版本>-linux-amd64.tar.gz
+```
+
+瘦包可使用系统包管理器提供的 QEMU，或按应用组件页提示处理；kernel/initramfs 与工具链镜像
+可在线下载或从离线包导入。Linux 瘦包同样需要系统 WebKitGTK 4.1。
+
+Windows 也可只下载 `pwnbox.exe`，在首次向导中按需下载或导入 runtime、QEMU、kernel 与 image
+四个组件。前三个就绪后可启动沙箱，image 导入后即可做题。组件版本相互独立，后续日常更新无需
+重复下载未变化的组件。
 
 > 安装目录请避开网盘同步目录（OneDrive / 坚果云等），否则每次启动都会触发大文件同步。
 
-### 方式二：全量安装器（没网 / 要装到自选目录）
-
-1. 从 [Releases](https://github.com/ProbiusOfficial/pwnbox/releases/latest) 下载 `pwnbox-full-setup-<版本>-win64.exe`（约 152 MB）—— 自带运行时、QEMU 与内核
-2. 双击 → 选安装位置 → 「开始安装」
-3. 镜像仍需单独准备（见下方），装完导入一次即可
-
-适合机房、教学批量分发，或目标机器网络不稳的场景。
-
 ### 方式三：从源码构建
 
-见 [docs/build.md](docs/build.md)。
+- 总览与 Linux：[docs/build.md](docs/build.md)
+- macOS：[docs/build-macos.md](docs/build-macos.md)
 
-### 方式四：macOS（实验性）
-
-macOS 没有单文件 `.exe` 安装包，直接构建 `.app`：
-
-```bash
-brew install go qemu
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2
-scripts/build-macos.sh
-open app/build/bin/pwnbox.app
-```
-
-沙箱固定请求 `arch: amd64`（PWN 镜像与工具链是 x86-64）：Intel Mac 走 HVF 全速；
-Apple Silicon 上 x86-64 客户机用不了 HVF，runtime 会自动回退 TCG，能正常做题但明显更慢。
-数据目录在 `~/Library/Application Support/pwnbox/data`，卸载走「设置 → 卸载」。
-细节与限制见 [docs/build-macos.md](docs/build-macos.md)。Go 1.27 构建要求 macOS 13 或更高。
-
-### 方式五：Linux（实验性）
-
-Ubuntu 22.04+ 安装 WebKitGTK 4.1 与 QEMU 后，可构建 app 与同平台 runtime：
-
-```bash
-sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev qemu-system-x86
-scripts/build-linux.sh 0.1.3 --arch amd64
-```
-
-Linux arm64 可交叉构建 runtime；Wails app 因 CGO/WebKitGTK 需要在对应架构的原生 Linux 环境构建。
-完整边界与产物位置见 [docs/build.md](docs/build.md)。
+沙箱固定使用 `arch: amd64` 客户机。Intel Mac 可用 HVF；Apple Silicon 上 x86-64 客户机自动
+回退 TCG，能正常做题但明显更慢。macOS 数据目录位于
+`~/Library/Application Support/pwnbox/data`。
 
 ## 工具链镜像
 
-镜像约 546 MB，三种拿到它的方式：
+full 包已含镜像并会在首装时自动导入。瘦包或组件安装可通过以下方式取得：
 
 - 应用内「设置 → 更新 → 工具链镜像 → 下载」
-- 已有的 `.oci.tar` 可在「镜像」页点「导入离线包」（或在向导 / 设置页单行点「导入」）选择导入
+- 在「镜像」页导入已有的 `.oci.tar`，或一次性导入离线包
 - 夸克网盘 <https://pan.quark.cn/s/aa30d0a30ee5>
 
-镜像校验（不一致就是没下完整）：
+当前镜像校验值（不一致就是文件不完整或版本不同）：
 
-```
+```text
 SHA256  d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502
 ```
 
-> 换镜像只需要重新导入一次，安装目录与已装的组件都不受影响。
+> 更换镜像只需要重新导入一次，安装目录与已装组件不受影响。
 
 ## 离线与便携
 
-下载过一次之后，整个安装目录（含 `data/`）可以整块拷到 U 盘，在没有网络的机器上直接运行。
+full 包本身就是离线首装介质。Windows 安装完成后，整个安装目录（含 `data/`）可整块拷到
+U 盘，在没有网络的机器上直接运行。
 
 - 教学分发：设置 → 更新 → **导出离线包**，把运行时 / QEMU / 内核 / 镜像打成一个 zip
 - 已经拿到离线包的人：向导里点「导入离线包」，或者直接解压到对应目录
@@ -200,8 +187,8 @@ SHA256  d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502
 
 ## 校验
 
-Release 页面附有 `SHA256SUMS.txt`（本地构建时生成于 `dist/SHA256SUMS.txt`），
-包含主程序、全量安装器、镜像与各组件包的哈希，下载后建议核验一次：
+Release 页面附有 `SHA256SUMS.txt`（本地构建时生成于 `out/release/SHA256SUMS.txt`），
+包含主程序、Unix 瘦包、各平台 full 包、镜像与组件包的哈希，下载后建议核验一次：
 
 ```powershell
 Get-FileHash .\pwnbox.exe -Algorithm SHA256
@@ -214,7 +201,7 @@ app/                  桌面端（Wails v2，Go + 原生静态 HTML/JS，见 app
 runtime/              容器运行时（Go + QEMU，管理 VM 与容器，见 runtime/README.md）
 scripts/              镜像构建、打包脚本与 pwnbox_dbg 源码（见 scripts/README.md）
 docs/                 使用文档、构建指南与界面截图
-dist/                 打包输出目录（构建后生成分发目录、安装器与 zip）
+out/                  打包输出目录（stage / components / release / state 等）
 ```
 
 ## 相关文档

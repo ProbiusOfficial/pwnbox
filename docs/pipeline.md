@@ -1,37 +1,35 @@
 # pwnbox 构建 / 发布 / 更新 全链路
 
-> 本文按当前仓库的实际脚本与工作流整理；未进入正式 Release 矩阵的平台会明确标注。
-> 涉及文件：`runtime/Makefile`、`app/`、`scripts/*.py`、`.github/workflows/{ci,release}.yml`、`app/components.go`、`app/update.go`。
+> 本文按当前仓库脚本与 Release workflow 整理。正式矩阵包含 Windows amd64、macOS
+> amd64/arm64、Linux amd64；Unix 同时构建瘦包与 full。
+> 涉及文件：`runtime/`、`app/`、`scripts/*.py`、`.github/workflows/{ci,release}.yml`。
 
 ---
 
 ## 0. 一图看懂
 
 ```
-              ┌──────────────┐        ┌──────────────┐
-  源码 ──────►│ runtime.exe  │        │  pwnbox.exe  │◄────── wails build
-              │  (Go 静态)   │        │  (Wails+前端)│
-              └──────┬───────┘        └──────┬───────┘
-                     │                       │
-                     └────────┬──────────────┘
-                              ▼
-              out/stage/   ← 分发包目录（含 qemu/ assets/ LICENSE NOTICE）
-                              │
-                     make-release.py
-                              ▼
-              out/components/  ← 4 个组件 zip + manifest.json + bsdiff 补丁
-                              │
-              make-installer.py / gen-sums.py
-                              ▼
-              out/release/pwnbox-full-setup-<ver>-win64.exe + SHA256SUMS.txt
-                              │
-                  gh release create（CI 或 upload-release.py）
-                              ▼
-                     GitHub Release（固定资产名）
-                              │
-                              ▼
-   客户端：manifest → 自更新(bsdiff/全量) → 组件按需下载 / 离线导入
+                              ┌─ Windows：app/runtime + 4 组件 ─► full .exe
+源码 ─► reusable CI ─► 原生矩阵 ├─ macOS Intel/arm64：瘦 .app.zip ─► full .app.zip
+                              └─ Linux amd64：瘦 tar.gz ─────────► full tar.gz
+                                                    │
+                    stage-qemu.py ─────────────────┤
+                    platform-components.py ────────┤  原生 QEMU + 锁定 kernel/image
+                    materialize-full-assets.py ────┘
+                                                    ▼
+                                  Windows 汇总 job：验证上一版组件、合并 schema 4
+                                  channels + 可选 bundles.full + embedded snapshot
+                                                    ▼
+                         out/release/：全部 app、瘦包、full、组件、manifest、SHA256SUMS
+                                                    ▼
+                              verified draft ──读回 size/digest/资产集合──► latest
+                                                    ▼
+客户端：按 channel 读取 app.asset；Windows 原地更新，Unix 手动整包更新；
+        full 首装按内嵌 snapshot 校验 OCI image 并自动导入
 ```
+
+所有 full 的固定内容包括 app、对应 runtime、平台原生便携 QEMU、amd64 kernel/initramfs 与 OCI
+工具链镜像。
 
 ---
 
@@ -45,11 +43,11 @@
 | `runtime/` | 本地守护服务（Go），负责 VM / 容器 / exec / 文件接口 |
 | `runtime/guest-agent/` | 虚拟机内代理，预编译成 `embed/*.zst` 提交进仓库 |
 | `scripts/` | 构建、打包、发布、校验脚本（Python） |
-| `out/stage/` | **组装区**：分发包形态（pwnbox.exe + runtime + qemu/ + assets/），`make-release` 的输入 |
-| `out/components/` | 组件 zip、`manifest.json`、差分补丁 |
-| `out/bundle/` | 学员整包 / 离线包（本地分发，不上传） |
-| `out/release/` | **唯一上传出口**：主程序、清单、安装器、`SHA256SUMS.txt` |
-| `out/state/` | 缓存与中间件：`.release-state.json`、`artifacts.json`、`payload-*.zip` |
+| `out/stage/` | 按 target 分名的 app/runtime 组装区；Windows 组件链还放 `qemu/` 与 `assets/` |
+| `out/components/` | Windows 组件 zip、schema 4 `manifest.json`、差分补丁 |
+| `out/bundle/` | 学员整包 / 离线包（本地分发，不由 Release workflow 上传） |
+| `out/release/` | **唯一上传出口**：主程序、Unix 瘦包、四平台 full、组件、清单、`SHA256SUMS.txt` |
+| `out/state/` | 缓存、平台 metadata 与中间件：`artifacts.json`、`payload-*.zip` 等 |
 | `docs/` | 构建与运维文档 |
 
 ### 1.2 仓库文件树（源码与脚本）
@@ -83,41 +81,40 @@ pwnbox/
 │   ├── Makefile                      build / all / release(UPX)
 │   └── runtime_windows_amd64.exe     go build 产物
 ├── scripts/                          构建 / 发布 / 校验（Python 3.12）
-│   ├── paths.py                      **产物目录唯一约定**（out/ 五个子目录）
-│   ├── build.py                      唯一入口：runtime / app / release / bundle / publish / migrate / clean
-│   ├── components.json               组件版本唯一来源（runtime/qemu/kernel/image）
-│   ├── make-release.py               组件 zip + manifest.json + bsdiff + 快照 + 同步 release
-│   ├── make-installer.py             单文件安装器（直接从 out/stage 打 payload）
+│   ├── paths.py                      固定 out/ 目录约定
+│   ├── build.py                      Windows 本地入口：runtime/app/release/bundle/publish/...
+│   ├── components.json               组件版本来源（runtime/qemu/kernel/image）
+│   ├── make-release.py               Windows 组件 + schema 4 manifest + bsdiff
+│   ├── make-installer.py             Windows full 单文件安装器（manifest 精确 payload）
+│   ├── stage-qemu.py                 Homebrew/dpkg → 原生便携 x86-64 QEMU + metadata
+│   ├── platform-components.py        QEMU metadata + reviewed snapshot → Unix fragment
+│   ├── materialize-full-assets.py    锁定 kernel/image → full assets + metadata
+│   ├── make-platform-package.py      Unix 瘦包 / full 确定性 ZIP 或 tar.gz
 │   ├── make-package.py               学员全量 zip → out/bundle
-│   ├── make-offline.py               离线一键包（从 components 复制）→ out/bundle
-│   ├── gen-sums.py                   SHA256SUMS.txt + artifacts.json（上传索引）
-│   ├── list-release-assets.py        按索引列资产（CI 用）
-│   ├── upload-release.py             手动发布（读索引，可重复运行）
-│   ├── build-pwn-image.py            构建 pwnbox/pwn:ubuntu24 镜像
-│   └── pwnbox_dbg.py                 镜像内调试辅助
-├── out/                              全部产物（不进 git，见 scripts/paths.py）
-│   ├── stage/                        组装区：分发包形态
-│   │   ├── pwnbox.exe
-│   │   ├── runtime_windows_amd64.exe
-│   │   ├── LICENSE / NOTICE
-│   │   ├── qemu/{bin,share}
-│   │   └── assets/{initramfs-*, vmlinuz-*, pwnbox-pwn-ubuntu24.oci.tar}
+│   ├── make-offline.py               离线一键包 → out/bundle
+│   ├── gen-sums.py                   遍历所有 channel 引用生成 sums + artifacts index
+│   ├── upload-release.py             按索引发布（可重复运行）
+│   └── build-pwn-image.py            构建 pwnbox/pwn:ubuntu24 镜像
+├── out/                              全部产物（不进 git）
+│   ├── stage/                        按 target 分名的 app/runtime；Windows qemu/assets
+│   ├── qemu-payload/                 Unix job 的便携 QEMU 临时输出
+│   ├── full-assets/assets/           已验证的 amd64 boot pair + 唯一 OCI image
+│   ├── platform-meta/                QEMU、fragment、assets metadata
 │   ├── components/
-│   │   ├── manifest.json             ← 发布清单（schema 4，顶层 Windows 兼容镜像）
-│   │   ├── pwnbox-runtime-1.0.0-win64.zip
-│   │   ├── pwnbox-qemu-8.2.0-r1-win64.zip
-│   │   ├── pwnbox-kernel-6.12-lts-r1.zip
-│   │   └── pwnbox-<from>-to-<to>.bsdiff        （有历史版本才有）
+│   │   ├── manifest.json             schema 4，顶层 Windows 兼容镜像
+│   │   ├── pwnbox-{runtime,qemu,kernel}-*.zip
+│   │   └── pwnbox-<from>-to-<to>-win64.bsdiff
 │   ├── bundle/                       学员整包 / 离线包（不上传）
-│   ├── release/                      **只放要上传的**
-│   │   ├── pwnbox.exe                （与 stage 硬链接，不额外占空间）
-│   │   ├── manifest.json
+│   ├── release/                      精确上传集合
+│   │   ├── pwnbox.exe
+│   │   ├── pwnbox-<ver>-darwin-*.zip
+│   │   ├── pwnbox-<ver>-linux-amd64.tar.gz
 │   │   ├── pwnbox-full-setup-<ver>-win64.exe
+│   │   ├── pwnbox-full-setup-<ver>-darwin-*.zip
+│   │   ├── pwnbox-full-setup-<ver>-linux-amd64.tar.gz
+│   │   ├── manifest.json
 │   │   └── SHA256SUMS.txt
-│   └── state/
-│       ├── .release-state.json       组件缓存状态（决定「复用/新建」）
-│       ├── artifacts.json            上传索引：name/path/size/sha256/kind
-│       └── payload-<ver>.zip         安装器中间件（构建完即删）
+│   └── state/                        caches、metadata、artifacts.json、临时 payload
 ├── docs/                             构建 / 流程 / 路径审计
 └── .github/workflows/{ci,release}.yml
 ```
@@ -152,28 +149,35 @@ pwnbox/
 | `out/components/*.zip`、`manifest.json` | `make-release.py` | 否 |
 | `out/components/*.bsdiff` | `make-release.py --from … --from-exe …` | 否 |
 | `out/state/.release-state.json` | `make-release.py` | 否（删掉 = 强制重打所有组件） |
-| `app/manifest_snapshot.json` | `make-release.py` | 否（会被 embed 进 exe） |
-| `out/release/pwnbox.exe`、`manifest.json` | `make-release.py`（硬链接 + 复制） | 否 |
+| `app/manifest_snapshot.json` | `make-release.py` + Release 汇总 channel components | 否（会 embed 进 app） |
+| `out/release/pwnbox.exe`、`manifest.json` | `make-release.py` / 汇总 job | 否 |
 | `out/release/pwnbox-full-setup-*.exe` | `make-installer.py` | 否 |
+| `out/platform-meta/qemu-*.json` | `stage-qemu.py` | 否 |
+| `out/platform-meta/components-*.json` | `platform-components.py` | 否 |
+| `out/full-assets/` 与 assets metadata | `materialize-full-assets.py` | 否 |
+| Unix 瘦包/full | `make-platform-package.py` | 否 |
 | `out/release/SHA256SUMS.txt`、`out/state/artifacts.json` | `gen-sums.py` | 否 |
 | `out/bundle/*.zip` | `make-package.py` / `make-offline.py` | 否 |
-| Release 资产 | `build.py publish` → `upload-release.py` | 否 |
+| Release 资产 | workflow verified draft；手动链走 `upload-release.py` | 否 |
 
-### 1.5 改了哪一层 → 一条命令
+### 1.5 改了哪一层 → 入口
 
-| 改动 | 命令 |
+| 改动 | 入口 |
 |---|---|
-| 只改 app 代码 / 前端 | `python scripts/build.py release X --build`（自动编 app+runtime、组件内容没变则复用） |
-| 改 runtime（内容变了） | 升 `scripts/components.json` 里的 runtime 版本 → `python scripts/build.py release X --build` |
-| 换 qemu / 内核 | 覆盖 `out/stage/qemu`、`out/stage/assets` → 升版本号 → `python scripts/build.py release X` |
-| 换工具链镜像 | `build-pwn-image.py` → 覆盖 `out/stage/assets/*.oci.tar` → 升 `image` 版本 → `build.py release X` |
-| 出补丁 / 换版本号 | `python scripts/build.py release X --from Y --from-exe out/state/old-pwnbox.exe` |
-| 只想本地验包 | `python scripts/build.py bundle X --offline`（不碰 Release） |
-| 上传 | `python scripts/build.py publish X`（只传 out/release + 镜像） |
+| Windows app/runtime/组件 | `python scripts/build.py release X --build`；组件内容没变则复用 |
+| Windows runtime/QEMU/kernel/image 内容 | 先升 `components.json` 对应版本，再运行 Windows release 链 |
+| Unix 平台 app | push tag 触发 workflow；macOS/Linux 原生 job 自动出 slim + full |
+| Unix full QEMU | 原生 runner 上由 `stage-qemu.py` 生成，不能从另一 OS 交叉拼装 |
+| shared kernel/image | workflow 从 reviewed snapshot 取名字、从上一稳定版下载并按 SHA-256 锁定 |
+| 出 Windows 补丁 | `python scripts/build.py release X --from Y --from-exe out/state/old-pwnbox.exe` |
+| 本地离线学员包 | `python scripts/build.py bundle X --offline`（不碰 Release） |
+| 手动上传既有精确索引 | `python scripts/build.py publish X` |
 
 ---
 
 ## 2. 构建流程（本地）
+
+本节命令是 Windows 本地 release 链；macOS/Linux slim/full 需要对应原生 runner，见第 3 节。
 
 ### 2.1 编 runtime
 
@@ -213,7 +217,7 @@ go run ./cmd/runtime vm build --arch amd64
 # 产物覆盖到 out/stage/assets/
 ```
 
-### 2.5 工具链镜像（可延后）
+### 2.5 工具链镜像（full 必需）
 
 ```bash
 python scripts/build-pwn-image.py --load
@@ -240,16 +244,27 @@ python scripts/build-pwn-image.py --load
 
 `.github/workflows/release.yml`：
 
-1. **三端候选构建**：Windows amd64、macOS amd64/arm64、Linux amd64 在各自 runner 构建；macOS 包解压后再次校验签名，Linux 包同时包含 app/runtime。
-2. **解析版本与可复现时间**：tag 去 `v`，或用 `inputs.version`；`SOURCE_DATE_EPOCH` 取目标 commit 时间。
-3. **验证并复用大件**：读取上一稳定版 manifest、SHA256SUMS 与 GitHub digest，逐文件验证 QEMU/kernel/image；版本变化时才确定性重打。
-4. **编 Windows app/runtime**：统一 `-trimpath -buildvcs=false`；runtime 或 QEMU 内容变化但组件版本未升时直接失败。
-5. **生成 schema 4 清单**：`channels` 包含四个宿主通道，顶层始终镜像 Windows app/components，供旧客户端读取。
-6. **生成快照与补丁**：快照剔除所有 app/generated 节点，保留各通道组件；快照变化时重编一次 Windows app。
-7. **安装器与索引**：生成 Windows 单文件安装器、精确上传索引和 `SHA256SUMS.txt`；schema 4 的共享资产只上传一份。
-8. **事务式发布**：`artifacts.json` 绑定目标 commit/ref；先创建 draft，上传后等待 GitHub size/digest 就绪并核对精确资产集合，为 `SHA256SUMS.txt` 生成 build provenance，全部通过后才公开为 stable/latest。
+1. **原生矩阵**：macOS Intel 使用 `macos-15-intel`，Apple Silicon 使用 `macos-latest`；
+   Linux 使用 `ubuntu-22.04`；三个 job 都构建瘦包和 full。
+2. **锁定共享资产**：从仓库内 reviewed Windows snapshot 读取 kernel/image 资产名，从上一稳定版
+   下载同名资产；平台 fragment 保留锁定节点，物化脚本按 size/SHA-256 逐文件验证。
+3. **便携原生 QEMU**：macOS 从 Homebrew formula、Linux 从 Ubuntu 22.04 dpkg 包收集
+   x86-64 QEMU、依赖、插件、固件、许可和 `SOURCE.txt`；执行架构、动态依赖与版本冒烟。
+4. **构建 Unix 包**：瘦包内置 app/runtime；full 另含 QEMU 与 materialized assets。macOS
+   full 对嵌套内容逐项签名并递归验证；Linux full 仍要求目标系统 WebKitGTK 4.1。
+5. **验证并组装 Windows**：读取上一稳定版 manifest、SHA256SUMS、GitHub digest 和组件成员，
+   编 app/runtime；内容变化但组件版本未升时失败；生成含全部组件和镜像的 full `.exe`。
+6. **生成 schema 4 清单**：四个 channel 的 `app.asset` 都指瘦包/主程序；Unix full 写在可选
+   `bundles.full`，顶层始终镜像 Windows app/components。
+7. **生成快照与补丁**：快照剔除 app/bundles/generated，只保留各 channel components；快照变化
+   时重编一次 Windows app。Windows patch 使用规范 `-win64.bsdiff` 名称。
+8. **精确索引与验包**：`gen-sums.py` 收集所有 app/patch/component/bundle 引用；汇总 job 解包
+   Unix full，逐文件核对 QEMU/kernel/image 与 fragment。
+9. **事务式发布**：`artifacts.json` 绑定目标 commit/ref；先创建 draft，上传后等待 GitHub
+   size/digest 就绪并核对精确资产集合，为 `SHA256SUMS.txt` 生成 provenance，全部通过后才公开
+   为 stable/latest。
 
-### 3.2 本地手动发布
+### 3.2 Windows 本地手动发布
 
 ```bash
 python scripts/build.py release 0.1.3 --from 0.1.2 --from-exe out/state/old-0.1.2-pwnbox.exe
@@ -262,16 +277,25 @@ python scripts/build.py publish 0.1.3             # 真传（需 GITHUB_TOKEN）
 
 ### 3.3 Release 资产（名字固定，客户端按规则拼 URL）
 
-```
+```text
 manifest.json
+SHA256SUMS.txt
+
 pwnbox.exe
+pwnbox-<ver>-darwin-amd64.zip
+pwnbox-<ver>-darwin-arm64.zip
+pwnbox-<ver>-linux-amd64.tar.gz
+
+pwnbox-full-setup-<ver>-win64.exe
+pwnbox-full-setup-<ver>-darwin-amd64.zip
+pwnbox-full-setup-<ver>-darwin-arm64.zip
+pwnbox-full-setup-<ver>-linux-amd64.tar.gz
+
 pwnbox-runtime-<ver>-win64.zip
 pwnbox-qemu-<ver>-win64.zip
 pwnbox-kernel-<ver>.zip
 pwnbox-pwn-ubuntu24.oci.tar
-pwnbox-<from>-to-<to>.bsdiff        （可选，有历史版本才有）
-pwnbox-full-setup-<ver>-win64.exe
-SHA256SUMS.txt
+pwnbox-<from>-to-<to>-win64.bsdiff    （可选，有历史版本才有）
 ```
 
 下载地址规则：
@@ -293,18 +317,21 @@ https://github.com/ProbiusOfficial/pwnbox/releases/latest/download/<asset>
 2. 本地缓存（要求 schema≥3 且组件非空）
 3. 内置快照 `app/manifest_snapshot.json`（`go:embed`，离线首装靠它）
 
-### 4.2 主程序自更新
+### 4.2 应用更新与 full 入口
 
-```
-CheckUpdate → 比对 appVersion vs manifest.app.version
-   ├─ 有匹配 from 的 patch → 只下 bsdiff（几百 KB）
-   └─ 否则 → 下完整 pwnbox.exe（~13 MB）
-ApplyUpdate:
-   staging（安装目录/.update；不可写则 %TEMP%）
-   → 下载 → applyPatchTo / fetchAsset(sha 校验)
-   → 再算一次 sha256 复核 → replaceExe
-   → 安装目录不可写时走提权助手（applyUpdateElevated）
-   → relaunch
+客户端先按 `runtime.GOOS/runtime.GOARCH` 选择 channel。`channel.app.asset` 始终指瘦包或
+Windows 主程序；Unix full 位于可选 `channel.bundles.full`，不会被误当成原地自更新包。
+
+```text
+Windows CheckUpdate
+   ├─ 有匹配 from 的 patch → 下载 bsdiff
+   └─ 否则 → 下载 pwnbox.exe
+   → SHA-256 复核 → replaceExe（只读目录走提权助手）→ relaunch
+
+macOS / Linux CheckUpdate
+   → 读取 app.asset（瘦包，updateMode=manual）
+   → 提示下载并替换整个 app 包
+   → bundles.full 作为独立完整包入口，不原地修改 .app 签名
 ```
 
 ### 4.3 组件安装
@@ -318,10 +345,24 @@ ApplyUpdate:
    → 写 <数据目录>/run/components.json 登记
 ```
 
+full 安装向导在 daemon 就绪后执行额外镜像步骤：
+
+```text
+包内 assets/*.oci.tar
+   → 优先读取构建时内嵌 snapshot 的当前 channel image.files[0]
+   → 校验 regular file + size + SHA-256
+   → 固定使用默认 pwnbox/pwn:ubuntu24 tag
+   → 流式上传 /v1/images/load，并等待导入成功
+   → 把目标数据目录的镜像偏好同步为默认 tag
+```
+
+校验失败时不会上传损坏镜像；内嵌 metadata 不可用时才回退到缓存/在线清单。
+
 ### 4.4 离线路径
 
+- 各平台 full 本身就是完整离线首装包，镜像无需另行下载。
 - `ImportComponent(id, zip)`：本地选包，**以解压后文件为准**校验；不一致只提示不阻断。
-- `ImportBundle(zip)`：解到数据目录，顺带把根上的 `runtime_windows_amd64.exe` 挪进安装目录。
+- `ImportBundle(zip)`：解到暂存区，核对平台后安放对应 runtime、QEMU/kernel/image。
 - `PWNBOX_OFFLINE=1`：不发出任何网络请求，只认本地缓存/内置快照。
 
 ### 4.5 组件状态判定（`ComponentsStatus`）
@@ -336,24 +377,24 @@ ApplyUpdate:
 
 | 产物 | 路径 |
 |---|---|
-| 组装区（分发包形态） | `out/stage/` |
-| 组装区主程序 | `out/stage/pwnbox.exe` |
-| 组装区 runtime | `out/stage/runtime_windows_amd64.exe` |
-| QEMU / 固件 | `out/stage/qemu/{bin,share}` |
-| 内核与 initramfs | `out/stage/assets/` |
-| 工具链镜像 | `out/stage/assets/pwnbox-pwn-ubuntu24.oci.tar` |
-| 组件包 | `out/components/pwnbox-{runtime,qemu,kernel}-*.zip` |
-| 发布清单 | `out/components/manifest.json`（另有一份副本在 `out/release/`） |
-| 组件缓存状态 | `out/state/.release-state.json` |
+| 通用 stage | `out/stage/`（按 target 分名的 app/runtime） |
+| Windows QEMU / 固件 | `out/stage/qemu/{bin,share}` |
+| Windows full assets | `out/stage/assets/{initramfs-*,vmlinuz-*,*.oci.tar}` |
+| Unix 便携 QEMU | `out/qemu-payload/` + `out/platform-meta/qemu-<platform>.json` |
+| Unix full assets | `out/full-assets/assets/` + `out/platform-meta/assets-<platform>.json` |
+| Unix component fragment | `out/platform-meta/components-<platform>.json` |
+| Windows 组件包 | `out/components/pwnbox-{runtime,qemu,kernel}-*.zip` |
+| 发布清单 | `out/components/manifest.json`（副本在 `out/release/`） |
 | 上传索引 | `out/state/artifacts.json` |
-| 增量补丁 | `out/components/pwnbox-<from>-to-<to>.bsdiff` |
-| 单文件安装器 | `out/release/pwnbox-full-setup-<ver>-win64.exe` |
-| 上传用主程序 | `out/release/pwnbox.exe`（与 stage 硬链接） |
+| Windows 增量补丁 | `out/components/pwnbox-<from>-to-<to>-win64.bsdiff` |
+| Windows full | `out/release/pwnbox-full-setup-<ver>-win64.exe` |
+| macOS 瘦/full | `out/release/pwnbox{,-full-setup}-<ver>-darwin-{amd64,arm64}.zip` |
+| Linux 瘦/full | `out/release/pwnbox{,-full-setup}-<ver>-linux-amd64.tar.gz` |
 | 学员全量包 / 离线包 | `out/bundle/*.zip` |
 | 校验清单 | `out/release/SHA256SUMS.txt` |
-| 安装器中间件 | `out/state/payload-<ver>.zip`（**构建完自动删除**） |
-| 内嵌快照 | `app/manifest_snapshot.json`（`go:embed` 进 exe） |
-| 客户端运行态 | `<安装位置>`（exe/runtime/qemu）+ `<数据目录>/run/{manifest.json,components.json,app.log}` |
+| Windows 安装器中间件 | `out/state/payload-<ver>.zip`（构建完自动删除） |
+| 内嵌快照 | `app/manifest_snapshot.json`（`go:embed` 进各平台 app） |
+| 客户端运行态 | `<安装位置>` + 平台数据目录中的 `run/{manifest.json,components.json,app.log}` |
 
 ---
 
@@ -362,18 +403,30 @@ ApplyUpdate:
 ### 6.1 组件与应用版本解耦
 
 - `scripts/components.json` 是组件版本的唯一来源；`app` 版本由 `--version` 传入。
-- `make-release.py` 用「版本号 + 内容指纹（files 的 path/size/sha256 摘要）」判断能否复用上次 zip；
-  内容变但版本号没升 → 会**重新打包并更新 manifest 的 size/sha256**。
+- `make-release.py` 用「版本号 + 内容指纹（files 的 path/size/sha256 摘要）」判断能否复用上次 zip。
+- 本地链会重打内容变化的包；正式 Release 进一步要求 runtime/QEMU 内容变化必须同步升组件版本，
+  否则 seed/final contract 直接失败。
 - `--only app` 完全跳过组件；`--force` 强制重打。
 
-### 6.2 为什么快照要剔除 app 节点
+### 6.2 为什么快照要剔除 app/bundles 节点
 
-快照里若含 exe 自身 sha256，嵌入后哈希即变 → 每次启动都提示更新（自我引用）。`generated` 同理，避免每次打包产生无意义 diff。
+快照只保留 channel components。若含 app 自身 sha256，嵌入后哈希会自我引用；`bundles.full`
+也含 app 包哈希，`generated` 则每次发布变化。三者都剔除，避免循环依赖和无意义重编。
 
-### 6.3 CI 的角色
+### 6.3 full 的共享资产复用锁
+
+- reviewed `app/manifest_snapshot.json` 固定 kernel/image 的资产名、版本、size、SHA-256 与文件清单。
+- Unix job 从上一稳定版下载这两个同名资产；`platform-components.py` 不重新解释内容，原样复制
+  锁定节点；`materialize-full-assets.py` 在使用前验证 archive/image 及每个输出文件。
+- Windows 汇总验证上一 Release 的 manifest、sums、GitHub digest 和 ZIP 成员，并要求 Unix
+  fragment 的 kernel/image 与 Windows 节点完全相等。
+- 因而 full 变大不会导致 kernel/image 重复上传；变更必须显式升组件版本并更新 reviewed snapshot。
+
+### 6.4 CI 的角色
 
 - `ci.yml`：app 单测、runtime 构建、guest-agent 测试、`go vet`、Python 语法检查、`components.json` 与快照版本一致性校验。
-- `release.yml`：只有它会把东西发到 Release；本地手动发布走 `upload-release.py`。
+- `release.yml`：构建四通道 slim/full、验证复用锁和包内容，并通过 verified draft 发到 Release；
+  Windows 本地手动发布走 `upload-release.py`。
 
 ---
 
@@ -383,10 +436,10 @@ ApplyUpdate:
    → **已改判据**：状态只看文件存在 + 版本号，字节差异只提示（`checkComponentFiles`）。
 2. **首页与组件页口径**：`EnvStatus.runtime_ok` 仍只 `os.Stat` 存在，但新增 `runtime_note`
    说明「本地构建，与官方包不同」；组件页不再因字节数判未安装，两处结论一致。
-3. **sandbox 的 runtime 归位**：`docs/build.md` 已补 `cp runtime/...`；`make-release.py`
-   在不一致时会打警告（只提示，不阻断）。
-4. **runtime 版本号策略仍靠自觉**：内容变了却没升 `components.json` 的 `1.0.0` 时，
-   客户端不会提示升级（只会显示「文件与官方包不同」）。发 runtime 前务必升版本。
+3. **sandbox 的 runtime 归位**：平台构建脚本会把对应 runtime 放入 stage 或 app bundle；full
+   打包和最终 Release contract 会检查 app/runtime/QEMU/assets 是否齐全。
+4. **runtime 版本号**：正式 workflow 会在内容变化但版本未升时失败；绕过 workflow 手工组装时，
+   仍需显式维护 `components.json`，否则客户端不会提示组件升级。
 5. **旧产物会混版本**：以前 `dist/` 是多次跑脚本的叠加态（`pwnbox-full-setup-0.1.3` 与
    `0.1.1-to-0.1.2.bsdiff` 并存）。现已收敛到 `out/`：`release/` 只放当期上传物，
    `components/` 里保留的旧补丁需要在发版时确认是否还有效。

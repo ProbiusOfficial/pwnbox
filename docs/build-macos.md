@@ -7,20 +7,20 @@ macOS 版与 Windows 版共用同一套 `runtime` 和 `app`，差异只在桌面
 - 系统代理：`scutil --proxy`
 - 数据目录：`~/Library/Application Support/pwnbox/data`（`.app` 内不可写，写入会破坏签名）
 - 卸载：设置页完成（macOS 没有注册表卸载项）
-- 自动更新：当前 Release 主清单仅提供 Windows 主程序（`pwnbox.exe`），macOS 端「检查更新」会提示
-  从源码更新 / 手动替换整个 `.app`（单独替换 bundle 内二进制会破坏签名）；只读位置（例如受管控的
-  `/Applications`）会提示手动替换，不弹管理员口令
+- 更新：schema 4 的 macOS channel 中，`app.asset` 指向瘦包，`bundles.full.asset` 指向 full 包；
+  当前更新模式均为 `manual`。检查更新后会提示手动替换整个 `.app`，单独替换 bundle 内二进制会
+  破坏签名；只读位置（例如受管控的 `/Applications`）不会弹管理员口令
 
 ## 依赖
 
 | 依赖 | 说明 |
 |---|---|
-| macOS | 13 Ventura 或更高；Go 1.27 的 Darwin 最低运行版本为 macOS 13 |
+| macOS | 瘦包要求 13 Ventura 或更高；full 还会受包内原生 QEMU 的实际 `minos` 约束 |
 | Go | 精确使用 1.27.5；app、runtime、guest-agent 三个模块的语言基线均为 1.26，发布构建会校验 `toolchain go1.27.5` |
 | Wails CLI v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`；脚本会检查 CLI 版本 |
 | Xcode Command Line Tools | `xcode-select --install`，提供 `codesign`、`lipo`、`plutil`、`PlistBuddy` |
-| QEMU | `brew install qemu`（`qemu-system-x86_64` / `qemu-system-aarch64`） |
-| Python 3.9+ | 仅 `scripts/build-pwn-image.py` 需要 |
+| QEMU | 瘦包构建/运行可 `brew install qemu`；full 由 `stage-qemu.py` 从原生 Homebrew 安装便携化，包内同时带 `qemu-system-x86_64`、`qemu-img`、依赖与 x86 固件 |
+| Python 3.9+ | `build-pwn-image.py`、`stage-qemu.py`、`platform-components.py` 与 full 资产脚本使用 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包。脚本使用 Wails 的
 `-clean=false -m -s -skipbindings -trimpath`，不清空 bin、不执行 mod tidy，也不重写已提交的前端 bindings；如应用 API 变化需要更新
@@ -40,8 +40,9 @@ GOARCH=amd64 scripts/build-macos.sh 0.1.2   # Apple Silicon 上构建 Intel 版
 Wails v2.17.2 已在 Apple Silicon 主机上实测这两种目标；脚本显式传入
 `-platform darwin/<arch>`，不会把交叉编译能力外推到非 macOS 主机，也不把 thin binary 当作
 universal binary。构建完成后会用 `lipo -archs` 验证主程序和 runtime 都是且仅是对应的
-`arm64` 或 `x86_64` Mach-O。构建目标默认为 macOS 13.0，`Info.plist` 的
-`LSMinimumSystemVersion` 会同步写入并在签名前回读校验。
+`arm64` 或 `x86_64` Mach-O。瘦包构建目标为 macOS 13.0；full 会扫描 QEMU
+`bin/lib/plugins` 中所有 Mach-O 的 `minos`，把最高值（且不低于 13.0）写入
+`Info.plist` 的 `LSMinimumSystemVersion`，并在签名前后回读校验。
 
 默认产物按架构区分：
 
@@ -55,6 +56,20 @@ app/build/bin/pwnbox-amd64.app
 `app/build/bin/pwnbox.app` 是指向最近一次构建的架构化 bundle 的兼容入口，供现有 CI 和本地
 `open` 命令使用；分发、归档和后续组装应使用带架构后缀的 bundle。
 
+不提供额外 payload 时得到瘦包内容：`.app` 内已有 app 与同架构 runtime，QEMU 可由系统
+Homebrew 或组件流程提供。同时设置以下两个目录时得到 full 内容：
+
+```bash
+PWNBOX_QEMU_PAYLOAD_DIR=out/qemu-payload \
+PWNBOX_ASSETS_PAYLOAD_DIR=out/full-assets/assets \
+  GOARCH=arm64 scripts/build-macos.sh 0.1.2
+```
+
+两个变量必须成对出现。脚本会要求 QEMU 树含 `qemu-system-x86_64`、`qemu-img` 和
+`bios-256k.bin`，并要求 assets 中恰有一对版本一致的 amd64 kernel/initramfs 与一个
+`*.oci.tar`；随后把这些文件放进 canonical
+`Contents/Resources/payload/{qemu,assets}`，签名嵌套 Mach-O 并递归校验整个 bundle。
+
 需要把产物放到发布流水线的暂存区时，指定输出目录：
 
 ```bash
@@ -67,6 +82,17 @@ PWNBOX_MACOS_OUTPUT_DIR="$PWD/out/stage/macos" \
 输出目录可被后续发布步骤复用；不同架构使用不同文件名。本次仍会重新构建目标架构，脚本先把 Wails
 和 runtime 放在临时位置，完成全部校验后再替换目标架构的旧产物。任一步失败都会删除本次不完整输出并恢复之前的有效 bundle，
 不会因为 Wails 的清理逻辑误删另一架构的产物。
+
+`make-platform-package.py --variant slim|full` 将 bundle 打成确定性 ZIP。Release workflow 的
+Intel job 使用 `macos-15-intel`，Apple Silicon job 使用 `macos-latest`；每个 job 都从该 runner
+的原生 Homebrew QEMU 便携化，最终同时发布：
+
+```text
+pwnbox-<版本>-darwin-amd64.zip
+pwnbox-<版本>-darwin-arm64.zip
+pwnbox-full-setup-<版本>-darwin-amd64.zip
+pwnbox-full-setup-<版本>-darwin-arm64.zip
+```
 
 ## 版本号
 
@@ -104,11 +130,12 @@ CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
 
 签名顺序固定为：
 
-1. 签嵌套的 `runtime_darwin_<arch>`；
-2. 签 Wails 主程序；
-3. 最后签外层 `.app`。
+1. full 构建先逐项签 `qemu/lib`、`qemu/plugins` 与 `qemu/bin` 中的 Mach-O；
+2. 签嵌套的 `runtime_darwin_<arch>`；
+3. 签 Wails 主程序；
+4. 最后签外层 `.app`，由 `CodeResources` seal 固件、kernel、initramfs 与 OCI 数据。
 
-Wails 打包阶段可能先对中间 bundle 自签；脚本在写入 runtime 和 plist 后会对最终内容重新签名。
+Wails 打包阶段可能先对中间 bundle 自签；脚本在写入 runtime、可选 full payload 和 plist 后会对最终内容重新签名。
 外层签名不使用 `--deep` 传递选项（`--deep` 用于递归签署在 macOS 13 起已标记为 deprecated），
 完成后分别严格校验 runtime、主程序，并以 `codesign --verify --deep --strict` 递归校验整个 bundle。
 正式身份自动带 `--options runtime --timestamp`；ad-hoc 保留简单的 `--sign -` 体验。
@@ -147,16 +174,17 @@ xattr -dr com.apple.quarantine /path/to/pwnbox-arm64.app
 
 ## 组件与镜像
 
-- 内核/initramfs：`runtime vm build --arch amd64` 会从 Alpine 镜像站下载并构建，
-  产物落在数据目录的 `kernels/` 与 `initramfs/`。
-- 工具链镜像：`python scripts/build-pwn-image.py --load`，或从 Release 下载
-  `pwnbox-pwn-ubuntu24.oci.tar` 后在「组件」页导入。
-- Release 里的 `pwnbox-qemu-*-win64.zip` 与 `pwnbox-runtime-*-win64.zip` 是 Windows 专用，
-  macOS 用系统 QEMU 与本地编译的 runtime。
+- full：内置同架构 runtime、从原生 Homebrew QEMU 便携化的 x86-64 QEMU、共享 amd64
+  kernel/initramfs 与 OCI 镜像。首装会按内嵌 schema 4 快照中的 image 文件记录校验大小和
+  SHA-256，daemon 就绪后自动导入；重新安装时也会导入，确保同 tag 的新镜像生效。
+- 瘦包：内置同架构 runtime；QEMU 可由系统 Homebrew 或组件流程提供，kernel/image 可在线下载
+  或从离线包导入。
+- 从源码自行准备启动资产时，`runtime vm build --arch amd64` 会写入数据目录的 `kernels/` 与
+  `initramfs/`；`python scripts/build-pwn-image.py --load` 可构造并导入工具链镜像。
 
 ## 已知限制
 
 - 默认 ad-hoc 签名、未做公证（notarization）：跨机器分发首次打开需在「系统设置 → 隐私与安全性 →
   仍要打开」，或执行 `xattr -dr com.apple.quarantine /Applications/pwnbox-arm64.app`（路径按实际位置调整）。
-- 单文件自解压安装包（`.exe` + payload）是 Windows 形态；macOS 直接分发 `.app`。
+- 单文件自解压 `.exe` 是 Windows 形态；macOS 的瘦包和 full 均为含 `.app` 的 ZIP。
 - 自带 RAW 控制接口（`PWNBOX_RAW=1`，`127.0.0.1:9222`）与 Windows 版一致。
