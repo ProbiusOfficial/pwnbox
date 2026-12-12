@@ -161,6 +161,9 @@ jobs:
           text = path.read_text(encoding="utf-8")
           marker = '    system "./configure", *args'
           insertion = (
+              '    build_python = ENV["PWNBOX_QEMU_BUILD_PYTHON"]\n'
+              '    pythonpath = [build_python, ENV["PYTHONPATH"]].compact.reject(&:empty?).join(":")\n'
+              '    ENV["PYTHONPATH"] = pythonpath unless pythonpath.empty?\n'
               '    mkvenv = "python/scripts/mkvenv.py"\n'
               '    mkvenv_text = File.read(mkvenv)\n'
               '    old_import = "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import"\n'
@@ -188,7 +191,7 @@ jobs:
             git -C "$tap_root" add Formula/qemu.rb
             git -C "$tap_root" commit -qm "pin qemu formula"
             brew tap pwnbox/local "$tap_root"
-            qemu_install_env=(HOMEBREW_NO_ENV_FILTERING=1 PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}")
+            qemu_install_env=(HOMEBREW_NO_ENV_FILTERING=1 PWNBOX_QEMU_BUILD_PYTHON="$build_python" PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}")
             qemu_ok() {
               local prefix
               prefix="$(brew --prefix qemu 2>/dev/null || true)"
@@ -201,6 +204,9 @@ jobs:
               if ! qemu_ok; then
                 echo "QEMU build with preinstalled dependencies failed; retrying with Homebrew dependency resolution"
                 brew uninstall --ignore-dependencies pwnbox/local/qemu >/dev/null 2>&1 || true
+                lock_root="$(brew --prefix)/var/homebrew/locks"
+                rm -rf "$lock_root"
+                mkdir -p "$lock_root"
                 env "${qemu_install_env[@]}" brew install pwnbox/local/qemu
               fi
             else
