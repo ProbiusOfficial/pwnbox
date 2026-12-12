@@ -169,9 +169,18 @@ jobs:
               raise SystemExit("Homebrew qemu formula configure marker changed; refusing an unreviewed patch")
           path.write_text(text.replace(marker, insertion + marker), encoding="utf-8")
           PY
+            tap_root="$RUNNER_TEMP/pwnbox-homebrew-tap"
+            mkdir -p "$tap_root/Formula"
+            cp "$formula" "$tap_root/Formula/qemu.rb"
+            git -C "$tap_root" init -q
+            git -C "$tap_root" config user.email "release@pwnbox.invalid"
+            git -C "$tap_root" config user.name "pwnbox release"
+            git -C "$tap_root" add Formula/qemu.rb
+            git -C "$tap_root" commit -qm "pin qemu formula"
+            brew tap pwnbox/local "$tap_root"
             HOMEBREW_NO_ENV_FILTERING=1 \
               PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
-              brew install --formula "$formula"
+              brew install pwnbox/local/qemu
           fi
           python scripts/stage-qemu.py \
             --platform "darwin-${{ matrix.arch }}" \
