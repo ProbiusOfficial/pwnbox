@@ -1450,41 +1450,53 @@ func (a *App) ensureDaemon() error {
 }
 
 func (a *App) ensureDaemonLocked() error {
+	return a.ensureDaemonAtLocked(currentDataDir(), daemonAddress())
+}
+
+func (a *App) ensureDaemonAtLocked(home, addr string) error {
 	// 组件安装期间不许自动拉起本地服务：刚停掉又被健康检查拉回来，文件依旧被占用。
 	if sandboxHeld.Load() {
 		return errors.New("本地服务正在更新组件，请稍候")
 	}
+	home = strings.TrimSpace(home)
+	addr = strings.TrimSpace(addr)
+	if home == "" || addr == "" {
+		return errors.New("daemon home 或地址为空")
+	}
+	current := samePath(home, currentDataDir())
 	// 刚确认过 daemon 健康就不再重复探测：health 含 WHPX 探针，频繁调用本身就是卡顿源。
-	if a.daemonReadyRecently() {
+	if current && a.daemonReadyRecently() {
 		return nil
 	}
-	token, err := readAdminToken()
-	if err == nil && daemonHealthyAt(daemonAddress(), token) {
-		a.markDaemonReady()
+	token, err := readAdminTokenAt(home)
+	if err == nil && daemonHealthyAtHome(addr, token, home) {
+		if current {
+			a.markDaemonReady()
+		}
 		return nil
 	}
-	// 端口上若是「另一个 PWNBOX_HOME」的实例，直接连过去只会串台（列到别人的目录、
-	// 在别人的沙箱里执行命令）。这里先问清占用者是谁，再决定是复用还是换端口。
-	addr := daemonAddress()
-	if owner := daemonHomeAt(addr); owner != "" && !samePath(owner, currentDataDir()) {
+	// 端口上若是另一个 PWNBOX_HOME 的实例，直接连过去只会串台；这里先问清占用者是谁。
+	if owner := daemonHomeAt(addr); owner != "" && !samePath(owner, home) {
 		if free := pickFreeDaemonAddr(); free != "" {
 			addr = free
-			persistDaemonAddr(addr)
+			persistDaemonAddrAt(home, addr)
 		}
 	} else if owner == "" && daemonAddrInUseAt(addr) {
-		// 端口被非 pwnbox 程序占用时直接切换端口，避免在此等待超时
+		// 端口被非 pwnbox 程序占用时直接切换端口，避免在此等待超时。
 		if free := pickFreeDaemonAddr(); free != "" {
 			addr = free
-			persistDaemonAddr(addr)
+			persistDaemonAddrAt(home, addr)
 		}
 	}
-	if err := startDaemonProcessAt(addr); err != nil {
+	if err := startDaemonProcessAtHome(home, addr); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		if token, err := readAdminToken(); err == nil && daemonHealthyAt(addr, token) {
-			a.markDaemonReady()
+		if token, err := readAdminTokenAt(home); err == nil && daemonHealthyAtHome(addr, token, home) {
+			if current {
+				a.markDaemonReady()
+			}
 			return nil
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -1556,8 +1568,12 @@ func startDaemonProcess() error {
 	return startDaemonProcessAt(daemonAddress())
 }
 
-// startDaemonProcessAt 用指定的监听地址拉起 daemon；环境变量统一由 BuildRuntimeEnv 注入。
+// startDaemonProcessAt 用指定的监听地址拉起当前 home 的 daemon。
 func startDaemonProcessAt(addr string) error {
+	return startDaemonProcessAtHome(currentDataDir(), addr)
+}
+
+func startDaemonProcessAtHome(home, addr string) error {
 	path, err := runtimePath()
 	if err != nil {
 		return err
@@ -1565,7 +1581,7 @@ func startDaemonProcessAt(addr string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "daemon", "start")
-	cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr})
+	cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_HOME": home, "PWNBOX_ADDR": addr})
 	cmd.SysProcAttr = procAttrs(true)
 	// daemon start 自身会 daemonize 并立即返回 0，因此这里可以安全等待其结束以拿到失败原因。
 	out, err := cmd.CombinedOutput()
@@ -1623,7 +1639,11 @@ func runtimePath() (string, error) {
 }
 
 func readAdminToken() (string, error) {
-	path := filepath.Join(currentDataDir(), "run", "admin.token")
+	return readAdminTokenAt(currentDataDir())
+}
+
+func readAdminTokenAt(home string) (string, error) {
+	path := filepath.Join(home, "run", "admin.token")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -1940,12 +1960,18 @@ func (a *App) InstallTo(installDir, dataDir string) (err error) {
 	if installDir == "" || dataDir == "" {
 		return fmt.Errorf("安装位置与数据目录都必须填写")
 	}
-	return a.withSandboxLifecycle("install", componentInstallNeedsSandboxStop(), func() error {
-		return a.installTo(installDir, dataDir)
+	recoveryHome := currentDataDir()
+	recoveryAddr := daemonAddress()
+	return a.withSandboxLifecycleControl("install", componentInstallNeedsSandboxStop(), recoveryHome, recoveryAddr, func(control *sandboxLifecycleControl) error {
+		return a.installToWithLifecycle(installDir, dataDir, control)
 	})
 }
 
-func (a *App) installTo(installDir, dataDir string) (err error) {
+func (a *App) installTo(installDir, dataDir string) error {
+	return a.installToWithLifecycle(installDir, dataDir, nil)
+}
+
+func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandboxLifecycleControl) (err error) {
 	installDir = strings.TrimSpace(installDir)
 	dataDir = strings.TrimSpace(dataDir)
 	if installDir == "" || dataDir == "" {
@@ -2046,18 +2072,62 @@ func (a *App) installTo(installDir, dataDir string) (err error) {
 
 	installTx := &pathTransaction{}
 	installCommitted := false
+	previousImage := a.CurrentImage()
+	targetHome := filepath.Clean(dataDir)
+	targetAddr := daemonAddressForHome(targetHome)
+	targetWasRunning := sandboxHomeProcessesRunning(targetHome, targetAddr)
+	targetManaged := true
 	defer func() {
 		if installCommitted {
 			return
 		}
+		a.mu.Lock()
+		a.image = previousImage
+		a.mu.Unlock()
+		var cleanupErr error
+		if targetManaged {
+			cleanupErr = stopSandboxProcessesAt(targetHome, targetAddr)
+		}
 		if restoreErr := installTx.rollback(); restoreErr != nil {
-			if err == nil {
-				err = fmt.Errorf("安装失败，回滚旧文件也失败：%w", restoreErr)
+			if cleanupErr != nil {
+				cleanupErr = fmt.Errorf("%v；回滚失败：%w", cleanupErr, restoreErr)
 			} else {
-				err = fmt.Errorf("%v；回滚旧文件失败：%w", err, restoreErr)
+				cleanupErr = fmt.Errorf("回滚失败：%w", restoreErr)
+			}
+		}
+		if targetWasRunning && (control == nil || !samePath(targetHome, control.recoveryHome)) {
+			targetRestoreErr := func() (restoreErr error) {
+				holdState := sandboxHeld.Load()
+				sandboxHeld.Store(false)
+				defer func() {
+					sandboxHeld.Store(holdState)
+					if panicValue := recover(); panicValue != nil {
+						restoreErr = fmt.Errorf("恢复 target daemon panic: %v", panicValue)
+					}
+				}()
+				return ensureDaemonAtAfterInstall(a, targetHome, targetAddr)
+			}()
+			if targetRestoreErr != nil {
+				if cleanupErr != nil {
+					cleanupErr = fmt.Errorf("%v；恢复 target daemon 失败：%w", cleanupErr, targetRestoreErr)
+				} else {
+					cleanupErr = fmt.Errorf("恢复 target daemon 失败：%w", targetRestoreErr)
+				}
+			}
+		}
+		if cleanupErr != nil {
+			if err == nil {
+				err = cleanupErr
+			} else {
+				err = fmt.Errorf("%v；%w", err, cleanupErr)
 			}
 		}
 	}()
+	if sandboxHomeProcessesRunning(targetHome, targetAddr) {
+		if err := stopSandboxProcessesAt(targetHome, targetAddr); err != nil {
+			return fmt.Errorf("停止目标数据目录的 daemon/QEMU 失败：%w", err)
+		}
+	}
 
 	// 1) 运行时与前端可执行文件
 	if copyRuntime {
@@ -2167,8 +2237,6 @@ func (a *App) installTo(installDir, dataDir string) (err error) {
 
 	// 7) 卸载脚本与 Windows 卸载项（失败不阻断安装，只是少了入口）
 	_ = registerInstall(installDir, dataDir)
-	installTx.commit()
-	installCommitted = true
 	// 启动服务这段可能等几十秒；有包内镜像时 emit 会把进度限制在 90%，
 	// 为后续 pwnbox:import 的 90→100 尾段留出空间。
 	emit("daemon", total)
@@ -2179,14 +2247,14 @@ func (a *App) installTo(installDir, dataDir string) (err error) {
 		rt, _ = runtimePath()
 	}
 	tokenPath := filepath.Join(dataDir, "run", "admin.token")
-	// 目标数据目录里的 daemon 地址：已有记录就沿用它，否则用默认端口，
-	// 默认端口被别的实例/别的程序占用时自动换一个可用端口并落盘。
-	addr := defaultDaemonAddr
-	if data, err := os.ReadFile(filepath.Join(dataDir, "run", "daemon.addr")); err == nil {
-		if v := strings.TrimSpace(string(data)); v != "" {
-			addr = v
+	for _, transientPath := range []string{tokenPath, filepath.Join(dataDir, "run", "daemon.addr")} {
+		if err := installTx.backupPath(transientPath); err != nil {
+			return fmt.Errorf("备份 daemon 状态失败: %w", err)
 		}
 	}
+	// 目标数据目录里的 daemon 地址：已有记录就沿用它，否则用默认端口，
+	// 默认端口被别的实例/别的程序占用时自动换一个可用端口并落盘。
+	addr := targetAddr
 	// 本数据目录已经有可用的 daemon 就直接复用（重复点安装不会把自己卡住）
 	var token string
 	if data, err := os.ReadFile(tokenPath); err == nil {
@@ -2218,6 +2286,8 @@ func (a *App) installTo(installDir, dataDir string) (err error) {
 				}
 			}
 		}
+		targetAddr = addr
+		targetManaged = true
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		cmd := exec.CommandContext(ctx, rt, "daemon", "start")
 		envOverrides := map[string]string{"PWNBOX_ADDR": addr, "PWNBOX_HOME": dataDir}
@@ -2261,11 +2331,13 @@ func (a *App) installTo(installDir, dataDir string) (err error) {
 		return fmt.Errorf("校验并导入包内镜像失败: %w", err)
 	}
 	if imported {
+		if err := installTx.backupPath(filepath.Join(dataDir, "pwnbox-image")); err != nil {
+			return fmt.Errorf("备份目标镜像偏好失败: %w", err)
+		}
 		if err := a.setImagePreferenceIn(dataDir, containerImg); err != nil {
 			return fmt.Errorf("写入目标镜像偏好失败: %w", err)
 		}
 	}
-	emit("done", total)
 
 	if needRestart {
 		// 带上旧进程 PID：新实例会先等这里退出再初始化（单实例锁才不会把自己挡掉），
@@ -2273,6 +2345,17 @@ func (a *App) installTo(installDir, dataDir string) (err error) {
 		if err := startInstalledApp(bundle, destSelf, launchExe, installDir, os.Getpid()); err != nil {
 			return fmt.Errorf("安装完成，但从新位置启动失败: %w", err)
 		}
+	}
+
+	// daemon、镜像、偏好和新实例启动都成功后，才丢弃旧文件备份。
+	installTx.commit()
+	installCommitted = true
+	if control != nil {
+		// 目标 daemon 已经是最终实例；外层 defer 只需清除 hold，不应再按旧 home ensure。
+		control.resume = false
+	}
+	emit("done", total)
+	if needRestart {
 		runtime.Quit(a.ctx)
 	}
 	return nil

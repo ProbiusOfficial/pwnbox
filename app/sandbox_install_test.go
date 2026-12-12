@@ -113,6 +113,7 @@ func preserveSandboxInstallHooks(t *testing.T) {
 	oldForce := forceStopForInstall
 	oldWait := waitGoneForInstall
 	oldEnsure := ensureDaemonAfterInstall
+	oldEnsureAt := ensureDaemonAtAfterInstall
 	sandboxHeld.Store(false)
 	t.Cleanup(func() {
 		sandboxRunningForInstall = oldRunning
@@ -121,6 +122,7 @@ func preserveSandboxInstallHooks(t *testing.T) {
 		forceStopForInstall = oldForce
 		waitGoneForInstall = oldWait
 		ensureDaemonAfterInstall = oldEnsure
+		ensureDaemonAtAfterInstall = oldEnsureAt
 		sandboxHeld.Store(false)
 	})
 }
@@ -179,6 +181,44 @@ func TestLifecycleRestoreFailureIsReturned(t *testing.T) {
 	}
 	if sandboxHeld.Load() {
 		t.Fatal("恢复失败后 sandboxHeld 应清理")
+	}
+}
+
+func TestLifecycleControlSeparatesTargetAndSourceHome(t *testing.T) {
+	preserveSandboxInstallHooks(t)
+	sourceHome := t.TempDir()
+	targetHome := t.TempDir()
+	sourceAddr := "127.0.0.1:19735"
+	targetAddr := "127.0.0.1:19736"
+	sandboxRunningForInstall = func() bool { return true }
+	releaseSandboxForInstall = func(*App) {}
+	stopDaemonForInstall = func() error { return nil }
+	waitGoneForInstall = func(time.Duration) bool { return true }
+	var recovered []string
+	ensureDaemonAtAfterInstall = func(_ *App, home, _ string) error {
+		recovered = append(recovered, home)
+		return nil
+	}
+
+	if err := NewApp().withSandboxLifecycleControl("install", true, sourceHome, sourceAddr, func(control *sandboxLifecycleControl) error {
+		control.recoveryHome = targetHome
+		control.recoveryAddr = targetAddr
+		control.resume = false
+		return nil
+	}); err != nil {
+		t.Fatalf("target lifecycle success: %v", err)
+	}
+	if len(recovered) != 0 {
+		t.Fatalf("target 已就绪成功路径不应恢复 source，实际 %v", recovered)
+	}
+
+	if err := NewApp().withSandboxLifecycleControl("install", true, sourceHome, sourceAddr, func(_ *sandboxLifecycleControl) error {
+		return errors.New("target image failed")
+	}); err == nil {
+		t.Fatal("失败回调应返回错误")
+	}
+	if len(recovered) != 1 || recovered[0] != sourceHome {
+		t.Fatalf("target 失败应恢复 source home，实际 %v", recovered)
 	}
 }
 

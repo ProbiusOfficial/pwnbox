@@ -37,10 +37,16 @@ var (
 			a.releaseSandbox()
 		}
 	}
-	stopDaemonForInstall     = stopSandboxDaemon
-	forceStopForInstall      = forceStopSandboxProcesses
-	waitGoneForInstall       = waitSandboxProcessesGone
-	ensureDaemonAfterInstall = func(a *App) error { return a.ensureDaemonLocked() }
+	stopDaemonForInstall       = stopSandboxDaemon
+	forceStopForInstall        = forceStopSandboxProcesses
+	waitGoneForInstall         = waitSandboxProcessesGone
+	ensureDaemonAfterInstall   = func(a *App) error { return a.ensureDaemonLocked() }
+	ensureDaemonAtAfterInstall = func(a *App, home, addr string) error {
+		if samePath(home, currentDataDir()) && addr == daemonAddress() {
+			return ensureDaemonAfterInstall(a)
+		}
+		return a.ensureDaemonAtLocked(home, addr)
+	}
 )
 
 // componentTouchesSandboxBinaries 判断组件实际写入根目录 runtime 文件或 qemu/ 根。
@@ -90,6 +96,16 @@ func normalizedSandboxComponentPath(raw string) (string, bool) {
 }
 
 // bundleTouchesSandboxBinaries 判断离线整包的暂存区里有没有 runtime / qemu。
+func sandboxHomeProcessesRunning(home, addr string) bool {
+	if sandboxProcessesRunningAt(home) {
+		return true
+	}
+	if token, err := readAdminTokenAt(home); err == nil {
+		return daemonHealthyAtHome(addr, token, home)
+	}
+	return false
+}
+
 func bundleTouchesSandboxBinaries(staging string) bool {
 	if strings.TrimSpace(staging) == "" {
 		return false
@@ -109,24 +125,46 @@ func bundleTouchesSandboxBinaries(staging string) bool {
 	return false
 }
 
+type sandboxLifecycleControl struct {
+	recoveryHome string
+	recoveryAddr string
+	resume       bool
+}
+
 // withSandboxLifecycle 串行化 daemon 生命周期和组件文件事务。
 // stop=false 时仍持有同一把锁，但不会无故停止沙箱；这样 InstallTo 等调用不会
 // 与 ensureDaemon 并发穿过探测/写入窗口。
-func (a *App) withSandboxLifecycle(id string, stop bool, fn func() error) (err error) {
+func (a *App) withSandboxLifecycle(id string, stop bool, fn func() error) error {
+	return a.withSandboxLifecycleControl(id, stop, currentDataDir(), daemonAddress(), func(_ *sandboxLifecycleControl) error {
+		return fn()
+	})
+}
+
+func (a *App) withSandboxLifecycleControl(id string, stop bool, recoveryHome, recoveryAddr string, fn func(*sandboxLifecycleControl) error) (err error) {
 	sandboxLifecycleMu.Lock()
 	defer sandboxLifecycleMu.Unlock()
 
 	// 能进入这里说明上一个事务已经退出；清掉异常路径遗留的标志，避免
 	// 一次失败的停止永久阻塞后续 ensureDaemon。
 	sandboxHeld.Store(false)
+	control := &sandboxLifecycleControl{
+		recoveryHome: recoveryHome,
+		recoveryAddr: recoveryAddr,
+		resume:       true,
+	}
 	if !stop {
-		return fn()
+		return fn(control)
 	}
 	defer func() {
 		panicValue := recover()
 		var restoreErr error
 		if sandboxHeld.Load() {
-			restoreErr = a.resumeSandboxAfterComponentInstallLocked(id, false)
+			if control.resume {
+				restoreErr = a.resumeSandboxAfterComponentInstallAtLocked(id, false, control.recoveryHome, control.recoveryAddr)
+			} else {
+				sandboxHeld.Store(false)
+				a.resetDaemonCache()
+			}
 		} else {
 			sandboxHeld.Store(false)
 		}
@@ -149,7 +187,7 @@ func (a *App) withSandboxLifecycle(id string, stop bool, fn func() error) (err e
 	if err != nil {
 		return err
 	}
-	return fn()
+	return fn(control)
 }
 
 // suspendSandboxForComponentInstall 在写入前停下会占用目标文件的进程。
@@ -235,7 +273,17 @@ func (a *App) resumeSandboxAfterComponentInstall(id string, notify bool) error {
 	return a.resumeSandboxAfterComponentInstallLocked(id, notify)
 }
 
-func (a *App) resumeSandboxAfterComponentInstallLocked(id string, notify bool) (err error) {
+func (a *App) resumeSandboxAfterComponentInstallLocked(id string, notify bool) error {
+	return a.resumeSandboxAfterComponentInstallAtLocked(id, notify, currentDataDir(), daemonAddress())
+}
+
+func (a *App) resumeSandboxAfterComponentInstallAtLocked(id string, notify bool, home, addr string) (err error) {
+	if strings.TrimSpace(home) == "" {
+		home = currentDataDir()
+	}
+	if strings.TrimSpace(addr) == "" {
+		addr = daemonAddress()
+	}
 	sandboxHeld.Store(false)
 	defer func() {
 		sandboxHeld.Store(false)
@@ -245,7 +293,7 @@ func (a *App) resumeSandboxAfterComponentInstallLocked(id string, notify bool) (
 	}()
 
 	a.resetDaemonCache()
-	err = ensureDaemonAfterInstall(a)
+	err = ensureDaemonAtAfterInstall(a, home, addr)
 	if err != nil {
 		logAppError("组件安装后本地服务恢复失败：" + err.Error())
 		if notify {

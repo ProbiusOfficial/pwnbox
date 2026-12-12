@@ -390,11 +390,19 @@ func setEnv(env []string, key, value string) []string {
 // daemonAddrFile 记录当前数据目录里 daemon 实际监听的地址。
 // 以前端口写死 127.0.0.1:19735，两份安装/便携版会互相串台或静默卡死。
 func daemonAddrFile() string {
-	return filepath.Join(currentDataDir(), "run", "daemon.addr")
+	return daemonAddrFileAt(currentDataDir())
+}
+
+func daemonAddrFileAt(home string) string {
+	return filepath.Join(home, "run", "daemon.addr")
 }
 
 func readDaemonAddrFile() string {
-	data, err := os.ReadFile(daemonAddrFile())
+	return readDaemonAddrFileAt(currentDataDir())
+}
+
+func readDaemonAddrFileAt(home string) string {
+	data, err := os.ReadFile(daemonAddrFileAt(home))
 	if err != nil {
 		return ""
 	}
@@ -402,10 +410,14 @@ func readDaemonAddrFile() string {
 }
 
 func persistDaemonAddr(addr string) {
-	if strings.TrimSpace(addr) == "" {
+	persistDaemonAddrAt(currentDataDir(), addr)
+}
+
+func persistDaemonAddrAt(home, addr string) {
+	if strings.TrimSpace(home) == "" || strings.TrimSpace(addr) == "" {
 		return
 	}
-	path := daemonAddrFile()
+	path := daemonAddrFileAt(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
@@ -419,6 +431,19 @@ func daemonAddress() string {
 	}
 	if addr := readDaemonAddrFile(); addr != "" {
 		return addr
+	}
+	return defaultDaemonAddr
+}
+
+func daemonAddressForHome(home string) string {
+	if samePath(home, currentDataDir()) {
+		return daemonAddress()
+	}
+	if addr := readDaemonAddrFileAt(home); addr != "" {
+		return addr
+	}
+	if s := loadSettings(); strings.TrimSpace(s.DaemonAddr) != "" {
+		return strings.TrimSpace(s.DaemonAddr)
 	}
 	return defaultDaemonAddr
 }

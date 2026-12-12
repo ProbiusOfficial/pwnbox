@@ -15,7 +15,11 @@ func componentInstallNeedsSandboxStop() bool { return true }
 // sandboxProcessesRunning 只认当前 PWNBOX_HOME 的 daemon PID 和 VM 状态文件，
 // 不把指定地址上的任意 TCP listener 当成自己的进程。
 func sandboxProcessesRunning() bool {
-	return currentDaemonOwnedAndRunning() || len(pwnboxStateQEMUPIDs()) > 0
+	return sandboxProcessesRunningAt(currentDataDir())
+}
+
+func sandboxProcessesRunningAt(home string) bool {
+	return daemonOwnedAndRunningAt(home) || len(pwnboxQEMUPIDsForHome(home)) > 0
 }
 
 func sandboxDaemonOwnedForInstall() bool { return currentDaemonOwnedAndRunning() }

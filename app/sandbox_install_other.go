@@ -12,12 +12,14 @@ import (
 
 // Unix 允许 rename / O_TRUNC 运行中的二进制（inode 换名，进程继续用旧 inode），
 // 组件升级不需要先停沙箱；平台函数保持边界，避免差异散落各处。
-func componentInstallNeedsSandboxStop() bool    { return false }
-func sandboxProcessesRunning() bool             { return false }
-func sandboxDaemonOwnedForInstall() bool        { return true }
-func stopSandboxDaemon() error                  { return nil }
-func forceStopSandboxProcesses() error          { return nil }
-func componentInstallBusyError(err error) error { return err }
+func componentInstallNeedsSandboxStop() bool         { return false }
+func sandboxProcessesRunning() bool                  { return false }
+func sandboxProcessesRunningAt(_ string) bool        { return false }
+func sandboxDaemonOwnedForInstall() bool             { return true }
+func stopSandboxDaemon() error                       { return nil }
+func stopSandboxProcessesAt(home, addr string) error { return stopDaemonUsingRuntime(home, addr) }
+func forceStopSandboxProcesses() error               { return nil }
+func componentInstallBusyError(err error) error      { return err }
 
 func stopDaemonUsingRuntime(home, addr string) error {
 	runtime, err := runtimePath()
