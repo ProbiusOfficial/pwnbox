@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // 只有会覆盖 runtime 主程序或 qemu 目录的组件才需要先停沙箱；
@@ -59,6 +62,36 @@ func TestComponentTouchesSandboxBinaries(t *testing.T) {
 				Files: []ManifestFile{{Path: "kernels/qemu-tools.txt"}}},
 			want: false,
 		},
+		{
+			name: "./qemu 规范化后算",
+			comp: ManifestComponent{ID: "plugin", Target: "data", Kind: "zip",
+				Files: []ManifestFile{{Path: "./qemu/bin/plugin.dll"}}},
+			want: true,
+		},
+		{
+			name: "foo 上级目录后落入 qemu 根",
+			comp: ManifestComponent{ID: "plugin", Target: "data", Kind: "zip",
+				Files: []ManifestFile{{Path: "foo/../qemu/bin/plugin.dll"}}},
+			want: true,
+		},
+		{
+			name: "普通 install 插件不触发",
+			comp: ManifestComponent{ID: "plugin", Target: "install", Kind: "zip",
+				Files: []ManifestFile{{Path: "plugins/plugin.bin"}}},
+			want: false,
+		},
+		{
+			name: "runtime 实际文件才算",
+			comp: ManifestComponent{ID: "plugin", Target: "install", Kind: "zip",
+				Files: []ManifestFile{{Path: "runtime_windows_amd64.exe"}}},
+			want: true,
+		},
+		{
+			name: "嵌套 runtime 文件名不是根 runtime",
+			comp: ManifestComponent{ID: "plugin", Target: "install", Kind: "zip",
+				Files: []ManifestFile{{Path: "plugins/runtime_windows_amd64.exe"}}},
+			want: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,7 +105,132 @@ func TestComponentTouchesSandboxBinaries(t *testing.T) {
 	}
 }
 
+func preserveSandboxInstallHooks(t *testing.T) {
+	t.Helper()
+	oldRunning := sandboxRunningForInstall
+	oldRelease := releaseSandboxForInstall
+	oldStop := stopDaemonForInstall
+	oldForce := forceStopForInstall
+	oldWait := waitGoneForInstall
+	oldEnsure := ensureDaemonAfterInstall
+	sandboxHeld.Store(false)
+	t.Cleanup(func() {
+		sandboxRunningForInstall = oldRunning
+		releaseSandboxForInstall = oldRelease
+		stopDaemonForInstall = oldStop
+		forceStopForInstall = oldForce
+		waitGoneForInstall = oldWait
+		ensureDaemonAfterInstall = oldEnsure
+		sandboxHeld.Store(false)
+	})
+}
+
+func TestSuspendSandboxTrueErrorAlwaysClearsHold(t *testing.T) {
+	preserveSandboxInstallHooks(t)
+	sandboxRunningForInstall = func() bool { return true }
+	releaseSandboxForInstall = func(*App) {}
+	stopDaemonForInstall = func() error { return errors.New("stop failed") }
+	waitGoneForInstall = func(time.Duration) bool { return false }
+	forceStopForInstall = func() error { return errors.New("force failed") }
+	resumed := 0
+	ensureDaemonAfterInstall = func(*App) error {
+		resumed++
+		return nil
+	}
+
+	held, err := NewApp().suspendSandbox("test")
+	if !held || err == nil {
+		t.Fatalf("suspendSandbox = (%v, %v), want true+error", held, err)
+	}
+	if sandboxHeld.Load() {
+		t.Fatal("true+error 后 sandboxHeld 泄漏")
+	}
+	if resumed != 1 {
+		t.Fatalf("错误路径恢复次数 = %d, want 1", resumed)
+	}
+}
+
+func TestSuspendSandboxPanicAlwaysClearsHold(t *testing.T) {
+	preserveSandboxInstallHooks(t)
+	sandboxRunningForInstall = func() bool { return true }
+	releaseSandboxForInstall = func(*App) { panic("stop panic") }
+	ensureDaemonAfterInstall = func(*App) error { return nil }
+
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = NewApp().suspendSandbox("test")
+	}()
+	if sandboxHeld.Load() {
+		t.Fatal("panic 后 sandboxHeld 泄漏")
+	}
+}
+
+func TestLifecycleRestoreFailureIsReturned(t *testing.T) {
+	preserveSandboxInstallHooks(t)
+	sandboxRunningForInstall = func() bool { return true }
+	releaseSandboxForInstall = func(*App) {}
+	stopDaemonForInstall = func() error { return nil }
+	waitGoneForInstall = func(time.Duration) bool { return true }
+	ensureDaemonAfterInstall = func(*App) error { return errors.New("resume failed") }
+
+	err := NewApp().withSandboxLifecycle("test", true, func() error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "resume failed") {
+		t.Fatalf("恢复失败必须返回，实际 err=%v", err)
+	}
+	if sandboxHeld.Load() {
+		t.Fatal("恢复失败后 sandboxHeld 应清理")
+	}
+}
+
+func TestLifecycleMutexReleasedAfterPanic(t *testing.T) {
+	func() {
+		defer func() { _ = recover() }()
+		_ = NewApp().withSandboxLifecycle("test", false, func() error {
+			panic("test panic")
+		})
+	}()
+	called := false
+	if err := NewApp().withSandboxLifecycle("test", false, func() error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Fatalf("panic 后生命周期锁未释放: called=%v err=%v", called, err)
+	}
+}
+
 // 离线整包只在暂存区里确实带了 runtime / qemu 时才需要停沙箱。
+func TestPathTransactionRollbackRestoresOldTree(t *testing.T) {
+	root := t.TempDir()
+	destination := filepath.Join(root, "qemu")
+	if err := os.MkdirAll(destination, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := filepath.Join(destination, "bin", "qemu-system-x86_64")
+	if err := os.MkdirAll(filepath.Dir(oldFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldFile, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tx := &pathTransaction{}
+	if err := tx.backupPath(destination); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(destination, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destination, "bin", "qemu-system-x86_64"), []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(oldFile)
+	if err != nil || string(got) != "old" {
+		t.Fatalf("rollback 后旧文件 = %q, err=%v", got, err)
+	}
+}
+
 func TestBundleTouchesSandboxBinaries(t *testing.T) {
 	if bundleTouchesSandboxBinaries("") {
 		t.Fatal("空路径不该触发停机")

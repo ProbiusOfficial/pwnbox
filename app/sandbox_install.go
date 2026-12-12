@@ -5,9 +5,9 @@ package main
 // sharing violation —— 也就是「The process cannot access the file because it is
 // being used by another process」。用户只能去任务管理器手工结束进程再点一次。
 //
-// 这里在落盘前把沙箱停干净，装完再把服务拉回来：
+// 这里在落盘前把沙箱停下，装完再把服务拉回来：
 //  1. 先停容器与 VM（runtime vm stop），避免强杀 QEMU 写坏 qcow2；
-//  2. 请 daemon 自己退出（它会顺带收尾残留 VM），并等端口与进程真的消失；
+//  2. 请 daemon 自己退出（它会顺带收尾残留 VM），并等当前 home 的进程真的消失；
 //  3. 仍然残留时按 PID 精确兜底结束（复用卸载侧的结束逻辑，绝不整机通杀 qemu）。
 //
 // 只在会覆盖沙箱二进制的操作上触发（runtime / qemu、含它们的离线整包），
@@ -15,33 +15,78 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// sandboxHeld 表示组件正在落盘：这段时间内 ensureDaemon 不得自动拉起本地服务，
-// 否则前脚刚停掉、后脚又被健康检查之类的调用拉起来，替换照样失败。
-var sandboxHeld atomic.Bool
+// sandboxHeld 表示组件正在落盘：这段时间内 ensureDaemon 不得自动拉起本地服务。
+// sandboxLifecycleMu 同时保护「探测 daemon → 停止 → 写入 → 恢复」整个协议。
+// 所有需要恢复服务的代码都必须在这把锁内调用 *Locked 版本，避免重入死锁。
+var (
+	sandboxHeld        atomic.Bool
+	sandboxLifecycleMu sync.Mutex
 
-// componentTouchesSandboxBinaries 判断这次安装是否会覆盖被运行中进程占用的文件：
-// runtime 主程序落在安装目录，qemu 的全部文件都在 qemu/ 下。
+	sandboxRunningForInstall = sandboxProcessesRunning
+	releaseSandboxForInstall = func(a *App) {
+		if sandboxDaemonOwnedForInstall() {
+			a.releaseSandbox()
+		}
+	}
+	stopDaemonForInstall     = stopSandboxDaemon
+	forceStopForInstall      = forceStopSandboxProcesses
+	waitGoneForInstall       = waitSandboxProcessesGone
+	ensureDaemonAfterInstall = func(a *App) error { return a.ensureDaemonLocked() }
+)
+
+// componentTouchesSandboxBinaries 判断组件实际写入根目录 runtime 文件或 qemu/ 根。
+// target=install 本身不是充分条件：普通 install 插件不应无端停止沙箱。
 func componentTouchesSandboxBinaries(comp *ManifestComponent) bool {
 	if comp == nil {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(comp.Target), "install") {
-		return true
-	}
-	for _, f := range comp.Files {
-		p := strings.ToLower(strings.ReplaceAll(f.Path, "\\", "/"))
-		if strings.HasPrefix(p, "qemu/") {
+	runtimeName := strings.ToLower(runtimeFileName())
+	for _, file := range comp.Files {
+		clean, ok := normalizedSandboxComponentPath(file.Path)
+		if !ok {
+			continue
+		}
+		if (clean == runtimeName && runtimeName != "") || (!strings.Contains(clean, "/") && isSandboxRuntimeFileName(clean)) {
+			return true
+		}
+		if clean == "qemu" || strings.HasPrefix(clean, "qemu/") {
 			return true
 		}
 	}
 	return false
+}
+
+func isSandboxRuntimeFileName(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, goos := range []string{"windows", "darwin", "linux", "freebsd"} {
+		for _, goarch := range []string{"amd64", "arm64", "386", "arm", "ppc64", "ppc64le", "riscv64", "s390x"} {
+			if name == strings.ToLower(runtimeFileNameFor(goos, goarch)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizedSandboxComponentPath(raw string) (string, bool) {
+	raw = strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.HasPrefix(raw, "/") {
+		return "", false
+	}
+	clean := path.Clean(raw)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", false
+	}
+	return strings.ToLower(clean), true
 }
 
 // bundleTouchesSandboxBinaries 判断离线整包的暂存区里有没有 runtime / qemu。
@@ -49,11 +94,62 @@ func bundleTouchesSandboxBinaries(staging string) bool {
 	if strings.TrimSpace(staging) == "" {
 		return false
 	}
-	if st, err := os.Stat(filepath.Join(staging, "qemu")); err == nil && st.IsDir() {
-		return true
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return false
 	}
-	_, err := os.Stat(filepath.Join(staging, runtimeFileName()))
-	return err == nil
+	for _, entry := range entries {
+		if strings.EqualFold(entry.Name(), "qemu") && entry.IsDir() {
+			return true
+		}
+		if entry.Name() == runtimeFileName() && !entry.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// withSandboxLifecycle 串行化 daemon 生命周期和组件文件事务。
+// stop=false 时仍持有同一把锁，但不会无故停止沙箱；这样 InstallTo 等调用不会
+// 与 ensureDaemon 并发穿过探测/写入窗口。
+func (a *App) withSandboxLifecycle(id string, stop bool, fn func() error) (err error) {
+	sandboxLifecycleMu.Lock()
+	defer sandboxLifecycleMu.Unlock()
+
+	// 能进入这里说明上一个事务已经退出；清掉异常路径遗留的标志，避免
+	// 一次失败的停止永久阻塞后续 ensureDaemon。
+	sandboxHeld.Store(false)
+	if !stop {
+		return fn()
+	}
+	defer func() {
+		panicValue := recover()
+		var restoreErr error
+		if sandboxHeld.Load() {
+			restoreErr = a.resumeSandboxAfterComponentInstallLocked(id, false)
+		} else {
+			sandboxHeld.Store(false)
+		}
+		if restoreErr != nil {
+			msg := "组件安装后本地服务恢复失败：" + restoreErr.Error()
+			logAppError(msg)
+			a.emitComp(id, "install", 92, msg)
+			if err == nil {
+				err = restoreErr
+			} else {
+				err = fmt.Errorf("%v；%w", err, restoreErr)
+			}
+		}
+		if panicValue != nil {
+			panic(panicValue)
+		}
+	}()
+
+	_, err = a.suspendSandboxLocked(id)
+	if err != nil {
+		return err
+	}
+	return fn()
 }
 
 // suspendSandboxForComponentInstall 在写入前停下会占用目标文件的进程。
@@ -73,52 +169,101 @@ func (a *App) suspendSandboxForBundleInstall(staging string) (bool, error) {
 	return a.suspendSandbox("bundle")
 }
 
-func (a *App) suspendSandbox(id string) (bool, error) {
-	if !sandboxProcessesRunning() {
+// suspendSandbox 是可独立调用的加锁版本；正常安装事务使用 suspendSandboxLocked，
+// 以便把恢复动作放在同一个生命周期事务的 defer 中。
+func (a *App) suspendSandbox(id string) (held bool, err error) {
+	sandboxLifecycleMu.Lock()
+	defer sandboxLifecycleMu.Unlock()
+	sandboxHeld.Store(false)
+	defer func() {
+		panicValue := recover()
+		if err != nil && sandboxHeld.Load() {
+			if restoreErr := a.resumeSandboxAfterComponentInstallLocked(id, false); restoreErr != nil {
+				if err == nil {
+					err = restoreErr
+				} else {
+					err = fmt.Errorf("%v；%w", err, restoreErr)
+				}
+			}
+		}
+		if panicValue != nil {
+			if sandboxHeld.Load() {
+				_ = a.resumeSandboxAfterComponentInstallLocked(id, false)
+			}
+			panic(panicValue)
+		}
+	}()
+	return a.suspendSandboxLocked(id)
+}
+
+func (a *App) suspendSandboxLocked(id string) (bool, error) {
+	if !sandboxRunningForInstall() {
 		return false, nil
 	}
 	a.emitComp(id, "install", 58, "正在关闭虚拟机与本地服务")
 	sandboxHeld.Store(true)
 
 	// 先优雅：停容器、停 VM，再请 daemon 自己退出（daemon 退出时会收尾 VM）。
-	a.releaseSandbox()
-	if token, err := readAdminToken(); err == nil && token != "" {
-		shutdownDaemonAt(daemonAddress(), token)
+	releaseSandboxForInstall(a)
+	if err := stopDaemonForInstall(); err != nil {
+		logAppError("停止本地 daemon 失败：" + err.Error())
 	}
-	if waitSandboxProcessesGone(15 * time.Second) {
+	if waitGoneForInstall(15 * time.Second) {
 		return true, nil
 	}
 
 	// 兜底：daemon 卡死或 QEMU 已成孤儿时按精确 PID 结束。
 	a.emitComp(id, "install", 60, "本地服务未响应，正在强制结束")
-	forceStopSandboxProcesses()
-	if waitSandboxProcessesGone(5 * time.Second) {
+	forceErr := forceStopForInstall()
+	if forceErr != nil {
+		logAppError("强制停止本地服务失败：" + forceErr.Error())
+	}
+	if waitGoneForInstall(5 * time.Second) {
 		return true, nil
+	}
+	if forceErr != nil {
+		return true, fmt.Errorf("本地服务或虚拟机仍未退出：%w", forceErr)
 	}
 	return true, errors.New("本地服务或虚拟机仍未退出，组件文件仍被占用；请先在「虚拟机管理」里关闭虚拟机后重试")
 }
 
 // resumeSandboxAfterComponentInstall 把本地服务拉回来。
-// notify=false 用于失败路径：错误提示要留在界面上，不要被「服务已重启」冲掉。
-func (a *App) resumeSandboxAfterComponentInstall(id string, notify bool) {
+// 返回恢复错误，调用方不能在恢复失败时仍报告完全成功。
+func (a *App) resumeSandboxAfterComponentInstall(id string, notify bool) error {
+	sandboxLifecycleMu.Lock()
+	defer sandboxLifecycleMu.Unlock()
+	return a.resumeSandboxAfterComponentInstallLocked(id, notify)
+}
+
+func (a *App) resumeSandboxAfterComponentInstallLocked(id string, notify bool) (err error) {
 	sandboxHeld.Store(false)
+	defer func() {
+		sandboxHeld.Store(false)
+		if panicValue := recover(); panicValue != nil {
+			err = fmt.Errorf("恢复本地服务 panic: %v", panicValue)
+		}
+	}()
+
 	a.resetDaemonCache()
-	err := a.ensureDaemon()
-	if !notify {
-		return
-	}
+	err = ensureDaemonAfterInstall(a)
 	if err != nil {
-		a.emitComp(id, "install", 92, "本地服务未能自动恢复，请重启应用："+err.Error())
-		return
+		logAppError("组件安装后本地服务恢复失败：" + err.Error())
+		if notify {
+			a.emitComp(id, "install", 92, "本地服务未能自动恢复，请重启应用："+err.Error())
+		}
+		return err
 	}
-	a.emitComp(id, "install", 92, "本地服务已重启")
+	if notify {
+		a.emitComp(id, "install", 92, "本地服务已重启")
+	}
+	return nil
 }
 
 // waitSandboxProcessesGone 轮询到「没有进程还占着沙箱文件」或超时。
 func waitSandboxProcessesGone(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
-		if !sandboxProcessesRunning() {
+		if !sandboxRunningForInstall() {
 			return true
 		}
 		if time.Now().After(deadline) {

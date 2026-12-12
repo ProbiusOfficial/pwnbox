@@ -12,17 +12,20 @@ import (
 // 组件落盘前必须先把持锁进程停掉。Unix 侧 rename / O_TRUNC 对运行中的文件成立，不需要。
 func componentInstallNeedsSandboxStop() bool { return true }
 
-// sandboxProcessesRunning 做廉价判断：daemon 端口还在监听，或状态文件里的 QEMU 还活着。
-// 这里不调 pwnboxQEMUPIDs()——它会额外拉 PowerShell 扫命令行，放进轮询里太贵。
+// sandboxProcessesRunning 只认当前 PWNBOX_HOME 的 daemon PID 和 VM 状态文件，
+// 不把指定地址上的任意 TCP listener 当成自己的进程。
 func sandboxProcessesRunning() bool {
-	if daemonAddrInUseAt(daemonAddress()) {
-		return true
-	}
-	return len(pwnboxStateQEMUPIDs()) > 0
+	return currentDaemonOwnedAndRunning() || len(pwnboxStateQEMUPIDs()) > 0
 }
 
-// forceStopSandboxProcesses 是最后手段，直接复用卸载侧的精确结束逻辑。
-func forceStopSandboxProcesses() { stopSandboxProcesses() }
+func sandboxDaemonOwnedForInstall() bool { return currentDaemonOwnedAndRunning() }
+
+func stopSandboxDaemon() error {
+	return stopDaemonUsingRuntime(currentDataDir(), daemonAddress())
+}
+
+// forceStopSandboxProcesses 是最后手段，只结束已经通过当前 home/状态文件核实的 PID。
+func forceStopSandboxProcesses() error { return stopSandboxProcesses() }
 
 // componentInstallBusyError 把内核的 sharing / lock violation 翻译成用户能照做的提示，
 // 而不是把 Go 的原始 PathError 原样丢到界面上。

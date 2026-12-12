@@ -429,6 +429,17 @@ func (a *App) importImageFrom(path string) (ImageInfo, error) {
 	if err := a.ensureDaemon(); err != nil {
 		return ImageInfo{}, err
 	}
+	return a.importImageFromAtCurrent(path)
+}
+
+func (a *App) importImageFromLocked(path string) (ImageInfo, error) {
+	if err := a.ensureDaemonLocked(); err != nil {
+		return ImageInfo{}, err
+	}
+	return a.importImageFromAtCurrent(path)
+}
+
+func (a *App) importImageFromAtCurrent(path string) (ImageInfo, error) {
 	token, err := readAdminToken()
 	if err != nil {
 		return ImageInfo{}, err
@@ -1433,6 +1444,12 @@ func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
 }
 
 func (a *App) ensureDaemon() error {
+	sandboxLifecycleMu.Lock()
+	defer sandboxLifecycleMu.Unlock()
+	return a.ensureDaemonLocked()
+}
+
+func (a *App) ensureDaemonLocked() error {
 	// 组件安装期间不许自动拉起本地服务：刚停掉又被健康检查拉回来，文件依旧被占用。
 	if sandboxHeld.Load() {
 		return errors.New("本地服务正在更新组件，请稍候")
@@ -1500,7 +1517,11 @@ func daemonHealthy(token string) bool {
 }
 
 func daemonHealthyAt(addr, token string) bool {
-	if strings.TrimSpace(addr) == "" {
+	return daemonHealthyAtHome(addr, token, currentDataDir())
+}
+
+func daemonHealthyAtHome(addr, token, home string) bool {
+	if strings.TrimSpace(addr) == "" || strings.TrimSpace(home) == "" {
 		return false
 	}
 	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/health", nil)
@@ -1513,8 +1534,22 @@ func daemonHealthyAt(addr, token string) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode == http.StatusOK
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var health struct {
+		Home   string `json:"home"`
+		Socket string `json:"socket"`
+	}
+	if json.Unmarshal(data, &health) != nil {
+		return false
+	}
+	owner := strings.TrimSpace(health.Home)
+	if owner == "" && strings.TrimSpace(health.Socket) != "" {
+		owner = filepath.Dir(filepath.Dir(strings.TrimSpace(health.Socket)))
+	}
+	return owner != "" && samePath(owner, home)
 }
 
 func startDaemonProcess() error {
@@ -1527,11 +1562,16 @@ func startDaemonProcessAt(addr string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(path, "daemon", "start")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "daemon", "start")
 	cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_ADDR": addr})
 	cmd.SysProcAttr = procAttrs(true)
 	// daemon start 自身会 daemonize 并立即返回 0，因此这里可以安全等待其结束以拿到失败原因。
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("start daemon 超时：%w", ctx.Err())
+	}
 	if err != nil && !strings.Contains(string(out), "already running") {
 		return fmt.Errorf("start daemon: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -1893,7 +1933,19 @@ func startInstalledApp(bundle, destSelf, launchExe, installDir string, pid int) 
 
 // InstallTo 把完整分发包中的运行文件与启动资产释放到目标目录，
 // 并在目标 daemon 就绪后校验、导入包内 OCI 镜像（旧 payload 没有镜像时跳过）。
-func (a *App) InstallTo(installDir, dataDir string) error {
+func (a *App) InstallTo(installDir, dataDir string) (err error) {
+	defer func() { err = componentInstallBusyError(err) }()
+	installDir = strings.TrimSpace(installDir)
+	dataDir = strings.TrimSpace(dataDir)
+	if installDir == "" || dataDir == "" {
+		return fmt.Errorf("安装位置与数据目录都必须填写")
+	}
+	return a.withSandboxLifecycle("install", componentInstallNeedsSandboxStop(), func() error {
+		return a.installTo(installDir, dataDir)
+	})
+}
+
+func (a *App) installTo(installDir, dataDir string) (err error) {
 	installDir = strings.TrimSpace(installDir)
 	dataDir = strings.TrimSpace(dataDir)
 	if installDir == "" || dataDir == "" {
@@ -1947,7 +1999,9 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	runtimeSrc := filepath.Join(srcDir, runtimeFileName())
 	runtimeDst := filepath.Join(installDir, runtimeFileName())
 	qemuSrc := filepath.Join(srcDir, "qemu")
-	qemuDst := filepath.Join(installDir, "qemu")
+	// 组件清单把 QEMU 归为 data 组件；full installer 必须写入同一 canonical 根，
+	// 否则在线升级 data/qemu 后 runtime 仍会优先使用旧的 install/qemu。
+	qemuDst := fullInstallerQEMUDestination(dataDir, false, "")
 	copyRuntime := !samePath(runtimeSrc, runtimeDst)
 	copyQemu := !samePath(qemuSrc, qemuDst)
 	if bundle != "" {
@@ -1955,7 +2009,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		destSelf = filepath.Join(installDir, filepath.Base(bundle))
 		launchExe = filepath.Join(destSelf, "Contents", "MacOS", appExeName())
 		runtimeDst = filepath.Join(destSelf, "Contents", "MacOS", runtimeFileName())
-		qemuDst = filepath.Join(destSelf, "Contents", "MacOS", "qemu")
+		qemuDst = fullInstallerQEMUDestination(dataDir, true, destSelf)
 		// runtime 与 QEMU 已包含在整包内，随 bundle 一起复制，避免破坏签名结构。
 		copyRuntime = false
 		copyQemu = false
@@ -1990,8 +2044,29 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	var done int64
 	emit("start", 0)
 
+	installTx := &pathTransaction{}
+	installCommitted := false
+	defer func() {
+		if installCommitted {
+			return
+		}
+		if restoreErr := installTx.rollback(); restoreErr != nil {
+			if err == nil {
+				err = fmt.Errorf("安装失败，回滚旧文件也失败：%w", restoreErr)
+			} else {
+				err = fmt.Errorf("%v；回滚旧文件失败：%w", err, restoreErr)
+			}
+		}
+	}()
+
 	// 1) 运行时与前端可执行文件
 	if copyRuntime {
+		if err := ensureResolvedPathWithin(installDir, runtimeDst); err != nil {
+			return fmt.Errorf("runtime 目标路径无效: %w", err)
+		}
+		if err := installTx.backupPath(runtimeDst); err != nil {
+			return fmt.Errorf("备份旧 runtime 失败: %w", err)
+		}
 		if err := copyFileProgress(runtimeSrc, runtimeDst, "runtime", &done, emit); err != nil {
 			return fmt.Errorf("释放 runtime 失败: %w", err)
 		}
@@ -2005,6 +2080,12 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		return fmt.Errorf("安装包内的 QEMU 不完整：需要 qemu-system-x86_64、qemu-img 与 x86 BIOS")
 	}
 	if copyQemu {
+		if err := ensureResolvedPathWithin(dataDir, qemuDst); err != nil {
+			return fmt.Errorf("QEMU 目标路径无效: %w", err)
+		}
+		if err := installTx.backupPath(qemuDst); err != nil {
+			return fmt.Errorf("备份旧 QEMU 失败: %w", err)
+		}
 		if err := copyTreeProgress(qemuSrc, qemuDst, "qemu", &done, emit); err != nil {
 			return fmt.Errorf("释放 QEMU 失败: %w", err)
 		}
@@ -2018,21 +2099,35 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 		if strings.HasPrefix(f, "initramfs-") {
 			sub = "initramfs"
 		}
-		if err := copyFileProgress(filepath.Join(assetsSrc, f), filepath.Join(dataDir, sub, f), "assets", &done, emit); err != nil {
+		destination := filepath.Join(dataDir, sub, f)
+		if err := installTx.backupPath(destination); err != nil {
+			return fmt.Errorf("备份 %s 失败: %w", f, err)
+		}
+		if err := copyFileProgress(filepath.Join(assetsSrc, f), destination, "assets", &done, emit); err != nil {
 			return fmt.Errorf("释放 %s 失败: %w", f, err)
 		}
 	}
 	emit("assets", done)
 	// kernels/current 由实际释放的 vmlinuz 文件名推导，避免「装了 6.18 却仍指向 6.12」
 	if tag := kernelTagFromAssets(setupAssets); tag != "" {
-		if err := os.WriteFile(filepath.Join(dataDir, "kernels", "current"), []byte(tag), 0o644); err != nil {
+		currentKernel := filepath.Join(dataDir, "kernels", "current")
+		if err := installTx.backupPath(currentKernel); err != nil {
+			return fmt.Errorf("备份 kernels/current 失败: %w", err)
+		}
+		if err := os.WriteFile(currentKernel, []byte(tag), 0o644); err != nil {
 			return err
 		}
 	}
 
 	// 4) daemon 配置（不存在才写，不覆盖已有的）
 	cfgPath := filepath.Join(dataDir, "config.json")
-	if _, err := os.Stat(cfgPath); err != nil {
+	if _, statErr := os.Stat(cfgPath); statErr != nil {
+		if !os.IsNotExist(statErr) {
+			return statErr
+		}
+		if err := installTx.backupPath(cfgPath); err != nil {
+			return fmt.Errorf("备份 config.json 失败: %w", err)
+		}
 		cfg := defaultRuntimeConfig
 		if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
 			return err
@@ -2042,11 +2137,24 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	// 5) 记住数据目录：只写目标安装目录（或用户配置目录）。
 	//    以前这里调 saveSettings()，会把 pwnbox-settings.json 写到「当前 exe 所在目录」——
 	//    也就是用户从下载目录双击运行时的下载目录，装完还留一个脏文件在别人文件夹里。
+	settingsBackupSeen := map[string]bool{}
+	for _, settingsPath := range []string{filepath.Join(installDir, "pwnbox-settings.json"), userSettingsPath()} {
+		if strings.TrimSpace(settingsPath) == "" || settingsBackupSeen[filepath.Clean(settingsPath)] {
+			continue
+		}
+		settingsBackupSeen[filepath.Clean(settingsPath)] = true
+		if err := installTx.backupPath(settingsPath); err != nil {
+			return fmt.Errorf("备份设置失败: %w", err)
+		}
+	}
 	if err := saveSettingsIn(installDir, appSettings{DataDir: dataDir, InstallDir: installDir}); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
 	// 6) 若安装到别处，复制裸程序或完整 .app，下次从新位置启动。
 	if needRestart {
+		if err := installTx.backupPath(destSelf); err != nil {
+			return fmt.Errorf("备份目标程序失败: %w", err)
+		}
 		if bundle != "" {
 			if err := copyTreeProgress(bundle, destSelf, "exe", &done, emit); err != nil {
 				return fmt.Errorf("释放 %s 失败: %w", filepath.Base(bundle), err)
@@ -2059,6 +2167,8 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 
 	// 7) 卸载脚本与 Windows 卸载项（失败不阻断安装，只是少了入口）
 	_ = registerInstall(installDir, dataDir)
+	installTx.commit()
+	installCommitted = true
 	// 启动服务这段可能等几十秒；有包内镜像时 emit 会把进度限制在 90%，
 	// 为后续 pwnbox:import 的 90→100 尾段留出空间。
 	emit("daemon", total)
@@ -2081,7 +2191,7 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 	var token string
 	if data, err := os.ReadFile(tokenPath); err == nil {
 		token = strings.TrimSpace(string(data))
-		if token != "" && !daemonHealthyAt(addr, token) {
+		if token != "" && !daemonHealthyAtHome(addr, token, dataDir) {
 			token = ""
 		}
 	}
@@ -2090,35 +2200,49 @@ func (a *App) InstallTo(installDir, dataDir string) error {
 			// 端口被占了：先看是不是「另一个 PWNBOX_HOME」的 pwnbox，
 			// 是就换个端口自己起，不是就明确告诉用户是谁挡着 —— 无论如何都不该白等 60 秒。
 			owner := daemonHomeAt(addr)
-			if owner == "" || samePath(owner, dataDir) {
+			switch {
+			case owner == "":
 				return fmt.Errorf("端口 %s 已被其他程序占用，请先释放该端口，或在设置里指定新的 daemon 地址", addr)
-			}
-			if free := pickFreeDaemonAddr(); free != "" {
-				addr = free
-				_ = os.MkdirAll(filepath.Join(dataDir, "run"), 0o755)
-				_ = os.WriteFile(filepath.Join(dataDir, "run", "daemon.addr"), []byte(addr), 0o644)
+			case samePath(owner, dataDir):
+				if err := stopDaemonUsingRuntime(dataDir, addr); err != nil {
+					return fmt.Errorf("停止目标数据目录的旧 daemon 失败：%w", err)
+				}
+				for i := 0; i < 40 && daemonAddrInUseAt(addr); i++ {
+					time.Sleep(250 * time.Millisecond)
+				}
+			default:
+				if free := pickFreeDaemonAddr(); free != "" {
+					addr = free
+					_ = os.MkdirAll(filepath.Join(dataDir, "run"), 0o755)
+					_ = os.WriteFile(filepath.Join(dataDir, "run", "daemon.addr"), []byte(addr), 0o644)
+				}
 			}
 		}
-		cmd := exec.Command(rt, "daemon", "start")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, rt, "daemon", "start")
 		envOverrides := map[string]string{"PWNBOX_ADDR": addr, "PWNBOX_HOME": dataDir}
-		if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR")) == "" {
-			if qemu, ok := bundledQEMUFilesForPayload(goruntime.GOOS, goruntime.GOARCH, launchExe); ok {
-				envOverrides["PWNBOX_QEMU_DIR"] = filepath.Dir(qemu.System)
-				if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")) == "" {
-					envOverrides["PWNBOX_QEMU_BIOS"] = qemu.BIOSDir
+		if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR")) == "" && strings.TrimSpace(loadSettings().QemuDir) == "" {
+			if qemuDir, qemuBIOS, ok := runtimeQEMUEnv(dataDir, launchExe); ok {
+				envOverrides["PWNBOX_QEMU_DIR"] = qemuDir
+				if qemuBIOS != "" && strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")) == "" && strings.TrimSpace(loadSettings().QemuBios) == "" {
+					envOverrides["PWNBOX_QEMU_BIOS"] = qemuBIOS
 				}
 			}
 		}
 		cmd.Env = runtimeEnvFor(envOverrides)
 		cmd.SysProcAttr = procAttrs(true)
 		out, runErr := cmd.CombinedOutput()
+		cancel()
+		if ctx.Err() != nil {
+			return fmt.Errorf("本地服务启动超时（端口 %s）：%w", addr, ctx.Err())
+		}
 		if runErr != nil && !strings.Contains(string(out), "already running") {
 			return fmt.Errorf("本地服务启动失败（端口 %s 可能被占用）：%v %s", addr, runErr, strings.TrimSpace(string(out)))
 		}
 		for i := 0; i < 240; i++ {
 			if data, err := os.ReadFile(tokenPath); err == nil {
 				token = strings.TrimSpace(string(data))
-				if token != "" && daemonHealthyAt(addr, token) {
+				if token != "" && daemonHealthyAtHome(addr, token, dataDir) {
 					break
 				}
 			}
@@ -2231,6 +2355,8 @@ func dataDirPathsOverlap(oldDir, newDir string) bool {
 func (a *App) switchDataDir(dir string) error {
 	dataDirMigrationMu.Lock()
 	defer dataDirMigrationMu.Unlock()
+	sandboxLifecycleMu.Lock()
+	defer sandboxLifecycleMu.Unlock()
 
 	old := currentDataDir()
 	if samePath(old, dir) {
@@ -2242,10 +2368,12 @@ func (a *App) switchDataDir(dir string) error {
 		return fmt.Errorf("新旧数据目录不能互相包含：%s ↔ %s", old, dir)
 	}
 
-	// 1) 先让旧 daemon 收尾（保留 token 文件，方便失败时回退）
+	// 1) 先让旧 daemon 收尾（保留 token 文件，方便失败时回退）。
 	oldAddr := daemonAddress()
-	if token, err := readAdminToken(); err == nil && token != "" {
-		shutdownDaemonAt(oldAddr, token)
+	if _, err := os.Stat(filepath.Join(old, "run", "admin.token")); err == nil {
+		if err := stopDaemonUsingRuntime(old, oldAddr); err != nil {
+			logAppError("迁移前停止旧 daemon 失败：" + err.Error())
+		}
 		for i := 0; i < 40 && daemonAddrInUseAt(oldAddr); i++ {
 			time.Sleep(250 * time.Millisecond)
 		}

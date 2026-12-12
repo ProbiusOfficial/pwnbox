@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -235,35 +236,109 @@ func containsPath(list []string, p string) bool {
 
 // ---------- app → runtime 环境契约 ----------
 
-// BuildRuntimeEnv 是 app 调 runtime 时唯一的环境构造器。
-// startDaemonProcess / releaseSandbox / InstallTo 全部走它；完整包的 canonical QEMU
-// 也在这里注入 PWNBOX_QEMU_DIR，避免 runtime 仍只搜索 Contents/MacOS。
-func BuildRuntimeEnv() []string {
-	s := loadSettings()
-	env := append([]string{}, os.Environ()...)
-	env = append(env,
-		"PWNBOX_HOME="+currentDataDir(),
-		"PWNBOX_ADDR="+daemonAddress(),
-	)
-	if v := strings.TrimSpace(s.RuntimePath); v != "" {
-		env = append(env, "PWNBOX_RUNTIME="+v)
+func canonicalQEMURoot(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
 	}
+	return filepath.Join(filepath.Clean(dataDir), "qemu")
+}
+
+func fullInstallerQEMUDestination(dataDir string, macBundle bool, destSelf string) string {
+	if macBundle {
+		return filepath.Join(destSelf, "Contents", "MacOS", "qemu")
+	}
+	return canonicalQEMURoot(dataDir)
+}
+
+func runtimeQEMURoots(home, exe string) []string {
+	roots := []string{home, configuredInstallDir()}
+	if strings.TrimSpace(exe) != "" {
+		roots = append(roots, filepath.Dir(exe))
+	}
+	roots = append(roots, bundledPayloadRootForCurrent(exe))
+	seen := map[string]bool{}
+	out := make([]string, 0, len(roots))
+	for _, root := range roots {
+		root = strings.TrimSpace(root)
+		if root == "" || seen[filepath.Clean(root)] {
+			continue
+		}
+		seen[filepath.Clean(root)] = true
+		out = append(out, root)
+	}
+	return out
+}
+
+// runtimeQEMUEnv 按 runtime 实际使用的优先级寻找 QEMU 可执行文件目录。
+// 只要求 qemu-system 存在；完整包校验另行检查 qemu-img 与 BIOS。
+func runtimeQEMUEnv(home, exe string) (dir, bios string, ok bool) {
+	for _, root := range runtimeQEMURoots(home, exe) {
+		for _, candidate := range bundledQEMUDirsFor(root, goruntime.GOOS, goruntime.GOARCH) {
+			system := filepath.Join(candidate, qemuBinaryName())
+			if !isExecutableFile(system) {
+				continue
+			}
+			for _, biosCandidate := range []string{
+				filepath.Join(candidate, "..", "share", "qemu"),
+				filepath.Join(candidate, "..", "share"),
+				filepath.Join(candidate, "share"),
+			} {
+				if isX86BIOSDir(biosCandidate) {
+					return candidate, filepath.Clean(biosCandidate), true
+				}
+			}
+			return candidate, "", true
+		}
+	}
+	return "", "", false
+}
+
+// runtimeBundledQEMUFiles 按同一优先级寻找完整便携 QEMU，供 full payload 校验使用。
+func runtimeBundledQEMUFiles(home, exe string) (bundledQEMUFiles, bool) {
+	for _, root := range runtimeQEMURoots(home, exe) {
+		if files, ok := bundledQEMUFilesIn(
+			bundledQEMUDirsFor(root, goruntime.GOOS, goruntime.GOARCH), nil, goruntime.GOOS,
+		); ok {
+			return files, true
+		}
+	}
+	return bundledQEMUFiles{}, false
+}
+
+func buildRuntimeEnvFor(home, addr string, s appSettings, exe string, env []string) []string {
+	env = append([]string{}, env...)
+	env = setEnv(env, "PWNBOX_HOME", home)
+	env = setEnv(env, "PWNBOX_ADDR", addr)
+	if v := strings.TrimSpace(s.RuntimePath); v != "" {
+		env = setEnv(env, "PWNBOX_RUNTIME", v)
+	}
+
+	explicitQEMU := strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR"))
 	if v := strings.TrimSpace(s.QemuDir); v != "" {
 		env = setEnv(env, "PWNBOX_QEMU_DIR", v)
-	} else if strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR")) == "" {
-		if exe, err := os.Executable(); err == nil {
-			if qemu, ok := bundledQEMUFilesForCurrentPayload(exe); ok {
-				env = setEnv(env, "PWNBOX_QEMU_DIR", filepath.Dir(qemu.System))
+	} else if explicitQEMU == "" {
+		if qemuDir, qemuBIOS, ok := runtimeQEMUEnv(home, exe); ok {
+			env = setEnv(env, "PWNBOX_QEMU_DIR", qemuDir)
+			if qemuBIOS != "" && strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")) == "" && strings.TrimSpace(s.QemuBios) == "" {
+				env = setEnv(env, "PWNBOX_QEMU_BIOS", qemuBIOS)
 			}
 		}
 	}
 	if v := strings.TrimSpace(s.QemuBios); v != "" {
-		env = append(env, "PWNBOX_QEMU_BIOS="+v)
+		env = setEnv(env, "PWNBOX_QEMU_BIOS", v)
 	}
 	if v := strings.TrimSpace(s.ProxyBind); v != "" {
-		env = append(env, "PWNBOX_PROXY_BIND="+v)
+		env = setEnv(env, "PWNBOX_PROXY_BIND", v)
 	}
 	return env
+}
+
+// BuildRuntimeEnv 是 app 调 runtime 时唯一的环境构造器。
+// startDaemonProcess / releaseSandbox / InstallTo 全部走它；完整包的 canonical QEMU
+// 也在这里注入 PWNBOX_QEMU_DIR，避免 runtime 仍只搜索包内旧目录。
+func BuildRuntimeEnv() []string {
+	exe, _ := os.Executable()
+	return buildRuntimeEnvFor(currentDataDir(), daemonAddress(), loadSettings(), exe, os.Environ())
 }
 
 // runtimeEnvFor 在 BuildRuntimeEnv 之上覆盖若干变量（安装到新目录、启动新实例时用）。
@@ -271,6 +346,20 @@ func runtimeEnvFor(overrides map[string]string) []string {
 	env := BuildRuntimeEnv()
 	for k, v := range overrides {
 		env = setEnv(env, k, v)
+	}
+	if home, ok := overrides["PWNBOX_HOME"]; ok {
+		if _, explicitDir := overrides["PWNBOX_QEMU_DIR"]; !explicitDir &&
+			strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR")) == "" && strings.TrimSpace(loadSettings().QemuDir) == "" {
+			if exe, err := os.Executable(); err == nil {
+				if qemuDir, qemuBIOS, found := runtimeQEMUEnv(home, exe); found {
+					env = setEnv(env, "PWNBOX_QEMU_DIR", qemuDir)
+					if _, explicitBIOS := overrides["PWNBOX_QEMU_BIOS"]; !explicitBIOS && qemuBIOS != "" &&
+						strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")) == "" && strings.TrimSpace(loadSettings().QemuBios) == "" {
+						env = setEnv(env, "PWNBOX_QEMU_BIOS", qemuBIOS)
+					}
+				}
+			}
+		}
 	}
 	return env
 }

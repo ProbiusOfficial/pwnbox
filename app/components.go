@@ -1422,45 +1422,35 @@ func (a *App) installComponent(comp *ManifestComponent, assetPath string) error 
 		return fmt.Errorf("%s 校验失败", comp.Asset)
 	}
 
-	// Windows 上 runtime / qemu 正在运行时，这两个组件的目标文件被持锁，
-	// 原地写入必然失败。落盘前先把沙箱停下，装完再拉起来。
-	restartNeeded, suspErr := a.suspendSandboxForComponentInstall(comp)
-	if suspErr != nil {
-		a.emitComp(comp.ID, "error", 0, suspErr.Error())
-		return suspErr
-	}
-	resumed := false
-	defer func() {
-		// 中途失败也要把服务拉回来，否则用户升级失败后连终端都用不了。
-		if restartNeeded && !resumed {
-			a.resumeSandboxAfterComponentInstall(comp.ID, false)
+	install := func() error {
+		switch comp.Kind {
+		case "zip":
+			if err := a.installZip(comp, assetPath); err != nil {
+				err = componentInstallBusyError(err)
+				a.emitComp(comp.ID, "error", 0, err.Error())
+				return err
+			}
+		case "file":
+			if err := a.installSingleFileWithLifecycle(comp, assetPath, true); err != nil {
+				err = componentInstallBusyError(err)
+				a.emitComp(comp.ID, "error", 0, err.Error())
+				return err
+			}
+		default:
+			return fmt.Errorf("未知组件类型 %s", comp.Kind)
 		}
-	}()
 
-	switch comp.Kind {
-	case "zip":
-		if err := a.installZip(comp, assetPath); err != nil {
-			err = componentInstallBusyError(err)
-			a.emitComp(comp.ID, "error", 0, err.Error())
+		if err := saveComponentRecord(componentRecord{ID: comp.ID, Version: comp.Version,
+			Sha256: comp.Sha256, Installed: time.Now().Format(time.RFC3339)}); err != nil {
 			return err
 		}
-	case "file":
-		if err := a.installSingleFile(comp, assetPath); err != nil {
-			err = componentInstallBusyError(err)
-			a.emitComp(comp.ID, "error", 0, err.Error())
-			return err
-		}
-	default:
-		return fmt.Errorf("未知组件类型 %s", comp.Kind)
+		return nil
 	}
 
-	if err := saveComponentRecord(componentRecord{ID: comp.ID, Version: comp.Version,
-		Sha256: comp.Sha256, Installed: time.Now().Format(time.RFC3339)}); err != nil {
-		return err
-	}
-	if restartNeeded {
-		a.resumeSandboxAfterComponentInstall(comp.ID, true)
-		resumed = true
+	needed := componentInstallNeedsSandboxStop() && componentTouchesSandboxBinaries(comp)
+	installErr := a.withSandboxLifecycle(comp.ID, needed, install)
+	if installErr != nil {
+		return componentInstallBusyError(installErr)
 	}
 	a.emitComp(comp.ID, "done", 100, "已就绪")
 	return nil
@@ -1478,22 +1468,16 @@ func (a *App) installZip(comp *ManifestComponent, zipPath string) error {
 		return errors.New("无法定位安装目录")
 	}
 	a.emitComp(comp.ID, "install", 65, "解压 "+comp.Asset)
-	if err := a.unzipInto(zipPath, base, comp.ID, 65, 25); err != nil {
+	check, err := a.stageComponentZip(comp, zipPath, base, comp.ID, 65, 25, false)
+	if err != nil {
 		return err
 	}
 	a.emitComp(comp.ID, "install", 90, "复核文件")
-	for _, f := range comp.Files {
-		p := safeJoin(base, f.Path)
-		if p == "" {
-			return fmt.Errorf("清单路径非法：%s", f.Path)
-		}
-		got, err := fileSHASum(p)
-		if err != nil {
-			return fmt.Errorf("%s 缺失：%w", f.Path, err)
-		}
-		if !strings.EqualFold(got, f.Sha256) {
-			return fmt.Errorf("%s 校验失败", f.Path)
-		}
+	if len(check.missing) > 0 {
+		return fmt.Errorf("组件包缺少以下文件：%s", strings.Join(shortList(check.missing), "、"))
+	}
+	if len(check.mismatched) > 0 {
+		return fmt.Errorf("%s 校验失败", check.mismatched[0])
 	}
 	cleanupObsoleteComponentFiles(comp, base)
 	return nil
@@ -1515,6 +1499,10 @@ func cleanupObsoleteComponentFiles(comp *ManifestComponent, base string) {
 }
 
 func (a *App) installSingleFile(comp *ManifestComponent, assetPath string) error {
+	return a.installSingleFileWithLifecycle(comp, assetPath, false)
+}
+
+func (a *App) installSingleFileWithLifecycle(comp *ManifestComponent, assetPath string, locked bool) error {
 	if err := validateManifestComponentPaths(comp); err != nil {
 		return err
 	}
@@ -1539,16 +1527,22 @@ func (a *App) installSingleFile(comp *ManifestComponent, assetPath string) error
 		return err
 	}
 	a.emitComp(comp.ID, "install", 65, "落地组件文件")
-	if err := moveFile(assetPath, dst); err != nil {
-		return err
-	}
-	if comp.ID == "image" {
+	return replaceFileTransactional(assetPath, dst, 0o755, func() error {
+		if comp.ID != "image" {
+			return nil
+		}
 		a.emitComp(comp.ID, "install", 75, "导入镜像（耗时取决于磁盘）")
-		if _, err := a.importImageFrom(dst); err != nil {
+		var err error
+		if locked {
+			_, err = a.importImageFromLocked(dst)
+		} else {
+			_, err = a.importImageFrom(dst)
+		}
+		if err != nil {
 			return fmt.Errorf("镜像导入失败：%w", err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // unzipInto 解压到 base，逐条目防目录穿越。
@@ -1977,96 +1971,89 @@ func (a *App) ImportComponent(id, path string) (result string, err error) {
 		}
 	}
 
-	// 离线导入同样会覆盖被占用的 runtime / qemu 文件，先停沙箱再落盘。
-	restartNeeded, suspErr := a.suspendSandboxForComponentInstall(comp)
-	if suspErr != nil {
-		a.emitComp(id, "error", 0, suspErr.Error())
-		return "", suspErr
-	}
-	resumed := false
-	defer func() {
-		if restartNeeded && !resumed {
-			a.resumeSandboxAfterComponentInstall(comp.ID, false)
-		}
-	}()
-
-	a.emitComp(id, "install", 60, "校验 "+filepath.Base(path))
-	switch comp.Kind {
-	case "zip":
-		base := componentBaseDir(comp.Target)
-		if base == "" {
-			return "", errors.New("无法定位安装目录")
-		}
-		a.emitComp(id, "install", 65, "解压 "+filepath.Base(path))
-		if err := a.unzipInto(path, base, id, 65, 25); err != nil {
-			return "", err
-		}
-		missing, mismatched := verifyComponentFiles(comp)
-		if len(missing) > 0 {
-			a.emitComp(id, "error", 0, "包内缺少文件")
-			return "", fmt.Errorf("离线包缺少以下文件：%s", strings.Join(shortList(missing), "、"))
-		}
-		if len(mismatched) > 0 {
-			note = joinNote(note, fmt.Sprintf("%d 个文件与清单不一致，可能是别的版本", len(mismatched)))
-		}
-
-	case "file":
-		if len(comp.Files) == 0 {
-			return "", errors.New("清单缺少文件信息")
-		}
-		base := componentSingleFileBaseDir(comp)
-		if base == "" {
-			return "", errors.New("无法定位组件目录")
-		}
-		if err := os.MkdirAll(base, 0o755); err != nil {
-			return "", err
-		}
-		dst := safeJoin(base, comp.Files[0].Path)
-		if dst == "" {
-			return "", fmt.Errorf("清单里的单文件路径非法：%s", comp.Files[0].Path)
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return "", err
-		}
-		if err := ensureResolvedPathWithin(base, dst); err != nil {
-			return "", err
-		}
-		a.emitComp(id, "install", 70, "落地组件文件 "+humanMB(st.Size()))
-		if !samePath(path, dst) {
-			total := st.Size()
-			var copied int64
-			emit := func(_ string, n int64) {
-				pct := 70
-				if total > 0 {
-					pct = 70 + int(float64(n)/float64(total)*15)
-				}
-				a.emitComp(id, "install", pct,
-					fmt.Sprintf("落地组件文件 %s / %s", humanMB(n), humanMB(total)))
+	install := func() (string, error) {
+		a.emitComp(id, "install", 60, "校验 "+filepath.Base(path))
+		switch comp.Kind {
+		case "zip":
+			base := componentBaseDir(comp.Target)
+			if base == "" {
+				return "", errors.New("无法定位安装目录")
 			}
-			if err := copyFileProgress(path, dst, comp.ID, &copied, emit); err != nil {
+			a.emitComp(id, "install", 65, "解压 "+filepath.Base(path))
+			check, err := a.stageComponentZip(comp, path, base, id, 65, 25, true)
+			if err != nil {
+				if len(check.missing) > 0 {
+					a.emitComp(id, "error", 0, "包内缺少文件")
+				}
 				return "", err
 			}
-		}
-		if comp.ID == "image" {
-			a.emitComp(id, "install", 85, "导入镜像（最慢的一步，取决于磁盘）")
-			if _, err := a.importImageFrom(dst); err != nil {
-				return "", fmt.Errorf("镜像导入失败：%w", err)
+			if len(check.mismatched) > 0 {
+				note = joinNote(note, fmt.Sprintf("%d 个文件与清单不一致，可能是别的版本", len(check.mismatched)))
 			}
+
+		case "file":
+			if len(comp.Files) == 0 {
+				return "", errors.New("清单缺少文件信息")
+			}
+			base := componentSingleFileBaseDir(comp)
+			if base == "" {
+				return "", errors.New("无法定位组件目录")
+			}
+			if err := os.MkdirAll(base, 0o755); err != nil {
+				return "", err
+			}
+			dst := safeJoin(base, comp.Files[0].Path)
+			if dst == "" {
+				return "", fmt.Errorf("清单里的单文件路径非法：%s", comp.Files[0].Path)
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return "", err
+			}
+			if err := ensureResolvedPathWithin(base, dst); err != nil {
+				return "", err
+			}
+			a.emitComp(id, "install", 70, "落地组件文件 "+humanMB(st.Size()))
+			if !samePath(path, dst) {
+				if err := copyFileTransactional(path, dst, st.Mode().Perm(), func() error {
+					if comp.ID != "image" {
+						return nil
+					}
+					a.emitComp(id, "install", 85, "导入镜像（最慢的一步，取决于磁盘）")
+					if _, err := a.importImageFromLocked(dst); err != nil {
+						return fmt.Errorf("镜像导入失败：%w", err)
+					}
+					return nil
+				}); err != nil {
+					return "", err
+				}
+			} else if comp.ID == "image" {
+				a.emitComp(id, "install", 85, "导入镜像（最慢的一步，取决于磁盘）")
+				if _, err := a.importImageFromLocked(dst); err != nil {
+					return "", fmt.Errorf("镜像导入失败：%w", err)
+				}
+			}
+
+		default:
+			return "", fmt.Errorf("未知组件类型 %s", comp.Kind)
 		}
 
-	default:
-		return "", fmt.Errorf("未知组件类型 %s", comp.Kind)
+		if err := saveComponentRecord(componentRecord{
+			ID: comp.ID, Version: comp.Version, Sha256: comp.Sha256,
+			Installed: time.Now().Format(time.RFC3339),
+		}); err != nil {
+			return note, err
+		}
+		return note, nil
 	}
 
-	if err := saveComponentRecord(componentRecord{
-		ID: comp.ID, Version: comp.Version, Sha256: comp.Sha256,
-		Installed: time.Now().Format(time.RFC3339),
-	}); err != nil {
-		return note, err
-	}
-	if restartNeeded {
-		a.resumeSandboxAfterComponentInstall(comp.ID, true)
-		resumed = true
+	needed := componentInstallNeedsSandboxStop() && componentTouchesSandboxBinaries(comp)
+	installErr := a.withSandboxLifecycle(comp.ID, needed, func() error {
+		var err error
+		note, err = install()
+		return err
+	})
+	if installErr != nil {
+		return note, installErr
 	}
 	a.emitComp(id, "done", 100, "已就绪")
 	return note, nil
@@ -2360,110 +2347,132 @@ func (a *App) ImportBundle(path string) (result string, err error) {
 		}
 	}
 
-	// 暂存区里有 runtime / qemu 时，落盘会覆盖被运行中进程占用的文件：先停沙箱。
-	restartNeeded, suspErr := a.suspendSandboxForBundleInstall(staging)
-	if suspErr != nil {
-		a.emitComp("bundle", "error", 0, suspErr.Error())
-		return "", suspErr
-	}
-	resumed := false
-	defer func() {
-		if restartNeeded && !resumed {
-			a.resumeSandboxAfterComponentInstall("bundle", false)
-		}
-	}()
+	writeBundle := func() (result string, retErr error) {
+		tx := &pathTransaction{}
+		committed := false
+		defer func() {
+			if committed {
+				return
+			}
+			if restoreErr := tx.rollback(); restoreErr != nil {
+				if retErr == nil {
+					retErr = fmt.Errorf("写入失败，回滚失败：%w", restoreErr)
+				} else {
+					retErr = fmt.Errorf("%v；回滚失败：%w", retErr, restoreErr)
+				}
+			}
+		}()
 
-	if runtimeSrc != "" {
-		a.emitComp("bundle", "install", 70, "安放运行时")
-		if goruntime.GOOS == "darwin" && appBundlePath() != "" {
-			notes = append(notes, "macOS .app 使用包内 runtime，未覆盖签名内容")
-		} else {
-			if err := os.MkdirAll(installRoot, 0o755); err != nil {
+		if runtimeSrc != "" {
+			a.emitComp("bundle", "install", 70, "安放运行时")
+			if goruntime.GOOS == "darwin" && appBundlePath() != "" {
+				notes = append(notes, "macOS .app 使用包内 runtime，未覆盖签名内容")
+			} else {
+				if err := os.MkdirAll(installRoot, 0o755); err != nil {
+					return "", err
+				}
+				runtimeDst := filepath.Join(installRoot, runtimeFileName())
+				if err := ensureResolvedPathWithin(installRoot, runtimeDst); err != nil {
+					return "", err
+				}
+				if err := tx.backupPath(runtimeDst); err != nil {
+					return "", fmt.Errorf("备份 runtime 失败：%w", err)
+				}
+				if err := copyFile(runtimeSrc, runtimeDst, 0o755); err != nil {
+					return "", fmt.Errorf("运行时没能落到安装目录：%w", err)
+				}
+			}
+			runtimeInstalled = true
+			if err := os.Remove(runtimeSrc); err != nil && !os.IsNotExist(err) {
 				return "", err
 			}
-			runtimeDst := filepath.Join(installRoot, runtimeFileName())
-			if err := ensureResolvedPathWithin(installRoot, runtimeDst); err != nil {
-				return "", err
-			}
-			if err := copyFile(runtimeSrc, runtimeDst, 0o755); err != nil {
-				return "", fmt.Errorf("运行时没能落到安装目录：%w", err)
-			}
 		}
-		runtimeInstalled = true
-		if err := os.Remove(runtimeSrc); err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
-	}
 
-	entries, err := os.ReadDir(staging)
-	if err != nil {
-		return "", err
-	}
-	a.emitComp("bundle", "install", 74, "写入组件目录")
-	for _, entry := range entries {
-		name := entry.Name()
-		if isRuntimeArtifactName(name) {
-			continue
-		}
-		rootBase, allowed := allowedRoots[componentBundleRootKey(name)]
-		if !allowed {
-			if name == "qemu" {
-				notes = append(notes, "qemu 不适用于当前平台/架构，已跳过")
-			}
-			continue
-		}
-		src := safeJoin(staging, name)
-		dst := safeJoin(rootBase, name)
-		if src == "" || dst == "" {
-			return "", fmt.Errorf("离线包顶层路径非法：%s", name)
-		}
-		if err := ensureResolvedPathWithin(rootBase, dst); err != nil {
-			return "", err
-		}
-		if entry.IsDir() {
-			if err := copyTree(src, dst); err != nil {
-				return "", fmt.Errorf("复制 %s 失败：%w", name, err)
-			}
-			continue
-		}
-		info, err := entry.Info()
+		entries, err := os.ReadDir(staging)
 		if err != nil {
 			return "", err
 		}
-		if info.Mode().IsRegular() {
-			if err := copyFile(src, dst, info.Mode().Perm()); err != nil {
-				return "", fmt.Errorf("复制 %s 失败：%w", name, err)
+		a.emitComp("bundle", "install", 74, "写入组件目录")
+		for _, entry := range entries {
+			name := entry.Name()
+			if isRuntimeArtifactName(name) {
+				continue
+			}
+			rootBase, allowed := allowedRoots[componentBundleRootKey(name)]
+			if !allowed {
+				if name == "qemu" {
+					notes = append(notes, "qemu 不适用于当前平台/架构，已跳过")
+				}
+				continue
+			}
+			src := safeJoin(staging, name)
+			dst := safeJoin(rootBase, name)
+			if src == "" || dst == "" {
+				return "", fmt.Errorf("离线包顶层路径非法：%s", name)
+			}
+			if err := ensureResolvedPathWithin(rootBase, dst); err != nil {
+				return "", err
+			}
+			if err := tx.backupPath(dst); err != nil {
+				return "", fmt.Errorf("备份 %s 失败：%w", name, err)
+			}
+			if entry.IsDir() {
+				if err := copyTree(src, dst); err != nil {
+					return "", fmt.Errorf("复制 %s 失败：%w", name, err)
+				}
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return "", err
+			}
+			if info.Mode().IsRegular() {
+				if err := copyFile(src, dst, info.Mode().Perm()); err != nil {
+					return "", fmt.Errorf("复制 %s 失败：%w", name, err)
+				}
 			}
 		}
+
+		if manifestErr == nil {
+			var incomplete []string
+			for _, c := range selected {
+				usable := componentBundleUsable(c)
+				if c.ID == "runtime" && !componentHasExplicitPlatform(c) && runtimeInstalled {
+					usable = true
+				}
+				if (c.Kind != "zip" && c.Kind != "file") || !usable {
+					continue
+				}
+				ok, diff, why := checkComponentFiles(c)
+				if !ok {
+					incomplete = append(incomplete, fmt.Sprintf("%s（%s）", c.ID, why))
+					continue
+				}
+				recordedHash := c.Sha256
+				if diff || mismatchedComponents[c.ID] {
+					recordedHash = ""
+				}
+				_ = saveComponentRecord(componentRecord{
+					ID: c.ID, Version: c.Version, Sha256: recordedHash,
+					Installed: time.Now().Format(time.RFC3339),
+				})
+			}
+			if len(incomplete) > 0 {
+				notes = append(notes, "导入后仍不完整："+strings.Join(incomplete, "、"))
+			}
+		}
+		tx.commit()
+		committed = true
+		return strings.Join(notes, "；"), nil
 	}
 
-	if manifestErr == nil {
-		var incomplete []string
-		for _, c := range selected {
-			usable := componentBundleUsable(c)
-			if c.ID == "runtime" && !componentHasExplicitPlatform(c) && runtimeInstalled {
-				usable = true
-			}
-			if (c.Kind != "zip" && c.Kind != "file") || !usable {
-				continue
-			}
-			ok, diff, why := checkComponentFiles(c)
-			if !ok {
-				incomplete = append(incomplete, fmt.Sprintf("%s（%s）", c.ID, why))
-				continue
-			}
-			recordedHash := c.Sha256
-			if diff || mismatchedComponents[c.ID] {
-				recordedHash = ""
-			}
-			_ = saveComponentRecord(componentRecord{
-				ID: c.ID, Version: c.Version, Sha256: recordedHash,
-				Installed: time.Now().Format(time.RFC3339),
-			})
-		}
-		if len(incomplete) > 0 {
-			notes = append(notes, "导入后仍不完整："+strings.Join(incomplete, "、"))
-		}
+	needed := componentInstallNeedsSandboxStop() && bundleTouchesSandboxBinaries(staging)
+	writeErr := a.withSandboxLifecycle("bundle", needed, func() error {
+		_, err := writeBundle()
+		return err
+	})
+	if writeErr != nil {
+		return strings.Join(notes, "；"), writeErr
 	}
 
 	var imagePath string
@@ -2488,10 +2497,6 @@ func (a *App) ImportBundle(path string) (result string, err error) {
 		}
 	}
 
-	if restartNeeded {
-		a.resumeSandboxAfterComponentInstall("bundle", true)
-		resumed = true
-	}
 	a.emitComp("bundle", "done", 100, "离线包已导入")
 	return strings.Join(notes, "；"), nil
 }
