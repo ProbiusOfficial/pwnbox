@@ -160,10 +160,14 @@ jobs:
           text = path.read_text(encoding="utf-8")
           marker = '    system "./configure", *args'
           insertion = (
-              '    inreplace "python/scripts/mkvenv.py",\n'
-              '              "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import",\n'
-              '              "        from pip._vendor.distlib import scripts as _distlib_scripts\\n'
-              '        distlib.scripts = _distlib_scripts"\n\n'
+              '    mkvenv = "python/scripts/mkvenv.py"\n'
+              '    mkvenv_text = File.read(mkvenv)\n'
+              '    old_import = "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import"\n'
+              '    new_import = "        from pip._vendor.distlib import scripts as _distlib_scripts\\n        distlib.scripts = _distlib_scripts"\n'
+              '    mkvenv_text = mkvenv_text.sub(old_import, new_import) if mkvenv_text.include?(old_import)\n'
+              '    odie "QEMU mkvenv distlib import marker changed" unless mkvenv_text.include?("distlib.scripts = _distlib_scripts")\n'
+              '    File.write(mkvenv, mkvenv_text)\n'
+              '    args << "--target-list=x86_64-softmmu"\n\n'
           )
           if text.count(marker) != 1:
               raise SystemExit("Homebrew qemu formula configure marker changed; refusing an unreviewed patch")
@@ -178,9 +182,15 @@ jobs:
             git -C "$tap_root" add Formula/qemu.rb
             git -C "$tap_root" commit -qm "pin qemu formula"
             brew tap pwnbox/local "$tap_root"
-            HOMEBREW_NO_ENV_FILTERING=1 \
+            if ! HOMEBREW_NO_ENV_FILTERING=1 \
               PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
-              brew install pwnbox/local/qemu
+              brew install --ignore-dependencies pwnbox/local/qemu; then
+              echo "QEMU build with preinstalled dependencies failed; retrying with Homebrew dependency resolution"
+              brew uninstall --ignore-dependencies pwnbox/local/qemu >/dev/null 2>&1 || true
+              HOMEBREW_NO_ENV_FILTERING=1 \
+                PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}" \
+                brew install pwnbox/local/qemu
+            fi
           fi
           python scripts/stage-qemu.py \
             --platform "darwin-${{ matrix.arch }}" \
