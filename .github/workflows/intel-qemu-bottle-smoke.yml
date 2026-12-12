@@ -51,6 +51,20 @@ jobs:
           git -C "$tap_root" commit -qm "pin Intel qemu bottle formula"
           brew tap pwnbox/intel-bottle "$tap_root"
           brew install --force-bottle --ignore-dependencies pwnbox/intel-bottle/qemu
+          runtime_dependencies=(
+            capstone dtc glib gnutls jpeg-turbo libpng libslirp libssh
+            libusb lzo ncurses nettle pixman snappy vde zstd
+          )
+          missing_dependencies=()
+          for dependency in "${runtime_dependencies[@]}"; do
+            if ! brew list --versions "$dependency" >/dev/null 2>&1; then
+              missing_dependencies+=("$dependency")
+            fi
+          done
+          if (( ${#missing_dependencies[@]} )); then
+            printf 'Installing missing QEMU runtime dependencies: %s\n' "${missing_dependencies[*]}"
+            brew install --force-bottle "${missing_dependencies[@]}"
+          fi
           prefix="$(brew --prefix qemu)"
           "$prefix/bin/qemu-system-x86_64" --version
           "$prefix/bin/qemu-img" --version
