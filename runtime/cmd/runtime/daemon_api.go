@@ -355,28 +355,46 @@ func newDaemonCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := daemonRequest(context.Background(), http.MethodPost, "/v1/shutdown", nil); err == nil {
-				return waitForProcessExit(pid, 15*time.Second)
+			// 先校验 PID 再发 HTTP 请求：端口可能已经被另一个服务复用，
+			// 不能因它碰巧返回 200 就跳过身份校验。
+			if !daemonPIDFileMatches(pid, daemonPIDPath()) {
+				_ = os.Remove(daemonPIDPath())
+				return fmt.Errorf("daemon pid %d is not a pwnbox daemon process (PID reused?), removed stale pid file", pid)
+			}
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+			shutdownAllowed := true
+			if owner, responded := daemonHealthHome(ctx); responded && !sameDaemonHome(owner, gbconfig.BaseDir()) {
+				shutdownAllowed = false
+			}
+			if shutdownAllowed {
+				if _, err := daemonRequest(ctx, http.MethodPost, "/v1/shutdown", nil); err == nil {
+					return waitForProcessExitContext(ctx, pid, 15*time.Second)
+				}
+			}
+			if !daemonPIDFileMatches(pid, daemonPIDPath()) {
+				_ = os.Remove(daemonPIDPath())
+				return fmt.Errorf("daemon pid %d identity changed while stopping", pid)
 			}
 			p, err := os.FindProcess(pid)
 			if err != nil {
 				return err
 			}
-			if !daemonPIDFileMatches(pid, daemonPIDPath()) {
-				_ = os.Remove(daemonPIDPath())
-				return fmt.Errorf("daemon pid %d is not a pwnbox daemon process (PID reused?), removed stale pid file", pid)
-			}
 			if err := p.Signal(syscall.SIGTERM); err != nil {
 				if killErr := p.Kill(); killErr != nil {
 					return fmt.Errorf("stop daemon signal failed: %v; kill failed: %w", err, killErr)
 				}
-				return waitForProcessExit(pid, 5*time.Second)
+				return waitForProcessExitContext(ctx, pid, 5*time.Second)
 			}
-			if err := waitForProcessExit(pid, 5*time.Second); err != nil {
+			if err := waitForProcessExitContext(ctx, pid, 5*time.Second); err != nil {
 				if killErr := p.Kill(); killErr != nil {
 					return fmt.Errorf("%v; kill failed: %w", err, killErr)
 				}
-				return waitForProcessExit(pid, 5*time.Second)
+				return waitForProcessExitContext(ctx, pid, 5*time.Second)
 			}
 			return nil
 		},
@@ -483,15 +501,61 @@ func daemonPing() error {
 	return err
 }
 
-func waitForProcessExit(pid int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if !processRunning(pid) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
+func daemonHealthHome(ctx context.Context) (string, bool) {
+	data, err := daemonRequest(ctx, http.MethodGet, "/v1/health", nil)
+	if err != nil {
+		return "", false
 	}
-	return fmt.Errorf("daemon process %d did not exit within %s", pid, timeout)
+	var health struct {
+		Home   string `json:"home"`
+		Socket string `json:"socket"`
+	}
+	if json.Unmarshal(data, &health) != nil {
+		return "", true
+	}
+	if strings.TrimSpace(health.Home) != "" {
+		return filepath.Clean(health.Home), true
+	}
+	if strings.TrimSpace(health.Socket) != "" {
+		return filepath.Clean(filepath.Dir(filepath.Dir(health.Socket))), true
+	}
+	return "", true
+}
+
+func sameDaemonHome(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func waitForProcessExit(pid int, timeout time.Duration) error {
+	return waitForProcessExitContext(context.Background(), pid, timeout)
+}
+
+func waitForProcessExitContext(ctx context.Context, pid int, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !processRunning(pid) {
+		return nil
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return fmt.Errorf("daemon process %d did not exit within %s", pid, timeout)
+		case <-ticker.C:
+			if !processRunning(pid) {
+				return nil
+			}
+		}
+	}
 }
 
 func stopAllDaemonVMs() {
@@ -525,7 +589,7 @@ func runGameboxDaemon() error {
 		pid, convErr := strconv.Atoi(pidStr)
 		if convErr != nil || pid <= 0 {
 			_ = os.Remove(daemonPIDPath())
-		} else if processRunning(pid) {
+		} else if processRunning(pid) && daemonPIDFileMatches(pid, daemonPIDPath()) {
 			return fmt.Errorf("daemon already running with pid %d", pid)
 		} else {
 			_ = os.Remove(daemonPIDPath())

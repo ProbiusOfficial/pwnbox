@@ -18,6 +18,7 @@ package main
 // 数据目录只在「注册表没有记录」时才让用户指定，且指定后仍要能验证是 pwnbox 的数据目录。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -682,91 +684,348 @@ func cleanStaleHelpers() {
 	}
 }
 
-// stopSandboxProcesses 只结束沙箱侧进程。绝不按名字杀 pwnbox.exe：
-// 卸载程序自己就是 pwnbox.exe，另一实例也可能正在跑（由这里的重试循环兜住）。
-// QEMU 按 VM 状态文件 PID 与命令行归属精确结束，不再全机通杀 qemu-system-x86_64.exe。
-func stopSandboxProcesses() {
-	qemuPIDs := pwnboxQEMUPIDs()
-	cmd := exec.Command("taskkill", "/f", "/t", "/im", runtimeFileName())
-	cmd.SysProcAttr = procAttrs(true)
-	_ = cmd.Run()
-	for _, pid := range qemuPIDs {
-		cmd := exec.Command("taskkill", "/f", "/t", "/pid", strconv.FormatUint(uint64(pid), 10))
-		cmd.SysProcAttr = procAttrs(true)
-		_ = cmd.Run()
+func currentDaemonOwnedAndRunning() bool {
+	return daemonOwnedAndRunningAt(currentDataDir())
+}
+
+func daemonOwnedAndRunningAt(home string) bool {
+	_, ok := daemonPIDForHome(home)
+	return ok
+}
+
+func currentDaemonPID() (int, bool) {
+	return daemonPIDForHome(currentDataDir())
+}
+
+func daemonPIDForHome(home string) (int, bool) {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return 0, false
 	}
-	// 等句柄真的释放，否则 vms\ 下的磁盘镜像还在被占用
-	time.Sleep(700 * time.Millisecond)
+	pidPath := filepath.Join(home, "run", "pwnbox-daemon.pid")
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 || !daemonPIDProcessMatches(pid, pidPath) {
+		return 0, false
+	}
+	return pid, true
+}
+
+func currentDaemonPIDMatches(pid int) bool {
+	home := strings.TrimSpace(currentDataDir())
+	if home == "" || pid <= 0 {
+		return false
+	}
+	return daemonPIDProcessMatches(pid, filepath.Join(home, "run", "pwnbox-daemon.pid"))
+}
+
+func daemonPIDProcessMatches(pid int, pidPath string) bool {
+	image, ok := processImagePathWindows(pid)
+	if !ok || !strings.EqualFold(filepath.Base(image), runtimeFileName()) {
+		return false
+	}
+	start, ok := processStartTimeWindows(pid)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(pidPath)
+	if err != nil {
+		return false
+	}
+	const tolerance = 15 * time.Second
+	return !start.Before(info.ModTime().Add(-tolerance)) && !start.After(info.ModTime().Add(tolerance))
+}
+
+func daemonProcessSnapshotMatches(pid int, image string, started time.Time) bool {
+	if pid <= 0 || image == "" || started.IsZero() {
+		return false
+	}
+	currentImage, ok := processImagePathWindows(pid)
+	if !ok || !samePath(currentImage, image) {
+		return false
+	}
+	currentStart, ok := processStartTimeWindows(pid)
+	return ok && currentStart.Equal(started)
+}
+
+// stopSandboxProcesses 只结束当前 PWNBOX_HOME 所属的 daemon/QEMU。
+// 不再按 runtime 文件名全局 taskkill，也不把任意端口 listener 当成自己的实例。
+func stopSandboxProcesses() error {
+	return stopSandboxProcessesAt(currentDataDir(), daemonAddress())
+}
+
+func stopSandboxProcessesAt(home, addr string) error {
+	qemuPIDs := pwnboxQEMUPIDsForHome(home)
+	daemonPID, daemonOwned := daemonPIDForHome(home)
+	var daemonImage string
+	var daemonStarted time.Time
+	if daemonOwned {
+		daemonImage, _ = processImagePathWindows(daemonPID)
+		daemonStarted, _ = processStartTimeWindows(daemonPID)
+	}
+	var firstErr error
+	if err := stopDaemonUsingRuntime(home, addr); err != nil {
+		firstErr = err
+	}
+	for _, pid := range qemuPIDs {
+		if !isOwnedQEMUProcessForHome(pid, nil, "", home) {
+			continue
+		}
+		if err := killWindowsPID(int(pid)); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if daemonOwned && daemonProcessSnapshotMatches(daemonPID, daemonImage, daemonStarted) {
+		if err := killWindowsPID(daemonPID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, pid := range pwnboxQEMUPIDsForHome(home) {
+		if err := killWindowsPID(int(pid)); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !sandboxProcessesRunningAt(home) {
+			return firstErr
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if firstErr != nil {
+		return fmt.Errorf("PWNBOX_HOME %s 的 daemon 或 QEMU 仍未退出：%w", home, firstErr)
+	}
+	return fmt.Errorf("PWNBOX_HOME %s 的 daemon 或 QEMU 仍未退出", home)
+}
+
+// stopDaemonUsingRuntime 复用 runtime daemon stop 的 PID 复用校验；命令有上下文超时。
+func stopDaemonUsingRuntime(home, addr string) error {
+	rt, err := runtimePath()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, rt, "daemon", "stop")
+	cmd.Env = runtimeEnvFor(map[string]string{"PWNBOX_HOME": home, "PWNBOX_ADDR": addr})
+	cmd.SysProcAttr = procAttrs(true)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("daemon stop 超时：%w", ctx.Err())
+	}
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if strings.Contains(strings.ToLower(msg), "daemon not running") {
+			return nil
+		}
+		if msg != "" {
+			return fmt.Errorf("daemon stop: %w: %s", err, msg)
+		}
+		return fmt.Errorf("daemon stop: %w", err)
+	}
+	return nil
 }
 
 func pwnboxQEMUPIDs() []uint32 {
+	return pwnboxQEMUPIDsForHome(currentDataDir())
+}
+
+func pwnboxQEMUPIDsForHome(home string) []uint32 {
 	seen := map[uint32]bool{}
-	add := func(pid uint32) {
-		if pid == 0 || pid == uint32(os.Getpid()) || seen[pid] {
-			return
-		}
-		// 状态文件里的 PID 可能已被系统复用，杀之前必须核实镜像名仍是 qemu-system-*。
-		if isQEMUProcess(pid) {
+	for _, pid := range pwnboxStateQEMUPIDsForHome(home) {
+		seen[pid] = true
+	}
+	for _, pid := range qemuPIDsByCommandLineForHome(home) {
+		if isOwnedQEMUProcessForHome(pid, nil, "", home) {
 			seen[pid] = true
 		}
 	}
-
-	if dataDir := currentDataDir(); dataDir != "" {
-		matches, _ := filepath.Glob(filepath.Join(dataDir, "vms", "*.json"))
-		for _, m := range matches {
-			raw, err := os.ReadFile(m)
-			if err != nil {
-				continue
-			}
-			var st struct {
-				PID int64 `json:"pid"`
-			}
-			if json.Unmarshal(raw, &st) == nil && st.PID > 0 && st.PID <= math.MaxUint32 {
-				add(uint32(st.PID))
-			}
-		}
-	}
-	for _, pid := range qemuPIDsByCommandLine() {
-		add(pid)
-	}
-
 	out := make([]uint32, 0, len(seen))
 	for pid := range seen {
 		out = append(out, pid)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+type windowsVMState struct {
+	PID        int       `json:"pid"`
+	QEMUBinary string    `json:"qemu_binary"`
+	DiskPath   string    `json:"disk_path"`
+	StartedAt  time.Time `json:"started_at"`
+}
+
+// pwnboxStateQEMUPIDs 只读当前 home 的 vms/*.json，并对 PID 做 QEMU 身份、
+// 启动时间及状态路径校验，防止 PID 复用后误杀其它实例。
+func pwnboxStateQEMUPIDs() []uint32 {
+	return pwnboxStateQEMUPIDsForHome(currentDataDir())
+}
+
+func pwnboxStateQEMUPIDsForHome(home string) []uint32 {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return nil
+	}
+	matches, _ := filepath.Glob(filepath.Join(home, "vms", "*.json"))
+	var out []uint32
+	seen := map[uint32]bool{}
+	for _, statePath := range matches {
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			continue
+		}
+		var state windowsVMState
+		if json.Unmarshal(raw, &state) != nil || state.PID <= 0 || state.PID > math.MaxUint32 {
+			continue
+		}
+		pid := uint32(state.PID)
+		if seen[pid] || !isOwnedQEMUProcessForHome(pid, &state, statePath, home) {
+			continue
+		}
+		seen[pid] = true
+		out = append(out, pid)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
 
 func isQEMUProcess(pid uint32) bool {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(h)
-	buf := make([]uint16, windows.MAX_PATH)
-	size := uint32(len(buf))
-	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
-		return false
-	}
-	name := strings.ToLower(filepath.Base(windows.UTF16ToString(buf[:size])))
-	return strings.HasPrefix(name, "qemu-system-")
+	image, ok := processImagePathWindows(int(pid))
+	return ok && strings.HasPrefix(strings.ToLower(filepath.Base(image)), "qemu-system-")
 }
 
-// qemuPIDsByCommandLine 兜底抓取「状态文件已丢但进程还在」的孤儿 QEMU：
-// 只认命令行带 pwnbox 数据目录或 gamebox 特征的 qemu-system-* 进程。
-func qemuPIDsByCommandLine() []uint32 {
-	home := strings.TrimSpace(currentDataDir())
-	cond := `$_.CommandLine -match 'opt/gamebox/agent_token' -or $_.CommandLine -match 'gamebox\.host_registry_port'`
-	if home != "" {
-		cond += ` -or $_.CommandLine.IndexOf($env:PWNBOX_QEMU_HOME, [System.StringComparison]::OrdinalIgnoreCase) -ge 0`
+func isOwnedQEMUProcess(pid uint32, state *windowsVMState, statePath string) bool {
+	return isOwnedQEMUProcessForHome(pid, state, statePath, currentDataDir())
+}
+
+func isOwnedQEMUProcessForHome(pid uint32, state *windowsVMState, statePath, home string) bool {
+	if !isQEMUProcess(pid) {
+		return false
 	}
+	image, _ := processImagePathWindows(int(pid))
+	if state != nil {
+		if strings.TrimSpace(state.QEMUBinary) != "" && !samePath(image, state.QEMUBinary) {
+			return false
+		}
+		start, ok := processStartTimeWindows(int(pid))
+		if !ok {
+			return false
+		}
+		if !state.StartedAt.IsZero() && start.Before(state.StartedAt.Add(-15*time.Second)) {
+			return false
+		}
+		if info, err := os.Stat(statePath); err == nil && start.After(info.ModTime().Add(15*time.Second)) {
+			return false
+		}
+	}
+	cmdline, ok := qemuCommandLine(int(pid))
+	if !ok || !commandLineContainsPath(cmdline, home) {
+		return false
+	}
+	if state != nil && strings.TrimSpace(state.DiskPath) != "" &&
+		!commandLineContainsPath(cmdline, state.DiskPath) && !commandLineContainsPath(cmdline, home) {
+		return false
+	}
+	return true
+}
+
+func commandLineContainsPath(commandLine, value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	commandLine = strings.ToLower(strings.ReplaceAll(commandLine, "/", "\\"))
+	value = strings.ToLower(strings.ReplaceAll(filepath.Clean(value), "/", "\\"))
+	for start := 0; start < len(commandLine); {
+		idx := strings.Index(commandLine[start:], value)
+		if idx < 0 {
+			return false
+		}
+		idx += start
+		end := idx + len(value)
+		if end == len(commandLine) || strings.ContainsRune("\\/ ,\"'", rune(commandLine[end])) {
+			return true
+		}
+		start = idx + 1
+	}
+	return false
+}
+
+func qemuCommandLine(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	script := fmt.Sprintf(`(Get-CimInstance Win32_Process -Filter "ProcessId = %d").CommandLine`, pid)
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.SysProcAttr = procAttrs(true)
+	out, err := cmd.Output()
+	if err != nil || ctx.Err() != nil {
+		return "", false
+	}
+	line := strings.TrimSpace(string(out))
+	return line, line != ""
+}
+
+func processImagePathWindows(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err != nil || code != 259 {
+		return "", false
+	}
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return "", false
+	}
+	return windows.UTF16ToString(buf[:size]), true
+}
+
+func processStartTimeWindows(pid int) (time.Time, bool) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer windows.CloseHandle(h)
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, creation.Nanoseconds()), true
+}
+
+// qemuPIDsByCommandLine 只兜底寻找命令行明确包含当前 PWNBOX_HOME 的 QEMU；
+// 不再使用所有实例共有的 gamebox/agent 特征。
+func qemuPIDsByCommandLine() []uint32 {
+	return qemuPIDsByCommandLineForHome(currentDataDir())
+}
+
+func qemuPIDsByCommandLineForHome(home string) []uint32 {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	script := `Get-CimInstance Win32_Process -Filter "Name LIKE 'qemu-system-%'" | ` +
-		`Where-Object { $_.CommandLine -and (` + cond + `) } | ForEach-Object { $_.ProcessId }`
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+		`Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($env:PWNBOX_QEMU_HOME, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ` +
+		`ForEach-Object { $_.ProcessId }`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.Env = append(os.Environ(), "PWNBOX_QEMU_HOME="+home)
 	cmd.SysProcAttr = procAttrs(true)
 	out, err := cmd.Output()
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		return nil
 	}
 	var pids []uint32
@@ -776,6 +1035,29 @@ func qemuPIDsByCommandLine() []uint32 {
 		}
 	}
 	return pids
+}
+
+func killWindowsPID(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	if _, ok := processImagePathWindows(pid); !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "taskkill", "/f", "/t", "/pid", strconv.Itoa(pid))
+	cmd.SysProcAttr = procAttrs(true)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return fmt.Errorf("taskkill pid %d 超时：%w", pid, ctx.Err())
+	}
+	if err != nil {
+		if _, alive := processImagePathWindows(pid); alive {
+			return fmt.Errorf("taskkill pid %d: %w: %s", pid, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
 }
 
 func dirNotExist(path string) bool {

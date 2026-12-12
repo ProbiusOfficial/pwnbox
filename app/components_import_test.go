@@ -495,12 +495,22 @@ func TestImportComponentMissingFile(t *testing.T) {
 			Files: []ManifestFile{{Path: qemuPath, Size: 3, Sha256: sumOf([]byte("abc"))}},
 		}},
 	}
-	setupImportEnv(t, manifest)
+	_, dataRoot := setupImportEnv(t, manifest)
+	oldPath := safeJoin(dataRoot, qemuPath)
+	if err := os.MkdirAll(filepath.Dir(oldPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldPath, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	zipPath := zipWith(t, map[string][]byte{"qemu/readme.txt": []byte("x")})
 
 	_, err := (&App{}).ImportComponent("qemu", zipPath)
 	if err == nil || !strings.Contains(err.Error(), "缺少") {
 		t.Fatalf("缺文件应当报错，实际：%v", err)
+	}
+	if got, readErr := os.ReadFile(oldPath); readErr != nil || string(got) != "old" {
+		t.Fatalf("校验失败不应留下半套新文件，旧文件=%q err=%v", got, readErr)
 	}
 }
 

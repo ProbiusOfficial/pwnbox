@@ -353,6 +353,105 @@ func TestBundledQEMUSearchDirsForUsesOnlyBundledLayers(t *testing.T) {
 	}
 }
 
+func writeCompleteBundledQEMU(t *testing.T, root string) bundledQEMUFiles {
+	t.Helper()
+	binDir := filepath.Join(root, "qemu", "bin")
+	biosDir := filepath.Join(root, "qemu", "share", "qemu")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(biosDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	system := filepath.Join(binDir, qemuBinaryNameFor(goruntime.GOOS, desktopVMArch))
+	image := filepath.Join(binDir, qemuImageBinaryNameFor(goruntime.GOOS))
+	if err := os.WriteFile(system, []byte("new-qemu"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(image, []byte("new-img"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(biosDir, "bios-256k.bin"), []byte("bios"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return bundledQEMUFiles{System: system, Image: image, BIOSDir: biosDir}
+}
+
+func TestRuntimeBundledQEMUPrefersCanonicalDataRoot(t *testing.T) {
+	dataRoot := t.TempDir()
+	legacyRoot := t.TempDir()
+	want := writeCompleteBundledQEMU(t, dataRoot)
+	_ = writeCompleteBundledQEMU(t, legacyRoot)
+	exe := filepath.Join(legacyRoot, appExeName())
+	got, ok := runtimeBundledQEMUFiles(dataRoot, exe)
+	if !ok {
+		t.Fatal("canonical data/qemu 应被识别为完整 QEMU")
+	}
+	if got.System != want.System || got.Image != want.Image || got.BIOSDir != want.BIOSDir {
+		t.Fatalf("runtime QEMU = %+v, want canonical data files %+v", got, want)
+	}
+	if canonicalQEMURoot(dataRoot) != filepath.Join(dataRoot, "qemu") {
+		t.Fatalf("canonical QEMU 根目录推导错误: %s", canonicalQEMURoot(dataRoot))
+	}
+	if got := fullInstallerQEMUDestination(dataRoot, false, ""); got != canonicalQEMURoot(dataRoot) {
+		t.Fatalf("full installer QEMU 目的地 = %s, want data canonical root", got)
+	}
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	t.Setenv("PWNBOX_QEMU_BIOS", "")
+	env := buildRuntimeEnvFor(dataRoot, defaultDaemonAddr, appSettings{}, exe, nil)
+	values := map[string]string{}
+	for _, item := range env {
+		if key, value, ok := strings.Cut(item, "="); ok {
+			values[key] = value
+		}
+	}
+	if got := values["PWNBOX_QEMU_DIR"]; got != filepath.Dir(want.System) {
+		t.Fatalf("runtime PWNBOX_QEMU_DIR = %s, want upgraded data dir %s", got, filepath.Dir(want.System))
+	}
+	if got := values["PWNBOX_QEMU_BIOS"]; got != want.BIOSDir {
+		t.Fatalf("runtime PWNBOX_QEMU_BIOS = %s, want %s", got, want.BIOSDir)
+	}
+	if err := os.Remove(want.Image); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(want.BIOSDir, "bios-256k.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if gotDir, _, ok := runtimeQEMUEnv(dataRoot, exe); !ok || gotDir != filepath.Dir(want.System) {
+		t.Fatalf("partial canonical QEMU 应优先于旧目录: dir=%s ok=%v", gotDir, ok)
+	}
+	if err := os.RemoveAll(filepath.Join(dataRoot, "qemu")); err != nil {
+		t.Fatal(err)
+	}
+	legacy, ok := runtimeBundledQEMUFiles(dataRoot, exe)
+	if !ok || legacy.System != filepath.Join(legacyRoot, "qemu", "bin", qemuBinaryNameFor(goruntime.GOOS, desktopVMArch)) {
+		t.Fatalf("旧 install/qemu 回退 = %+v, ok=%v", legacy, ok)
+	}
+}
+
+func TestDaemonHealthyAtHomeRequiresMatchingHome(t *testing.T) {
+	home := t.TempDir()
+	other := t.TempDir()
+	var reported atomic.Value
+	reported.Store(other)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"home": reported.Load().(string)})
+	}))
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "http://")
+	if daemonHealthyAtHome(addr, "token", home) {
+		t.Fatal("其它 PWNBOX_HOME 的 health 不应被复用")
+	}
+	reported.Store(home)
+	if !daemonHealthyAtHome(addr, "token", home) {
+		t.Fatal("匹配 PWNBOX_HOME 的 health 应复用")
+	}
+}
+
 func TestBundledQEMURequiresSystemImageAndX86BIOS(t *testing.T) {
 	goos := goruntime.GOOS
 	root := t.TempDir()

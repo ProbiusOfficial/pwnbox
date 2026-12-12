@@ -69,6 +69,8 @@ func (a *App) AdvancedSettings() AdvancedSettingsView {
 
 // SaveAdvancedSettings 校验并保存；改了 daemon 地址就顺带把 daemon 切过去。
 func (a *App) SaveAdvancedSettings(in AdvancedSettingsView) error {
+	sandboxLifecycleMu.Lock()
+	defer sandboxLifecycleMu.Unlock()
 	next := loadSettings()
 	prev := next
 
@@ -105,17 +107,19 @@ func (a *App) SaveAdvancedSettings(in AdvancedSettingsView) error {
 		return nil
 	}
 	oldAddr := effectiveDaemonAddrWith(prev)
-	if token, err := readAdminToken(); err == nil && token != "" {
-		shutdownDaemonAt(oldAddr, token)
+	if _, err := os.Stat(filepath.Join(currentDataDir(), "run", "admin.token")); err == nil {
+		if err := stopDaemonUsingRuntime(currentDataDir(), oldAddr); err != nil {
+			logAppError("切换 daemon 地址前停止旧 daemon 失败：" + err.Error())
+		}
 		for i := 0; i < 20 && daemonAddrInUseAt(oldAddr); i++ {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
 	a.resetDaemonCache()
-	if err := a.ensureDaemon(); err != nil {
+	if err := a.ensureDaemonLocked(); err != nil {
 		_ = saveSettings(prev)
 		a.resetDaemonCache()
-		_ = a.ensureDaemon()
+		_ = a.ensureDaemonLocked()
 		return fmt.Errorf("新地址 %s 启动失败，已回滚到原来的设置：%w", daemonAddress(), err)
 	}
 	return nil
