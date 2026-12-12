@@ -144,17 +144,12 @@ jobs:
             --lock scripts/qemu-components.lock.json \
             --platform "$platform" \
             --output "out/platform-meta/qemu-lock-$platform.json"
-          python - "out/platform-meta/qemu-lock-$platform.json" <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import sys
-
-          lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-              output.write(f"QEMU_COMPONENT_TAG={lock['releaseTag']}\n")
-              output.write(f"QEMU_COMPONENT_ASSET={lock['archive']['asset']}\n")
-          PY
+          QEMU_COMPONENT_TAG="$(python -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["releaseTag"])' \
+            "out/platform-meta/qemu-lock-$platform.json")"
+          QEMU_COMPONENT_ASSET="$(python -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["archive"]["asset"])' \
+            "out/platform-meta/qemu-lock-$platform.json")"
           gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
             --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
           python scripts/qemu-component.py verify-archive \
@@ -338,17 +333,12 @@ jobs:
             --lock scripts/qemu-components.lock.json \
             --platform "$platform" \
             --output "out/platform-meta/qemu-lock-$platform.json"
-          python - "out/platform-meta/qemu-lock-$platform.json" <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import sys
-
-          lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-              output.write(f"QEMU_COMPONENT_TAG={lock['releaseTag']}\n")
-              output.write(f"QEMU_COMPONENT_ASSET={lock['archive']['asset']}\n")
-          PY
+          QEMU_COMPONENT_TAG="$(python -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["releaseTag"])' \
+            "out/platform-meta/qemu-lock-$platform.json")"
+          QEMU_COMPONENT_ASSET="$(python -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["archive"]["asset"])' \
+            "out/platform-meta/qemu-lock-$platform.json")"
           gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
             --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
           python scripts/qemu-component.py verify-archive \
