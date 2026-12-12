@@ -14,10 +14,10 @@ import (
 	"sync"
 	"time"
 
-	gbconfig "pwnbox/runtime/pkg/config"
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
 	"golang.org/x/term"
+	gbconfig "pwnbox/runtime/pkg/config"
 )
 
 // cacheDir 返回下载缓存目录
@@ -153,8 +153,11 @@ func downloadFile(url, dest string, p *mpb.Progress, label string) error {
 				mpb.AppendDecorators(decor.CountersKibiByte(" % .2f")),
 			)
 		}
-		pr := bar.ProxyReader(resp.Body)
-		defer func() { _ = pr.Close() }()
+		pr, err := bar.ProxyReader(resp.Body)
+		if err != nil {
+			bar.Abort(false)
+			return err
+		}
 		_, err = io.Copy(f, pr)
 		if err != nil {
 			bar.Abort(false)

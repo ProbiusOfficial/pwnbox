@@ -5,13 +5,39 @@ import (
 	"os/exec"
 	"testing"
 
-	agentv1 "pwnbox/runtime/api/agent/v1"
+	apievents "github.com/containerd/containerd/api/events"
 	"github.com/containerd/containerd/oci"
+	"github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+
+	agentv1 "pwnbox/runtime/api/agent/v1"
 )
 
 // mockExecCommand 用于测试的命令执行 helper
 // 在真实环境中 ctr 不可用，所以我们测试参数构建和错误处理逻辑
+
+func TestTaskExitTypeurlRoundTrip(t *testing.T) {
+	want := &apievents.TaskExit{
+		ContainerID: "container-id",
+		ID:          "container-id",
+		ExitStatus:  17,
+	}
+	encoded, err := typeurl.MarshalAny(want)
+	if err != nil {
+		t.Fatalf("marshal TaskExit: %v", err)
+	}
+	decoded, err := typeurl.UnmarshalAny(encoded)
+	if err != nil {
+		t.Fatalf("unmarshal TaskExit: %v", err)
+	}
+	got, ok := decoded.(*apievents.TaskExit)
+	if !ok {
+		t.Fatalf("decoded type = %T, want *events.TaskExit", decoded)
+	}
+	if got.GetContainerID() != want.GetContainerID() || got.GetID() != want.GetID() || got.GetExitStatus() != want.GetExitStatus() {
+		t.Fatalf("decoded TaskExit = %+v, want %+v", got, want)
+	}
+}
 
 func TestNewContainerdBackend(t *testing.T) {
 	b := NewContainerdBackend("")
