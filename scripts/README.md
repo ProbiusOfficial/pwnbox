@@ -20,7 +20,8 @@ out/state       缓存、metadata 与中间件（artifacts.json、payload-*.zip 
 | `requirements-release-windows.lock` | Windows Release 的 `bsdiff4` wheel 版本与 SHA256 锁。 |
 | `test_artifact_utils.py` | 产物缓存、路径、确定性、去重、schema 4 与 vendor 钉住测试。 |
 | `build.py` | 构建入口：`runtime` / `app` / `release` / `bundle` / `publish` / `migrate` / `status` / `clean`。 |
-| `components.json` | 组件版本表（runtime / qemu / kernel / image）；组件内容变化时升版本。 |
+| `components.json` | Windows 组件版本表（runtime / qemu / kernel / image）；组件内容变化时升版本。 |
+| `qemu-components.lock.json` | 独立原生 QEMU 组件总锁，按平台固定组件版本、Release tag、资产/metadata SHA 与内容指纹。 |
 | `make-release.py` | 生成 Windows 组件包、schema 4 清单与 bsdiff，并同步 `out/release`；内容未变时复用组件包。 |
 | `make-installer.py` | 按 Windows channel 的精确 manifest 文件集生成单文件 full `.exe`；payload 含 app、runtime、QEMU、kernel/initramfs 与 OCI image。 |
 | `make-package.py` | 把 `out/stage` 打成学员分发包 `out/bundle/pwnbox-sandbox-win64.zip`（仅本地/离线用）。 |

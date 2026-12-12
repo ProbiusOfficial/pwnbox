@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Pack, verify, extract, and cross-check native QEMU components."""
+"""Pack, verify, extract, and manage native QEMU component locks."""
 
 import argparse
 import contextlib
@@ -62,6 +62,7 @@ METADATA_KEYS = {
 }
 FILE_RECORD_KEYS = {"path", "size", "sha256"}
 FRAGMENT_KEYS = {"schema", "platform", "components"}
+TOTAL_LOCK_KEYS = {"schema", "component", "platforms"}
 
 
 class QEMUComponentError(RuntimeError):
@@ -280,6 +281,45 @@ def load_lock(path):
     return validate_lock(value)
 
 
+def validate_total_lock(value):
+    _require_exact_keys(value, TOTAL_LOCK_KEYS, "total lock")
+    if (not isinstance(value.get("schema"), int) or
+            isinstance(value.get("schema"), bool) or
+            value.get("schema") != 1):
+        raise QEMUComponentError("total lock schema 必须为 1")
+    if value.get("component") != "qemu":
+        raise QEMUComponentError("total lock component 必须为 qemu")
+    platforms = value.get("platforms")
+    if not isinstance(platforms, dict):
+        raise QEMUComponentError("total lock platforms 必须是对象")
+    if set(platforms) != set(SUPPORTED_PLATFORMS):
+        raise QEMUComponentError(
+            "total lock platforms 必须恰为 " +
+            "/".join(SUPPORTED_PLATFORMS)
+        )
+
+    canonical_platforms = {}
+    for platform in SUPPORTED_PLATFORMS:
+        entry = validate_lock(platforms[platform])
+        if entry.get("platform") != platform:
+            raise QEMUComponentError(
+                f"total lock platform key/value 不符: "
+                f"{platform} != {entry.get('platform')!r}"
+            )
+        canonical_platforms[platform] = entry
+    return {
+        "schema": 1,
+        "component": "qemu",
+        "platforms": canonical_platforms,
+    }
+
+
+def load_total_lock(path):
+    _reject_parent_components(path, "total lock")
+    _data, value = _read_json(path, "total lock")
+    return validate_total_lock(value)
+
+
 def _normalize_relative(value, label):
     if not isinstance(value, str):
         raise QEMUComponentError(f"{label} 必须是字符串")
@@ -442,6 +482,70 @@ def _prepare_file_target(raw, label, suffix=None):
     if target.exists() and not target.is_file():
         raise QEMUComponentError(f"{label} 不是 regular file: {target}")
     return target
+
+
+def _same_existing_file(left, right):
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.abspath(os.fspath(left)) == os.path.abspath(os.fspath(right))
+
+
+def assemble_lock(entry_paths, output):
+    if not isinstance(entry_paths, (list, tuple)) or len(entry_paths) != 3:
+        raise QEMUComponentError("assemble-lock 必须恰含三个 --entry")
+
+    entries = {}
+    source_paths = []
+    source_identities = {}
+    for raw_path in entry_paths:
+        _reject_parent_components(raw_path, "--entry")
+        supplied = Path(os.path.abspath(os.fspath(raw_path)))
+        entry = load_lock(supplied)
+        try:
+            resolved = supplied.resolve(strict=True)
+            info = resolved.stat()
+        except OSError as exc:
+            raise QEMUComponentError(f"--entry 无法解析: {supplied}") from exc
+        identity = (info.st_dev, info.st_ino)
+        if resolved in source_paths or identity in source_identities:
+            raise QEMUComponentError(f"--entry 重复: {supplied}")
+        platform = entry["platform"]
+        if platform in entries:
+            raise QEMUComponentError(f"--entry platform 重复: {platform}")
+        source_paths.append(resolved)
+        source_identities[identity] = platform
+        entries[platform] = entry
+
+    if set(entries) != set(SUPPORTED_PLATFORMS):
+        raise QEMUComponentError(
+            "assemble-lock platforms 必须恰为 " +
+            "/".join(SUPPORTED_PLATFORMS)
+        )
+    total = validate_total_lock({
+        "schema": 1,
+        "component": "qemu",
+        "platforms": entries,
+    })
+    target = _prepare_file_target(output, "--output", suffix=".json")
+    if any(_same_existing_file(target, source) for source in source_paths):
+        raise QEMUComponentError("--output 不能与 --entry 是同一文件")
+    au.atomic_write_json(target, total, mode=0o644)
+    return total
+
+
+def select_lock(lock_path, platform, output):
+    if platform not in SUPPORTED_PLATFORMS:
+        raise QEMUComponentError(f"不支持的 platform: {platform!r}")
+    _reject_parent_components(lock_path, "--lock")
+    source = Path(os.path.abspath(os.fspath(lock_path)))
+    total = load_total_lock(source)
+    target = _prepare_file_target(output, "--output", suffix=".json")
+    if _same_existing_file(target, source):
+        raise QEMUComponentError("--output 不能与 --lock 是同一文件")
+    entry = total["platforms"][platform]
+    au.atomic_write_json(target, entry, mode=0o644)
+    return entry
 
 
 def _prepare_payload_root(raw):
@@ -1044,7 +1148,7 @@ def _add_lock_argument(parser):
 
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
-        description="打包并严格验证原生 QEMU component ZIP"
+        description="打包、验证并管理原生 QEMU component lock"
     )
     commands = parser.add_subparsers(dest="action", required=True)
 
@@ -1074,6 +1178,20 @@ def parse_arguments(argv=None):
     _add_lock_argument(fragment)
     fragment.add_argument("--metadata", required=True)
     fragment.add_argument("--fragment", required=True)
+
+    assemble = commands.add_parser("assemble-lock", help="组装三平台 QEMU 总锁")
+    assemble.add_argument(
+        "--entry", action="append", required=True, dest="entries",
+        help="单平台 lock entry；必须恰提供三次",
+    )
+    assemble.add_argument("--output", required=True, help="QEMU 总锁 JSON")
+
+    select = commands.add_parser("select-lock", help="从 QEMU 总锁选择平台 entry")
+    select.add_argument("--lock", required=True, help="QEMU 总锁 JSON")
+    select.add_argument(
+        "--platform", required=True, choices=SUPPORTED_PLATFORMS
+    )
+    select.add_argument("--output", required=True, help="单平台 lock entry JSON")
     return parser, parser.parse_args(argv)
 
 
@@ -1106,13 +1224,22 @@ def main(argv=None):
         elif args.action == "extract":
             output = extract_archive(args.archive, args.lock_entry, args.output)
             print(f"extracted {args.archive}: output={output}")
-        else:
+        elif args.action == "verify-fragment":
             qemu = verify_fragment(
                 args.lock_entry, args.metadata, args.fragment
             )
+            print(f"verified fragment: qemu_files={len(qemu['files'])}")
+        elif args.action == "assemble-lock":
+            total = assemble_lock(args.entries, args.output)
             print(
-                f"verified fragment: platform={args.platform if hasattr(args, 'platform') else qemu.get('platform', 'matched')}, "
-                f"qemu_files={len(qemu['files'])}"
+                f"{args.output}: component={total['component']}, "
+                f"platforms={','.join(total['platforms'])}"
+            )
+        else:
+            entry = select_lock(args.lock, args.platform, args.output)
+            print(
+                f"{args.output}: platform={entry['platform']}, "
+                f"version={entry['componentVersion']}"
             )
     except (QEMUComponentError, OSError, ValueError, TypeError,
             zipfile.BadZipFile, zipfile.LargeZipFile) as exc:

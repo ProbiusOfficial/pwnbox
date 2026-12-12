@@ -152,6 +152,42 @@ class QEMUComponentTests(unittest.TestCase):
         with Path(path).open(encoding="utf-8") as stream:
             return json.load(stream)
 
+    def _lock_entry(self, platform):
+        index = qemu_component.SUPPORTED_PLATFORMS.index(platform) + 1
+        qemu_version = self.qemu_version
+        component_version = f"{qemu_version}-r{index}"
+        return {
+            "platform": platform,
+            "componentVersion": component_version,
+            "qemuVersion": qemu_version,
+            "releaseTag": qemu_component.expected_release_tag(
+                component_version, platform
+            ),
+            "sourceCommit": self.source_commit,
+            "runner": f"runner-{index}",
+            "archive": {
+                "asset": qemu_component.expected_asset(
+                    component_version, platform
+                ),
+                "size": 1000 + index,
+                "sha256": str(index) * 64,
+            },
+            "metadata": {
+                "size": 100 + index,
+                "sha256": str(index + 3) * 64,
+            },
+            "contentSha256": str(index + 6) * 64,
+        }
+
+    def _write_lock_entries(self, root):
+        result = {}
+        for platform in qemu_component.SUPPORTED_PLATFORMS:
+            entry = self._lock_entry(platform)
+            result[platform] = self._write_json(
+                Path(root) / f"{platform}.json", entry
+            )
+        return result
+
     def _refresh_archive_lock(self, lock_path, archive):
         lock = self._load_lock(lock_path)
         lock["archive"]["size"] = Path(archive).stat().st_size
@@ -453,6 +489,185 @@ class QEMUComponentTests(unittest.TestCase):
                     wrong_output,
                     root / "wrong-lock.json",
                 )
+
+    def test_assemble_and_select_lock_round_trip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entries = self._write_lock_entries(root / "entries")
+            total_path = root / "scripts" / "qemu-components.lock.json"
+            arguments = ["assemble-lock"]
+            for platform in reversed(qemu_component.SUPPORTED_PLATFORMS):
+                arguments.extend(["--entry", os.fspath(entries[platform])])
+            arguments.extend(["--output", os.fspath(total_path)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                qemu_component.main(arguments)
+
+            total = self._load_lock(total_path)
+            self.assertEqual(set(total), qemu_component.TOTAL_LOCK_KEYS)
+            self.assertEqual(total["schema"], 1)
+            self.assertEqual(total["component"], "qemu")
+            self.assertEqual(
+                list(total["platforms"]),
+                list(qemu_component.SUPPORTED_PLATFORMS),
+            )
+            self.assertEqual(qemu_component.validate_total_lock(total), total)
+            self.assertEqual(stat.S_IMODE(total_path.stat().st_mode), 0o644)
+
+            for platform in qemu_component.SUPPORTED_PLATFORMS:
+                with self.subTest(platform=platform):
+                    selected = root / "selected" / f"{platform}.json"
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        qemu_component.main([
+                            "select-lock",
+                            "--lock", os.fspath(total_path),
+                            "--platform", platform,
+                            "--output", os.fspath(selected),
+                        ])
+                    self.assertEqual(
+                        self._load_lock(selected),
+                        self._load_lock(entries[platform]),
+                    )
+                    self.assertEqual(
+                        qemu_component.validate_lock(self._load_lock(selected)),
+                        self._load_lock(entries[platform]),
+                    )
+                    self.assertEqual(stat.S_IMODE(selected.stat().st_mode), 0o644)
+
+    def test_total_lock_rejects_platform_shape_and_key_value_mismatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entry_paths = self._write_lock_entries(root / "entries")
+            valid = {
+                "schema": 1,
+                "component": "qemu",
+                "platforms": {
+                    platform: self._load_lock(entry_paths[platform])
+                    for platform in qemu_component.SUPPORTED_PLATFORMS
+                },
+            }
+
+            missing = self._clone(valid)
+            missing["platforms"].pop("linux-amd64")
+            extra = self._clone(valid)
+            extra["platforms"]["windows-amd64"] = self._clone(
+                extra["platforms"]["darwin-amd64"]
+            )
+            mismatch = self._clone(valid)
+            mismatch["platforms"]["darwin-amd64"] = self._clone(
+                mismatch["platforms"]["darwin-arm64"]
+            )
+            top_extra = self._clone(valid)
+            top_extra["extra"] = True
+
+            cases = {
+                "missing platform": (missing, "platforms"),
+                "extra platform": (extra, "platforms"),
+                "key/value mismatch": (mismatch, "key/value"),
+                "top extra": (top_extra, "字段不符"),
+            }
+            for label, (document, pattern) in cases.items():
+                with self.subTest(case=label):
+                    with self.assertRaisesRegex(
+                            qemu_component.QEMUComponentError, pattern):
+                        qemu_component.validate_total_lock(document)
+
+            invalid_path = self._write_json(root / "invalid.json", top_extra)
+            selected = self._write_file(
+                root / "selected.json", b"original", 0o644
+            )
+            with self.assertRaises(qemu_component.QEMUComponentError):
+                qemu_component.select_lock(
+                    invalid_path, "darwin-amd64", selected
+                )
+            self.assertEqual(selected.read_bytes(), b"original")
+
+    def test_assemble_lock_rejects_duplicate_entries_and_path_alias(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entries = self._write_lock_entries(root / "entries")
+            output = self._write_file(root / "total.json", b"original", 0o644)
+            ordered = [entries[platform] for platform in qemu_component.SUPPORTED_PLATFORMS]
+
+            duplicate_path = [ordered[0], ordered[0], ordered[1]]
+            with self.assertRaisesRegex(
+                    qemu_component.QEMUComponentError, "重复"):
+                qemu_component.assemble_lock(duplicate_path, output)
+            self.assertEqual(output.read_bytes(), b"original")
+
+            duplicate_platform_path = self._write_json(
+                root / "duplicate-platform.json",
+                self._load_lock(ordered[0]),
+            )
+            duplicate_platform = [
+                ordered[0], duplicate_platform_path, ordered[1]
+            ]
+            with self.assertRaisesRegex(
+                    qemu_component.QEMUComponentError, "platform 重复"):
+                qemu_component.assemble_lock(duplicate_platform, output)
+            self.assertEqual(output.read_bytes(), b"original")
+
+            for paths in (ordered[:2], ordered + [ordered[0]]):
+                with self.subTest(count=len(paths)):
+                    with self.assertRaisesRegex(
+                            qemu_component.QEMUComponentError, "恰含三个"):
+                        qemu_component.assemble_lock(paths, output)
+
+            original_entry = ordered[0].read_bytes()
+            with self.assertRaisesRegex(
+                    qemu_component.QEMUComponentError, "同一文件"):
+                qemu_component.assemble_lock(ordered, ordered[0])
+            self.assertEqual(ordered[0].read_bytes(), original_entry)
+
+            valid_total = root / "valid-total.json"
+            qemu_component.assemble_lock(ordered, valid_total)
+            with self.assertRaisesRegex(
+                    qemu_component.QEMUComponentError, "同一文件"):
+                qemu_component.select_lock(valid_total, "darwin-amd64", valid_total)
+
+    def test_total_lock_rejects_duplicate_json_keys(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entries = self._write_lock_entries(root / "entries")
+            platforms = {
+                platform: self._load_lock(entries[platform])
+                for platform in qemu_component.SUPPORTED_PLATFORMS
+            }
+            platforms_json = json.dumps(
+                platforms, ensure_ascii=False, separators=(",", ":")
+            )
+            duplicate_top = (
+                '{"schema":1,"schema":1,"component":"qemu",'
+                f'"platforms":{platforms_json}}}'
+            )
+            first = qemu_component.SUPPORTED_PLATFORMS[0]
+            first_json = json.dumps(
+                platforms[first], ensure_ascii=False, separators=(",", ":")
+            )
+            remaining_json = ",".join(
+                json.dumps(platform) + ":" + json.dumps(
+                    platforms[platform], ensure_ascii=False, separators=(",", ":")
+                )
+                for platform in qemu_component.SUPPORTED_PLATFORMS[1:]
+            )
+            duplicate_platform = (
+                '{"schema":1,"component":"qemu","platforms":{'
+                + json.dumps(first) + ":" + first_json + ","
+                + json.dumps(first) + ":" + first_json + ","
+                + remaining_json + "}}"
+            )
+
+            for label, text in (
+                    ("top", duplicate_top),
+                    ("platform", duplicate_platform)):
+                with self.subTest(case=label):
+                    path = self._write_file(
+                        root / f"duplicate-{label}.json",
+                        text.encode("utf-8"),
+                        0o644,
+                    )
+                    with self.assertRaisesRegex(
+                            qemu_component.QEMUComponentError, "重复字段"):
+                        qemu_component.load_total_lock(path)
 
     def test_fragment_rejects_file_size_and_version_mismatch(self):
         with tempfile.TemporaryDirectory() as temporary:

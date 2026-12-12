@@ -1,0 +1,60 @@
+{
+  "component": "qemu",
+  "platforms": {
+    "darwin-amd64": {
+      "archive": {
+        "asset": "pwnbox-qemu-10.1.0-r1-darwin-amd64.zip",
+        "sha256": "b336c64453b5938ab750a38eafc7008ce857e61a54cc1bbfc6f6af488b38559d",
+        "size": 23298522
+      },
+      "componentVersion": "10.1.0-r1",
+      "contentSha256": "60a1878152542435b19d410eb8ea8e6f6988a5246468a3f6a232a22b0b40aa0b",
+      "metadata": {
+        "sha256": "e5c76f55bf07fbd160fce63ea77c2ee733113aaa1c99228f3e0a68ef4984c287",
+        "size": 37315
+      },
+      "platform": "darwin-amd64",
+      "qemuVersion": "10.1.0",
+      "releaseTag": "component-qemu-darwin-amd64-v10.1.0-r1",
+      "runner": "macos-15-intel",
+      "sourceCommit": "abab64ee3b4540b726a4bef12c94cf431e0dc04b"
+    },
+    "darwin-arm64": {
+      "archive": {
+        "asset": "pwnbox-qemu-11.1.4-r1-darwin-arm64.zip",
+        "sha256": "c1af32ab49d96977bdd88ecaf2e53cec8cfdf55eaa5f9da34e1c0c645b741ef6",
+        "size": 23120846
+      },
+      "componentVersion": "11.1.4-r1",
+      "contentSha256": "49a2d196094069a6882ebd0a42a3b8fe8a2295137df98aed63cc3e52e7b0ab6b",
+      "metadata": {
+        "sha256": "8ad8882c094c25d00b64d50e70bff1fec7a4cdf5dee2d08386902522ff36880b",
+        "size": 37624
+      },
+      "platform": "darwin-arm64",
+      "qemuVersion": "11.1.4",
+      "releaseTag": "component-qemu-darwin-arm64-v11.1.4-r1",
+      "runner": "macos-latest",
+      "sourceCommit": "abab64ee3b4540b726a4bef12c94cf431e0dc04b"
+    },
+    "linux-amd64": {
+      "archive": {
+        "asset": "pwnbox-qemu-6.2.0-r1-linux-amd64.zip",
+        "sha256": "cdf0749b482e2ffe66eba183a422e5ef7ad90d43e2f656cac62f9fb41f4cadd2",
+        "size": 58971516
+      },
+      "componentVersion": "6.2.0-r1",
+      "contentSha256": "54e6c3f801134979fe531e52464abc95e91308f8c25255c753b3da7be19d8fca",
+      "metadata": {
+        "sha256": "2324a2b00bb3abd70fcd8438e48a7c95456f219598a9901e9ab0b722afb4f07f",
+        "size": 98893
+      },
+      "platform": "linux-amd64",
+      "qemuVersion": "6.2.0",
+      "releaseTag": "component-qemu-linux-amd64-v6.2.0-r1",
+      "runner": "ubuntu-22.04",
+      "sourceCommit": "abab64ee3b4540b726a4bef12c94cf431e0dc04b"
+    }
+  },
+  "schema": 1
+}
