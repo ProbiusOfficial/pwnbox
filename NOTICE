@@ -48,17 +48,34 @@ pvm 自身的许可与版权归其作者所有，使用其代码前请自行确�
 - `https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css`
   SHA256 `f7f724aea2bb620a6482bfb8e4bdecfae1152b0c7facef55fbda61f3b6cfedb2`
 
-**GPL 组件的源码获取**
+**GPL 组件的来源、版本与源码获取**
 
-分发包（`dist/`）内附带的是以下组件的**未修改上游二进制**，按 GPL 要求
-在此提供对应源码的获取方式：
+各平台包中的 QEMU 来自对应的原生包管理渠道，版本与打包形态并不相同：
 
-- **QEMU 8.2**（GPL-2.0）：<https://www.qemu.org/download/>
-  包内 `qemu/bin` 下的二进制即为上游发布版，版本号见 `qemu-system-x86_64 --version`
-- **initramfs 内的 Alpine 组件**（busybox、containerd、runc 等，GPL-2.0 / Apache-2.0）：
-  <https://gitlab.alpinelinux.org/alpine/aports>
+- **Windows**：沿用现有 QEMU 8.2 组件包；组件版本、文件清单与哈希以 Release 的
+  `manifest.json` 为准。
+- **macOS**：从构建 runner 上原生安装的 Homebrew `qemu` formula 便携化。QEMU 版本、
+  Homebrew 包版本和来源记录在包内 `qemu/share/doc/qemu/SOURCE.txt`，构建 metadata 留有
+  同一记录。
+- **Linux**：从 Ubuntu 22.04 的 dpkg 包（包括 `qemu-system-x86`、`qemu-utils`、
+  `seabios` 及实际依赖）便携化。完整包名/版本和来源记录在包内
+  `qemu/share/doc/qemu/SOURCE.txt`，构建 metadata 留有同一记录。
 
-本项目未修改上述组件的源码。
+QEMU 上游与源码：
+
+- 项目主页和下载：<https://www.qemu.org/>、<https://www.qemu.org/download/>
+- 上游源码仓库：<https://gitlab.com/qemu-project/qemu>
+- Homebrew formula：<https://formulae.brew.sh/formula/qemu>
+- Ubuntu 源包：<https://launchpad.net/ubuntu/+source/qemu>
+- Debian 源包跟踪：<https://tracker.debian.org/pkg/qemu>
+
+**initramfs 内的 Alpine 组件**（busybox、containerd、runc 等，GPL-2.0 /
+Apache-2.0）来源：<https://gitlab.alpinelinux.org/alpine/aports>。
+
+本项目未修改 QEMU 或 Alpine 的上游源码。便携化过程会收集动态库和固件；macOS 会改写
+Mach-O 动态库搜索路径并对包内文件重新 ad-hoc 签名，Linux 会添加设置库搜索路径的启动
+wrapper。这些是属于分发包的打包调整，实际二进制版本与来源以上述 `SOURCE.txt` 和构建
+metadata 为准。
 
 三、项目许可
 ------------

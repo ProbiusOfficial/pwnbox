@@ -184,7 +184,12 @@ def upload(client, release, path, name):
 def _validate_items(items, version):
     validated = []
     seen = set()
-    expected_installer = "pwnbox-full-setup-{}-win64.exe".format(version)
+    expected_installers = {
+        "pwnbox-full-setup-{}-win64.exe".format(version),
+        "pwnbox-full-setup-{}-darwin-amd64.zip".format(version),
+        "pwnbox-full-setup-{}-darwin-arm64.zip".format(version),
+        "pwnbox-full-setup-{}-linux-amd64.tar.gz".format(version),
+    }
     for item in items:
         if not isinstance(item, dict):
             raise SystemExit("上传索引含有非对象资产")
@@ -194,7 +199,7 @@ def _validate_items(items, version):
             raise SystemExit("上传资产名无效：{}".format(exc))
         if name in seen:
             raise SystemExit("上传资产名重复：" + name)
-        if item.get("kind") == "installer" and name != expected_installer:
+        if item.get("kind") == "installer" and name not in expected_installers:
             raise SystemExit("上传索引含非当前版本安装器：" + name)
         seen.add(name)
         expected_size = item.get("size")
@@ -276,10 +281,12 @@ def main():
     print(f"token 身份：{who.json().get('login')}")
 
     notes = (
-        "程序本体与运行环境解耦，改界面只需约 0.8 MB 的差分补丁。\n\n"
-        "- 只下主程序：`pwnbox.exe`（13 MB），首启在向导里按需下载组件\n"
-        f"- 全量安装器：`pwnbox-full-setup-{version}-win64.exe`（152 MB）\n"
-        "- 组件：运行时 / QEMU / 内核 / 镜像，各自独立版本，可单独更新\n\n"
+        "程序本体与运行环境解耦；Unix 瘦包用于日常更新，full setup 适合离线首装。\n\n"
+        "- Windows：`pwnbox.exe` 或 `pwnbox-full-setup-<版本>-win64.exe`\n"
+        "- macOS：`pwnbox-<版本>-darwin-<架构>.zip` 或对应 full setup\n"
+        "- Linux：`pwnbox-<版本>-linux-amd64.tar.gz` 或对应 full setup\n"
+        "- full setup 包含运行时、平台原生 QEMU、amd64 启动资产与 OCI 镜像\n"
+        "- 组件仍可独立更新；全部资产以 `SHA256SUMS.txt` 校验\n\n"
         "更新走 `manifest.json`，资产名不要改。"
     )
     release = ensure_release(client, version, notes)

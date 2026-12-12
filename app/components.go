@@ -425,15 +425,19 @@ func componentProvider(c *ManifestComponent) string {
 	return strings.ToLower(strings.TrimSpace(c.Provider))
 }
 
+func componentIsBundled(c *ManifestComponent) bool {
+	return c != nil && (c.Bundled || componentProvider(c) == "bundled")
+}
+
 func componentUsesExternalProvider(c *ManifestComponent) bool {
-	return c != nil && (c.Bundled || componentProvider(c) == "system")
+	return componentIsBundled(c) || componentProvider(c) == "system"
 }
 
 func componentAction(c *ManifestComponent) string {
 	if c == nil {
 		return "unavailable"
 	}
-	if c.Bundled {
+	if componentIsBundled(c) {
 		return "bundled"
 	}
 	if componentProvider(c) == "system" {
@@ -446,13 +450,128 @@ func componentAction(c *ManifestComponent) string {
 }
 
 func componentExternalMissingDetail(c *ManifestComponent) string {
-	if c != nil && c.Bundled {
+	if componentIsBundled(c) {
+		if c != nil && c.ID == "qemu" {
+			return "随应用包提供，但在当前安装中未找到完整的 qemu-system-x86_64、qemu-img 与 x86 BIOS"
+		}
 		return "随应用包提供，但在当前安装中未找到"
 	}
 	if hint := componentInstallHint(c); hint != "" {
 		return "由系统提供：" + hint
 	}
 	return "由系统提供，请先安装后重试"
+}
+
+type bundledQEMUFiles struct {
+	System  string
+	Image   string
+	BIOSDir string
+}
+
+// bundledQEMUSearchDirsFor 只构造包内 QEMU 的候选层，不混入系统宽搜索。
+// PWNBOX_QEMU_DIR 与专业设置指向可执行文件目录；数据和 canonical payload 根目录则展开便携包布局。
+func bundledQEMUSearchDirsFor(envDir, configDir, dataDir, payloadDir, goos, goarch string) []string {
+	seen := make(map[string]bool, 8)
+	out := make([]string, 0, 8)
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	add(envDir)
+	add(configDir)
+	for _, base := range []string{dataDir, payloadDir} {
+		for _, dir := range bundledQEMUDirsFor(base, goos, goarch) {
+			add(dir)
+		}
+	}
+	return out
+}
+
+func qemuImageBinaryNameFor(goos string) string {
+	return "qemu-img" + exeSuffixFor(goos)
+}
+
+func bundledQEMUFilesForPayload(goos, goarch, exe string) (bundledQEMUFiles, bool) {
+	payloadDir := bundledPayloadRootFor(goos, exe)
+	return bundledQEMUFilesIn(
+		bundledQEMUDirsFor(payloadDir, goos, goarch), nil, goos,
+	)
+}
+
+func bundledQEMUFilesForCurrentPayload(exe string) (bundledQEMUFiles, bool) {
+	return bundledQEMUFilesForPayload(goruntime.GOOS, goruntime.GOARCH, exe)
+}
+
+func isX86BIOSDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(filepath.Clean(dir), "bios-256k.bin"))
+	return err == nil && st.Mode().IsRegular()
+}
+
+func bundledQEMUFilesIn(searchDirs, biosOverrides []string, goos string) (bundledQEMUFiles, bool) {
+	systemName := qemuBinaryNameFor(goos, desktopVMArch)
+	imageName := qemuImageBinaryNameFor(goos)
+	if systemName == "" {
+		return bundledQEMUFiles{}, false
+	}
+	for _, dir := range searchDirs {
+		system := filepath.Join(dir, systemName)
+		image := filepath.Join(dir, imageName)
+		if !isExecutableFileFor(goos, system) || !isExecutableFileFor(goos, image) {
+			continue
+		}
+		candidates := append([]string{}, biosOverrides...)
+		candidates = append(candidates,
+			filepath.Join(dir, "..", "share", "qemu"),
+			filepath.Join(dir, "..", "share"),
+			filepath.Join(dir, "share"),
+		)
+		seen := make(map[string]bool, len(candidates))
+		for _, candidate := range candidates {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				continue
+			}
+			candidate = filepath.Clean(candidate)
+			if seen[candidate] {
+				continue
+			}
+			seen[candidate] = true
+			if isX86BIOSDir(candidate) {
+				return bundledQEMUFiles{System: system, Image: image, BIOSDir: candidate}, true
+			}
+		}
+	}
+	return bundledQEMUFiles{}, false
+}
+
+func findBundledQEMUBinary(exe string) string {
+	settings := loadSettings()
+	payloadDir := bundledPayloadRootFor(goruntime.GOOS, exe)
+	dirs := bundledQEMUSearchDirsFor(
+		os.ExpandEnv(strings.TrimSpace(os.Getenv("PWNBOX_QEMU_DIR"))),
+		os.ExpandEnv(strings.TrimSpace(settings.QemuDir)),
+		currentDataDir(), payloadDir, goruntime.GOOS, goruntime.GOARCH,
+	)
+	biosOverrides := []string{
+		os.ExpandEnv(strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS"))),
+		os.ExpandEnv(strings.TrimSpace(settings.QemuBios)),
+	}
+	files, ok := bundledQEMUFilesIn(dirs, biosOverrides, goruntime.GOOS)
+	if !ok {
+		return ""
+	}
+	return files.System
 }
 
 func componentMatchesPlatform(c *ManifestComponent, goos, goarch string) bool {
@@ -517,6 +636,30 @@ func componentInstallHint(c *ManifestComponent) string {
 }
 
 func componentExternallyAvailable(c *ManifestComponent) bool {
+	exe, _ := os.Executable()
+	return componentExternallyAvailableForEXE(c, exe)
+}
+
+// qemuBundledCheckRequired 区分完整包和瘦包：只有 canonical payload 根目录确实有 qemu/ 时，
+// bundled provider 才启用严格三件套校验；瘦包继续使用 system 宽搜索。
+func qemuBundledCheckRequired(bundled, adjacentQEMU bool) bool {
+	return bundled && adjacentQEMU
+}
+
+func bundledQEMUAtPayloadRootFor(goos, exe string) bool {
+	payloadDir := bundledPayloadRootFor(goos, exe)
+	if strings.TrimSpace(payloadDir) == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(payloadDir, "qemu"))
+	return err == nil && st.IsDir()
+}
+
+func bundledQEMUAtExecutable(exe string) bool {
+	return bundledQEMUAtPayloadRootFor(goruntime.GOOS, exe)
+}
+
+func componentExternallyAvailableForEXE(c *ManifestComponent, exe string) bool {
 	if c == nil {
 		return false
 	}
@@ -525,7 +668,10 @@ func componentExternallyAvailable(c *ManifestComponent) bool {
 		_, err := runtimePath()
 		return err == nil
 	case "qemu":
-		exe, _ := os.Executable()
+		if qemuBundledCheckRequired(componentIsBundled(c), bundledQEMUAtExecutable(exe)) {
+			return findBundledQEMUBinary(exe) != ""
+		}
+		// system provider 保留历史宽搜索：显式覆盖、数据/应用目录和系统目录均可命中。
 		return findQEMUBinary(exe) != ""
 	default:
 		return false
@@ -955,8 +1101,8 @@ func validateStagedComponentPlatform(comp *ManifestComponent, staging string) er
 // 就被报「大小不符」——哪怕组件版本号根本没变、协议完全一致。是否对版由版本号
 // （components.json 与清单）表达，字节相等只用于保证「下载来的就是发布的那份」。
 //
-// 非 Windows 平台不随包分发 runtime / qemu：改用「本机能不能找到可用实例」判定
-// （系统包管理器装的 QEMU、本地编译的 runtime），而不是去核对 Windows 资产的文件清单。
+// 非 Windows 平台上，external provider 负责判定本机实例：system 保留宽搜索，
+// bundled 则只认显式覆盖、当前数据目录与 canonical payload 中的完整便携 QEMU；下载组件仍按清单文件核对。
 func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why string) {
 	if comp == nil {
 		return false, false, "组件清单为空"
@@ -1196,7 +1342,7 @@ func (a *App) FetchComponent(id string) error {
 		if componentExternallyAvailable(comp) {
 			return nil
 		}
-		if comp.Bundled {
+		if componentIsBundled(comp) {
 			return fmt.Errorf("组件 %s 随应用包提供，但在当前安装中未找到", comp.ID)
 		}
 		if hint := componentInstallHint(comp); hint != "" {
@@ -1688,7 +1834,7 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 		destBundle := filepath.Join(installDir, filepath.Base(bundle))
 		if !samePath(bundle, destBundle) {
 			var copied int64
-			if err := copyTreeProgress(bundle, destBundle, &copied, func(string, int64) {}); err != nil {
+			if err := copyTreeProgress(bundle, destBundle, "exe", &copied, func(string, int64) {}); err != nil {
 				return fmt.Errorf("复制应用包到安装目录失败: %w", err)
 			}
 		}

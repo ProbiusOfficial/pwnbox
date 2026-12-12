@@ -138,6 +138,23 @@ func appExecutableDirFor(goos, exe string) string {
 	return filepath.Dir(path)
 }
 
+// bundledPayloadRootFor 返回完整包内可释放组件的根目录。
+// macOS .app 使用 Contents/Resources/payload，Windows/Linux 保持 exe 同级布局。
+func bundledPayloadRootFor(goos, exe string) string {
+	exe = strings.TrimSpace(exe)
+	if exe == "" {
+		return ""
+	}
+	if bundle := appBundlePathFor(goos, exe); bundle != "" {
+		return filepath.Join(bundle, "Contents", "Resources", "payload")
+	}
+	return filepath.Dir(filepath.Clean(exe))
+}
+
+func bundledPayloadRootForCurrent(exe string) string {
+	return bundledPayloadRootFor(runtime.GOOS, exe)
+}
+
 // installDirFor 是用户/注册记录意义上的安装目录：macOS 返回 .app 的父目录，
 // 裸程序返回可执行文件所在目录。runtime 等包内文件应使用 appExecutableDirFor。
 func installDirFor(goos, exe string) string {

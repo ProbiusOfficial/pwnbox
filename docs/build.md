@@ -1,9 +1,10 @@
 # 从源码构建
 
 Windows 安装器由 `scripts/build.py release` 组装；Linux 桌面端用 `scripts/build-linux.sh`
-原生构建，macOS 用 `scripts/build-macos.sh` 构建双架构 `.app`。Release workflow 将三者打成
-Windows amd64、macOS amd64/arm64、Linux amd64 候选包后统一生成 schema 4 清单。`runtime`
-可由 `build.py` 交叉编译；macOS 签名细节见 [build-macos.md](build-macos.md)。
+原生构建，macOS 用 `scripts/build-macos.sh` 构建双架构 `.app`。Release workflow 为 Windows
+amd64、macOS amd64/arm64、Linux amd64 生成 schema 4 清单；macOS/Linux 同时发布瘦包与 full，
+Windows 发布主程序、组件和 full 单文件安装器。`runtime` 可由 `build.py` 交叉编译；macOS
+签名和 full bundle 细节见 [build-macos.md](build-macos.md)。
 
 ## 构建平台参数
 
@@ -40,7 +41,7 @@ scripts/build-linux.sh 0.1.3 --arch amd64 --dry-run
 | Go | 精确 1.27.5 | app、runtime、guest-agent 三个 `go.mod` 的语言基线均为 1.26；本地、CI 与发布构建统一校验 `toolchain go1.27.5` |
 | Wails CLI | v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`；Linux app 通过 Wails 链接 WebKitGTK |
 | WebView2 / WebKit2GTK | 系统自带 / 4.1 | Windows 10/11 默认有；Linux 需 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`（Arch 为 `gtk3` + `webkit2gtk-4.1`） |
-| QEMU | 10.x | Windows 分发用便携版；Linux / macOS 用系统包管理器安装（Linux 推荐启用 KVM） |
+| QEMU | 随平台包管理渠道 | Windows 沿用现有 8.2 组件包；macOS/Linux 瘦包可用系统 QEMU，full 分别从原生 Homebrew 或 Ubuntu 22.04 dpkg 便携化（Linux 推荐启用 KVM） |
 | Python | 3.9+ | `scripts/build.py`、Linux wrapper 和镜像脚本使用；只用标准库 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包，没有构建步骤。
@@ -146,11 +147,13 @@ out/stage/pwnbox_linux_amd64
 out/stage/pwnbox_linux_arm64
 ```
 
-它暂不提供 Windows 单文件安装器、Linux 离线安装器或提权自更新。Linux Release 的
-`pwnbox-<v>-linux-amd64.tar.gz` 同时包含 app 与 `runtime_linux_amd64`，QEMU 由包管理器提供；
-单独的 `pwnbox-runtime-*-win64.zip` 和 `pwnbox-qemu-*-win64.zip` 仍是 Windows 组件。macOS 使用
-`.app.zip`，runtime 内置于 `Contents/MacOS/` 并与主程序一起签名，见
-[build-macos.md](build-macos.md)。
+Linux 当前不提供提权自更新。Release 保留瘦包
+`pwnbox-<v>-linux-amd64.tar.gz`（app + `runtime_linux_amd64`），同时提供 full
+`pwnbox-full-setup-<v>-linux-amd64.tar.gz`（另含 Ubuntu 22.04 dpkg 便携化 QEMU、amd64
+kernel/initramfs 与 OCI image）。两种形态都仍需系统 WebKitGTK 4.1 GUI 运行库；瘦包 QEMU
+可由系统包管理器或组件流程提供。单独的 `pwnbox-runtime-*-win64.zip` 和
+`pwnbox-qemu-*-win64.zip` 仍是 Windows 组件。macOS 瘦包/full 均使用 `.app.zip`，runtime
+内置于 `Contents/MacOS/` 并与主程序一起签名，见 [build-macos.md](build-macos.md)。
 
 如果不使用 Wails CLI，在已经具备 Linux CGO/WebKitGTK 环境的 Linux host 上可执行等价的 Go
 命令（Wails 通常还会注入 `desktop,production` 标签）：
@@ -217,58 +220,60 @@ PWNBOX_HOME=/path/to/data python scripts/build-pwn-image.py --add-layer
 
 ## 5. 组装分发包
 
-所有产物统一在 `out/`（约定见 `scripts/paths.py`）：
+所有产物统一在 `out/`（固定约定见 `scripts/paths.py`）：
 
 ```
 out/
-├── stage/        组装区：按平台保留二进制与共享资产
-├── components/   Windows 组件 zip + manifest.json
+├── stage/        按平台保留 app/runtime；Windows 链还放 QEMU 与共享资产
+├── components/   Windows 组件 zip + schema 4 manifest.json + bsdiff
 ├── bundle/       学员整包 / 离线包（本地分发，不上传）
-├── release/      Windows 待上传资产、manifest.json、安装器、SHA256SUMS.txt
-└── state/        .release-state.json、artifacts.json、payload-<ver>.zip（中间件，用完即删）
+├── release/      所有待上传资产、manifest.json、SHA256SUMS.txt
+└── state/        metadata、artifacts.json、payload-<ver>.zip 等中间件
 ```
 
-`out/stage/` 的二进制按 target 分名，Windows 安装器链仍读取带 `pwnbox.exe` 的旧名：
+`out/stage/` 的二进制按 target 分名，Windows 安装器链仍读取兼容名：
 
 ```
 stage/
-├── pwnbox.exe                         # Windows amd64 兼容名
+├── pwnbox.exe                         # Windows amd64 app
 ├── pwnbox_linux_amd64                 # Linux amd64 app
 ├── pwnbox_linux_arm64                 # Linux arm64 app
-├── runtime_windows_amd64.exe           # Windows amd64 runtime
-├── runtime_linux_amd64                # Linux amd64 runtime
-├── runtime_linux_arm64                # Linux arm64 runtime
-├── 使用说明.txt
-├── LICENSE
-├── NOTICE
-├── qemu/
-│   ├── bin/      qemu-system-x86_64.exe + qemu-img.exe + *.dll
-│   └── share/qemu/  bios-256k.bin 等固件
-└── assets/
-    ├── initramfs-6.12-lts-amd64.img
-    ├── initramfs-6.12-lts-amd64.img.build-version
-    ├── vmlinuz-6.12-lts-amd64
-    ├── vmlinuz-6.12-lts.info
-    └── pwnbox-pwn-ubuntu24.oci.tar
+├── runtime_windows_amd64.exe
+├── runtime_linux_amd64
+├── runtime_linux_arm64
+├── LICENSE / NOTICE
+├── qemu/                              # Windows 组件链
+└── assets/                            # Windows full 的 boot pair + OCI image
 ```
 
-这些名字可以同时存在；脚本只会重写相同 target 的文件，不会用 Linux 构建覆盖
-`pwnbox.exe` 或 `runtime_windows_amd64.exe`。Linux app 运行时把同目录的
-`runtime_linux_<arch>` 与系统 QEMU 作为前置条件；下面的安装器/Release 段落仍是 Windows 专用。
+这些名字可以同时存在；脚本只会重写相同 target 的文件。Unix full 在原生 job 中使用独立
+临时目录：`stage-qemu.py` 输出 `qemu-payload/`，`materialize-full-assets.py` 输出
+`full-assets/assets/`，再交给 `make-platform-package.py`。最终资产为：
 
-首次运行的准备工作全部由应用向导完成（选安装位置/数据目录 → 释放文件 → 导入镜像）。
-向导检测到 `assets\*.oci.tar` 时会直接给出「使用内置镜像」按钮，
-学员不用去文件对话框里翻目录。
+| 平台 | 瘦包（channel `app.asset`） | full（可选 `bundles.full.asset`） |
+|---|---|---|
+| Windows amd64 | `pwnbox.exe` | `pwnbox-full-setup-<v>-win64.exe` |
+| macOS Intel | `pwnbox-<v>-darwin-amd64.zip` | `pwnbox-full-setup-<v>-darwin-amd64.zip` |
+| macOS Apple Silicon | `pwnbox-<v>-darwin-arm64.zip` | `pwnbox-full-setup-<v>-darwin-arm64.zip` |
+| Linux amd64 | `pwnbox-<v>-linux-amd64.tar.gz` | `pwnbox-full-setup-<v>-linux-amd64.tar.gz` |
 
-**打单文件安装器**（不含 545 MB 镜像）：
+所有 full 都含 app、对应 runtime、平台原生便携 QEMU、amd64 kernel/initramfs 与 OCI image。
+Unix 瘦包也内置 runtime；QEMU 可由系统包管理器或组件流程提供。Linux 两种包都依赖系统
+WebKitGTK 4.1 GUI 运行库。
+
+首次运行 full 时，向导完成目录选择、文件释放和 daemon 启动，并按构建时内嵌 schema 4 快照
+中当前 channel 的 `image.files[0]` 校验包内 OCI image；校验通过后自动导入。重新安装 full
+时会再次导入，确保同 tag 的新镜像生效。
+
+**打 Windows 单文件 full 安装器**：
 
 ```bash
 python scripts/build.py release 0.1.3 --build
 # 只要安装器：python scripts/make-installer.py --version 0.1.3
 ```
 
-payload 直接从 `out/stage` 流式打进 exe，中间只产生一个 `out/state/payload-<ver>.zip`，
-打完即删 —— 不再有 262MB 的中间目录副本。
+payload 按 Windows channel 的 manifest 精确选择 app、runtime、QEMU、kernel/initramfs 与镜像，
+直接从 `out/stage` 流式打进 exe；中间只产生一个 `out/state/payload-<ver>.zip`，打完即删。
 
 **打学员分发包 zip**：
 
@@ -284,6 +289,8 @@ python scripts/build.py bundle 0.1.3 --offline   # → 离线一键包
 缺了这一步会报 `could not load PC BIOS 'bios-256k.bin'`。
 
 ## 6. 验证清单
+
+Windows full 可手动检查包内 QEMU、镜像导入和工具链：
 
 ```bash
 # runtime 能识别包内 QEMU
@@ -301,11 +308,18 @@ python3 -c "import pwn; print(pwn.__version__)"
 gdb -q -batch -ex "pi print('pwndbg ok')"
 ```
 
-## 7. 发版：主程序与组件分开
+Release workflow 还会解包每个 Unix full，逐文件核对平台 fragment 中的 QEMU、kernel/image
+size/SHA-256，并执行包内 `qemu-system-x86_64 --version` 与 `qemu-img --version`。
 
-以下 Release/组件链当前是 Windows amd64 资产；Linux 的源码构建产物仍留在 `out/stage`，
-不会自动进入这套 Windows manifest。分发结构是「一个主程序 + 四个独立组件」，不再用一个
-685 MB 的包：
+## 7. 发版：schema 4 channel、瘦包与 full
+
+schema 4 的每个 channel 中，`app.asset` 始终指向该平台的瘦包/主程序；macOS 与 Linux channel
+另用可选 `bundles.full` 描述 full 资产。顶层 `app` 与 `components` 继续镜像
+`channels["windows-amd64"]`，供旧客户端读取。Unix channel 的 runtime 为 bundled，瘦包 QEMU
+使用 system provider；full 内的 bundled QEMU 逐文件契约由平台 fragment 与整包 SHA-256 校验。
+kernel/image 与 Windows 共享同一锁定组件节点。
+
+Windows 的在线按需安装仍使用「主程序 + 四个独立组件」：
 
 | 资产 | 体积 | 变动频率 | 装到哪 |
 |---|---|---|---|
@@ -316,8 +330,9 @@ gdb -q -batch -ex "pi print('pwndbg ok')"
 | `pwnbox-pwn-ubuntu24.oci.tar` | 546 MB | 换环境时 | `data/incoming` 后导入 |
 | `manifest.json` | 几 KB | 每次 | — |
 
-**版本解耦**：`scripts/components.json` 维护组件版本，组件内容变了才升版本号。
-app 版本与组件版本互不牵连——换 QEMU 不必让 pwnbox 版本号跟着涨。
+**版本解耦与复用锁**：`scripts/components.json` 维护组件版本，组件内容变了才升版本号。
+app 版本与组件版本互不牵连。Unix full 从上一稳定版下载快照锁定的 kernel/image，并按 snapshot
+中的资产名、size 和 SHA-256 复核；最终 channel fragment 还必须等于已评审的内嵌组件锁。
 
 ### 发版（Windows amd64）
 
@@ -331,11 +346,15 @@ python scripts/build.py release 0.1.3 --build \
 `runtime_windows_amd64.exe`，因为现有组件、补丁和安装器脚本的兼容契约仍是 Windows；Linux
 源码构建请使用上面的 `scripts/build-linux.sh`，不要把 Linux stage 文件直接传给 Windows 安装器。
 
-产物：
+Windows 本地链产物：
 
 - `out/components/`：4 个组件包 + `manifest.json`（内容没变就复用上次的包，只重算 app 节点与补丁）
-- `out/release/`：`pwnbox.exe`、`manifest.json`、`pwnbox-full-setup-0.1.3-win64.exe`、`SHA256SUMS.txt`
+- `out/release/`：`pwnbox.exe`、`manifest.json`、含镜像的
+  `pwnbox-full-setup-0.1.3-win64.exe`、`SHA256SUMS.txt`
 - `out/state/artifacts.json`：上传索引（唯一的上传清单）
+
+完整 Release workflow 还会把三个 Unix channel 的瘦包/full 和 `bundles.full` 元数据汇入同一
+清单与上传索引。
 
 `make-release.py` 仍可单独跑，参数与上面一致（`--version` / `--from` / `--from-exe` / `--only app` / `--force`）。
 安装器中间件（`out/state/payload-<ver>.zip`）构建完自动删除，`build.py clean` 可再清一次。
@@ -349,10 +368,10 @@ https://github.com/ProbiusOfficial/pwnbox/releases/latest/download/<asset>
 
 ### 客户端怎么工作
 
-**主程序更新**（设置 → 更新）：比对 `app.version`，有匹配 `from` 的补丁就只下 `.bsdiff`
-（通常 1 MB 以内），否则下完整 `pwnbox.exe`（13 MB）。校验 sha256 → 旧 exe 改名 `.old`
-→ 落新文件 → 重启（新进程带 `--after-update=<pid>`，等旧进程退出再初始化）。
-旧 `.old` 要等新版本活满 20 秒才删，启动即崩还能回滚。
+**应用更新**（设置 → 更新）：客户端按宿主 channel 读取 `app.asset`。Windows 有匹配 `from`
+的补丁时只下 `.bsdiff`，否则更新 `pwnbox.exe`，校验 SHA-256 后原子替换并重启；旧 `.old`
+要等新版本活满 20 秒才删，启动即崩还能回滚。macOS/Linux 的 `app.asset` 指向瘦包，当前
+`updateMode` 为 `manual`，提示用户替换整包；`bundles.full` 是独立的完整包入口。
 
 **组件安装**（首次向导 / 设置页组件区）：逐组件下载 → 校验 → 解压 → **逐个文件复核 sha256**
 → 写 `data/run/components.json` 登记。状态判定以「文件在不在 + 版本号」为准，

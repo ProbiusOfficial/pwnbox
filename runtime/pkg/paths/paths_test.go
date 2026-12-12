@@ -23,6 +23,96 @@ func TestQEMUDirsPrefersHomeBin(t *testing.T) {
 	}
 }
 
+func TestQEMUDirsAddsMacFullPayloadAfterExistingExeCandidates(t *testing.T) {
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	home := t.TempDir()
+	exeDir := filepath.Join(t.TempDir(), "Pwnbox.app", "Contents", "MacOS")
+	r := &Resolver{Home: home, ExeDir: exeDir, GOOS: "darwin", GOARCH: "arm64"}
+
+	got := r.QEMUDirs()
+	want := []string{
+		filepath.Join(home, "qemu", "bin"),
+		filepath.Join(home, "qemu", "darwin_arm64", "bin"),
+		filepath.Join(home, "qemu"),
+		filepath.Join(exeDir, "qemu", "bin"),
+		filepath.Join(exeDir, "qemu", "darwin_arm64", "bin"),
+		filepath.Join(filepath.Dir(exeDir), "Resources", "payload", "qemu", "bin"),
+	}
+	requirePathSliceEqual(t, got, want)
+}
+
+func TestQEMUDirsFullPayloadCandidateIsDarwinOnly(t *testing.T) {
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	home := t.TempDir()
+	exeDir := filepath.Join(t.TempDir(), "Pwnbox.app", "Contents", "MacOS")
+	for _, goos := range []string{"linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			r := &Resolver{Home: home, ExeDir: exeDir, GOOS: goos, GOARCH: "arm64"}
+			got := r.QEMUDirs()
+			want := []string{
+				filepath.Join(home, "qemu", "bin"),
+				filepath.Join(home, "qemu", goos+"_arm64", "bin"),
+				filepath.Join(home, "qemu"),
+				filepath.Join(exeDir, "qemu", "bin"),
+				filepath.Join(exeDir, "qemu", goos+"_arm64", "bin"),
+			}
+			requirePathSliceEqual(t, got, want)
+		})
+	}
+}
+
+func TestDarwinFullPayloadQEMUResolution(t *testing.T) {
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	t.Setenv("PWNBOX_QEMU_BIOS", "")
+	bundle := filepath.Join(t.TempDir(), "Pwnbox.app")
+	exeDir := filepath.Join(bundle, "Contents", "MacOS")
+	payloadDir := filepath.Join(bundle, "Contents", "Resources", "payload", "qemu")
+	qemuDir := filepath.Join(payloadDir, "bin")
+	qemuPath := filepath.Join(qemuDir, "qemu-system-aarch64")
+	qemuImgPath := filepath.Join(qemuDir, "qemu-img")
+	biosPath := filepath.Join(payloadDir, "share", "qemu", "bios-256k.bin")
+	writeTestFile(t, qemuPath, 0o755)
+	writeTestFile(t, qemuImgPath, 0o755)
+	writeTestFile(t, biosPath, 0o644)
+
+	r := &Resolver{Home: t.TempDir(), ExeDir: exeDir, GOOS: "darwin", GOARCH: "arm64"}
+	if got := r.sourceOf(qemuDir); got != SourceExe {
+		t.Fatalf("full payload QEMU 来源应为 exe，实际 %s", got)
+	}
+
+	// Windows 文件系统不保留 Unix execute mode；在 Windows runner 上验证候选
+	// 路径和来源，在 Unix runner 上再验证可执行文件解析。
+	if runtime.GOOS != "windows" {
+		qemu := r.QEMUBinary("arm64")
+		if !qemu.Found || filepath.Clean(qemu.Path) != filepath.Clean(qemuPath) || qemu.Source != SourceExe {
+			t.Fatalf("full payload QEMU 解析错误: %+v，want %s (exe)", qemu, qemuPath)
+		}
+
+		qemuImg, source := r.FindExecutable(r.QEMUDirs(), "qemu-img")
+		if filepath.Clean(qemuImg) != filepath.Clean(qemuImgPath) || source != SourceExe {
+			t.Fatalf("full payload qemu-img 解析错误: path=%s source=%s，want %s (exe)", qemuImg, source, qemuImgPath)
+		}
+	}
+
+	bios := r.QEMUBios()
+	wantBiosDir := filepath.Dir(biosPath)
+	if !bios.Found || filepath.Clean(bios.Path) != filepath.Clean(wantBiosDir) || bios.Source != SourceExe {
+		t.Fatalf("full payload BIOS 解析错误: %+v，want %s (exe)", bios, wantBiosDir)
+	}
+}
+
+func requirePathSliceEqual(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("候选数量 = %d，want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if filepath.Clean(got[i]) != filepath.Clean(want[i]) {
+			t.Fatalf("候选[%d] = %q，want %q；完整列表 %v", i, got[i], want[i], got)
+		}
+	}
+}
+
 func TestQEMUBinaryFindsPortableLayout(t *testing.T) {
 	home := t.TempDir()
 	exeDir := t.TempDir()
