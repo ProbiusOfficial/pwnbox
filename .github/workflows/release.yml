@@ -133,104 +133,54 @@ jobs:
           gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
             --dir out/component-assets \
             --pattern "$KERNEL_ASSET" --pattern "$IMAGE_ASSET"
-      - name: Install and stage native QEMU
+      - name: Download and verify locked native QEMU
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          if [[ "${{ matrix.arch }}" == "amd64" ]]; then
-            bash scripts/install-macos-intel-qemu.sh
-          fi
-          if ! brew list --versions qemu >/dev/null 2>&1; then
-            build_python="$RUNNER_TEMP/pwnbox-qemu-build-python"
-            requirements="$RUNNER_TEMP/pwnbox-qemu-build-requirements.txt"
-            rm -rf "$build_python"
-            printf '%s\n' \
-              'distlib==0.4.0 --hash=sha256:9659f7d87e46584a30b5780e43ac7a2143098441670ff0a49d5f9034c54a6c16' \
-              'meson==1.11.1 --hash=sha256:9b3a023657e393dbc5335b95c561337d49b7a458f5541e47ec44f2cc566e0d80' \
-              'pycotap==1.3.1 --hash=sha256:1c3a25b3ff89e48f4e00f1f71dbbc1642b4f65c65d416524d07e73492fff25ea' \
-              'tomli==2.2.1 --hash=sha256:cb55c73c5f4408779d0cf3eef9f762b9c9f147a77de7b258bef0a5628adc85cc' \
-              > "$requirements"
-            python -m pip install --disable-pip-version-check --no-deps \
-              --require-hashes --target "$build_python" -r "$requirements"
-            formula="$RUNNER_TEMP/qemu.rb"
-            formula_commit="02626e3c0bf0ab4321ab0cc23363f9d507d9f64e"
-            formula_sha256="f2fb4d4265da6f44e633d84104159a29724e9f2d91f969dfb9d9e61ee3d229b3"
-            curl --fail --location --silent --show-error \
-              "https://raw.githubusercontent.com/Homebrew/homebrew-core/${formula_commit}/Formula/q/qemu.rb" \
-              --output "$formula"
-            printf '%s  %s\n' "$formula_sha256" "$formula" | shasum -a 256 -c -
-            python - "$formula" "$build_python" <<'PY'
-          from pathlib import Path
+          platform="darwin-${{ matrix.arch }}"
+          mkdir -p out/qemu-component-download out/platform-meta
+          python scripts/qemu-component.py select-lock \
+            --lock scripts/qemu-components.lock.json \
+            --platform "$platform" \
+            --output "out/platform-meta/qemu-lock-$platform.json"
+          python - "out/platform-meta/qemu-lock-$platform.json" <<'PY'
           import json
+          import os
+          from pathlib import Path
           import sys
 
-          path = Path(sys.argv[1])
-          build_python = sys.argv[2]
-          text = path.read_text(encoding="utf-8")
-          marker = '    system "./configure", *args'
-          insertion = (
-              '    build_python = ' + json.dumps(build_python) + '\n'
-              '    pythonpath = [build_python, ENV["PYTHONPATH"]].compact.reject(&:empty?).join(":")\n'
-              '    ENV["PYTHONPATH"] = pythonpath\n'
-              '    mkvenv = "python/scripts/mkvenv.py"\n'
-              '    mkvenv_text = File.read(mkvenv)\n'
-              '    old_venv = "import venv\\n"\n'
-              '    new_venv = "import venv\\nsys.path.insert(0, " + build_python.dump + ")\\n"\n'
-              '    odie "QEMU mkvenv venv import marker changed" unless mkvenv_text.include?(old_venv)\n'
-              '    mkvenv_text = mkvenv_text.sub(old_venv, new_venv)\n'
-              '    odie "QEMU mkvenv build Python path patch did not apply" unless mkvenv_text.include?("sys.path.insert(0, " + build_python.dump + ")")\n'
-              '    old_import = "        import pip._vendor.distlib.scripts  # noqa, pylint: disable=unused-import"\n'
-              '    new_import = "        from pip._vendor.distlib import scripts as _distlib_scripts\\n        distlib.scripts = _distlib_scripts"\n'
-              '    mkvenv_text = mkvenv_text.sub(old_import, new_import) if mkvenv_text.include?(old_import)\n'
-              '    odie "QEMU mkvenv distlib import marker changed" unless mkvenv_text.include?("distlib.scripts = _distlib_scripts")\n'
-              '    odie "QEMU mkvenv ScriptMaker marker changed" unless mkvenv_text.include?("maker = distlib.scripts.ScriptMaker(None, bin_path)")\n'
-              '    File.write(mkvenv, mkvenv_text)\n'
-              '    args << "--target-list=x86_64-softmmu"\n\n'
-          )
-          if text.count(marker) != 1:
-              raise SystemExit("Homebrew qemu formula configure marker changed; refusing an unreviewed patch")
-          path.write_text(text.replace(marker, insertion + marker), encoding="utf-8")
+          lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"QEMU_COMPONENT_TAG={lock['releaseTag']}\n")
+              output.write(f"QEMU_COMPONENT_ASSET={lock['archive']['asset']}\n")
           PY
-            tap_root="$RUNNER_TEMP/pwnbox-homebrew-tap"
-            mkdir -p "$tap_root/Formula"
-            cp "$formula" "$tap_root/Formula/qemu.rb"
-            git -C "$tap_root" init -q
-            git -C "$tap_root" config user.email "release@pwnbox.invalid"
-            git -C "$tap_root" config user.name "pwnbox release"
-            git -C "$tap_root" add Formula/qemu.rb
-            git -C "$tap_root" commit -qm "pin qemu formula"
-            brew tap pwnbox/local "$tap_root"
-            qemu_install_env=(HOMEBREW_NO_ENV_FILTERING=1 PYTHONPATH="$build_python${PYTHONPATH:+:$PYTHONPATH}")
-            qemu_ok() {
-              local prefix
-              prefix="$(brew --prefix qemu 2>/dev/null || true)"
-              [[ -n "$prefix" && -x "$prefix/bin/qemu-system-x86_64" && -x "$prefix/bin/qemu-img" ]] || return 1
-              "$prefix/bin/qemu-system-x86_64" --version >/dev/null 2>&1 || return 1
-              "$prefix/bin/qemu-img" --version >/dev/null 2>&1
-            }
-            if [[ "${{ matrix.arch }}" == "amd64" ]]; then
-              env "${qemu_install_env[@]}" brew install --ignore-dependencies pwnbox/local/qemu || true
-              if ! qemu_ok; then
-                echo "QEMU build with preinstalled dependencies failed; retrying with Homebrew dependency resolution"
-                brew uninstall --ignore-dependencies pwnbox/local/qemu >/dev/null 2>&1 || true
-                lock_root="$(brew --prefix)/var/homebrew/locks"
-                rm -rf "$lock_root"
-                mkdir -p "$lock_root"
-                env "${qemu_install_env[@]}" brew install pwnbox/local/qemu
-              fi
-            else
-              env "${qemu_install_env[@]}" brew install pwnbox/local/qemu
-            fi
-          fi
-          python scripts/stage-qemu.py \
-            --platform "darwin-${{ matrix.arch }}" \
+          gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
+            --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
+          python scripts/qemu-component.py verify-archive \
+            --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
+            --lock-entry "out/platform-meta/qemu-lock-$platform.json"
+          python scripts/qemu-component.py extract \
+            --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
+            --lock-entry "out/platform-meta/qemu-lock-$platform.json" \
+            --output out/qemu-component
+          mv out/qemu-component/qemu out/qemu-payload
+          cp out/qemu-component/component-metadata.json \
+            "out/platform-meta/qemu-$platform.json"
+          python scripts/stage-qemu.py verify \
+            --platform "$platform" \
             --output out/qemu-payload \
-            --metadata "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json"
+            --metadata "out/platform-meta/qemu-$platform.json"
           python scripts/platform-components.py \
             --platform "darwin-${{ matrix.arch }}" \
             --qemu-metadata "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json" \
             --output "out/platform-meta/components-darwin-${{ matrix.arch }}.json" \
             --snapshot-output "out/platform-meta/full-snapshot-darwin-${{ matrix.arch }}.json" \
             --slim-snapshot-output app/manifest_snapshot.json
+          python scripts/qemu-component.py verify-fragment \
+            --lock-entry "out/platform-meta/qemu-lock-darwin-${{ matrix.arch }}.json" \
+            --metadata "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json" \
+            --fragment "out/platform-meta/components-darwin-${{ matrix.arch }}.json"
           python scripts/materialize-full-assets.py \
             --platform "darwin-${{ matrix.arch }}" \
             --fragment "out/platform-meta/components-darwin-${{ matrix.arch }}.json" \
@@ -276,6 +226,7 @@ jobs:
           cp "out/release/pwnbox-${VERSION}-darwin-${{ matrix.arch }}.zip" \
             "out/release/pwnbox-full-setup-${VERSION}-darwin-${{ matrix.arch }}.zip" \
             "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json" \
+            "out/platform-meta/qemu-lock-darwin-${{ matrix.arch }}.json" \
             "out/platform-meta/components-darwin-${{ matrix.arch }}.json" \
             out/platform-artifact/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -302,12 +253,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12.10"
-      - name: Install Linux build and QEMU dependencies
+      - name: Install Linux app build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libgtk-3-dev libwebkit2gtk-4.1-dev \
-            qemu-system-x86 qemu-utils seabios
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Resolve version and source epoch
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -378,25 +327,61 @@ jobs:
           gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
             --dir out/component-assets \
             --pattern "$KERNEL_ASSET" --pattern "$IMAGE_ASSET"
-      - name: Stage native QEMU and full assets
+      - name: Download locked native QEMU and materialize full assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          python scripts/stage-qemu.py \
-            --platform linux-amd64 \
+          platform="linux-amd64"
+          mkdir -p out/qemu-component-download out/platform-meta
+          python scripts/qemu-component.py select-lock \
+            --lock scripts/qemu-components.lock.json \
+            --platform "$platform" \
+            --output "out/platform-meta/qemu-lock-$platform.json"
+          python - "out/platform-meta/qemu-lock-$platform.json" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"QEMU_COMPONENT_TAG={lock['releaseTag']}\n")
+              output.write(f"QEMU_COMPONENT_ASSET={lock['archive']['asset']}\n")
+          PY
+          gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
+            --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
+          python scripts/qemu-component.py verify-archive \
+            --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
+            --lock-entry "out/platform-meta/qemu-lock-$platform.json"
+          python scripts/qemu-component.py extract \
+            --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
+            --lock-entry "out/platform-meta/qemu-lock-$platform.json" \
+            --output out/qemu-component
+          mv out/qemu-component/qemu out/qemu-payload
+          cp out/qemu-component/component-metadata.json \
+            "out/platform-meta/qemu-$platform.json"
+          python scripts/stage-qemu.py verify \
+            --platform "$platform" \
             --output out/qemu-payload \
-            --metadata out/platform-meta/qemu-linux-amd64.json
+            --metadata "out/platform-meta/qemu-$platform.json"
           python scripts/platform-components.py \
-            --platform linux-amd64 \
-            --qemu-metadata out/platform-meta/qemu-linux-amd64.json \
-            --output out/platform-meta/components-linux-amd64.json \
-            --snapshot-output out/platform-meta/full-snapshot-linux-amd64.json \
+            --platform "$platform" \
+            --qemu-metadata "out/platform-meta/qemu-$platform.json" \
+            --output "out/platform-meta/components-$platform.json" \
+            --snapshot-output "out/platform-meta/full-snapshot-$platform.json" \
             --slim-snapshot-output app/manifest_snapshot.json
+          python scripts/qemu-component.py verify-fragment \
+            --lock-entry "out/platform-meta/qemu-lock-$platform.json" \
+            --metadata "out/platform-meta/qemu-$platform.json" \
+            --fragment "out/platform-meta/components-$platform.json"
           python scripts/materialize-full-assets.py \
-            --platform linux-amd64 \
-            --fragment out/platform-meta/components-linux-amd64.json \
+            --platform "$platform" \
+            --fragment "out/platform-meta/components-$platform.json" \
             --kernel-archive "out/component-assets/$KERNEL_ASSET" \
             --image "out/component-assets/$IMAGE_ASSET" \
             --output out/full-assets \
-            --metadata out/platform-meta/assets-linux-amd64.json
+            --metadata "out/platform-meta/assets-$platform.json"
       - name: Install pinned Wails CLI
         run: |
           go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
@@ -430,6 +415,7 @@ jobs:
           cp "out/release/pwnbox-${VERSION}-linux-amd64.tar.gz" \
             "out/release/pwnbox-full-setup-${VERSION}-linux-amd64.tar.gz" \
             out/platform-meta/qemu-linux-amd64.json \
+            out/platform-meta/qemu-lock-linux-amd64.json \
             out/platform-meta/components-linux-amd64.json \
             out/platform-artifact/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -984,14 +970,22 @@ jobs:
 
           windows_by_id = {node["id"]: node for node in components}
 
-          # Platform jobs build native QEMU and validate their component fragments before
-          # embedding the same fragment into the app. Re-validate the transported JSON here.
+          # Platform jobs consume locked native QEMU components and validate their fragments
+          # before embedding them into the app. Re-validate the transported JSON here.
           import importlib.util
           component_spec = importlib.util.spec_from_file_location(
               "platform_components", "scripts/platform-components.py"
           )
           platform_components = importlib.util.module_from_spec(component_spec)
           component_spec.loader.exec_module(platform_components)
+          qemu_spec = importlib.util.spec_from_file_location(
+              "qemu_component", "scripts/qemu-component.py"
+          )
+          qemu_component = importlib.util.module_from_spec(qemu_spec)
+          qemu_spec.loader.exec_module(qemu_component)
+          qemu_lock_set = qemu_component.load_total_lock(
+              "scripts/qemu-components.lock.json"
+          )
 
           release = Path("out/release")
           if release.exists():
@@ -1011,9 +1005,19 @@ jobs:
               source = Path("out/platform") / filename
               full_source = Path("out/platform") / full_filename
               fragment_path = Path("out/platform") / f"components-{channel_key}.json"
-              for candidate in (source, full_source, fragment_path):
+              qemu_metadata_path = Path("out/platform") / f"qemu-{channel_key}.json"
+              qemu_lock_path = Path("out/platform") / f"qemu-lock-{channel_key}.json"
+              for candidate in (
+                      source, full_source, fragment_path,
+                      qemu_metadata_path, qemu_lock_path):
                   if not candidate.is_file():
                       raise SystemExit(f"missing platform candidate: {candidate}")
+              transported_qemu_lock = qemu_component.load_lock(qemu_lock_path)
+              if transported_qemu_lock != qemu_lock_set["platforms"][channel_key]:
+                  raise SystemExit(f"{channel_key} QEMU lock differs from tracked lock")
+              qemu_component.verify_fragment(
+                  qemu_lock_path, qemu_metadata_path, fragment_path
+              )
               fragment = platform_components.read_json(
                   fragment_path, f"{channel_key} component fragment"
               )
@@ -1151,6 +1155,7 @@ jobs:
           python - <<'PY'
           import copy
           import hashlib
+          import importlib.util
           import json
           import os
           import re
@@ -1164,6 +1169,14 @@ jobs:
           index = json.loads(Path("out/state/artifacts.json").read_text(encoding="utf-8"))
           previous = json.loads(Path("out/state/previous.json").read_text(encoding="utf-8"))
           versions = json.loads(Path("scripts/components.json").read_text(encoding="utf-8"))
+          qemu_spec = importlib.util.spec_from_file_location(
+              "qemu_component", "scripts/qemu-component.py"
+          )
+          qemu_component = importlib.util.module_from_spec(qemu_spec)
+          qemu_spec.loader.exec_module(qemu_component)
+          qemu_lock_set = qemu_component.load_total_lock(
+              "scripts/qemu-components.lock.json"
+          )
 
           if manifest_path.read_bytes() != Path("out/release/manifest.json").read_bytes():
               raise SystemExit("release manifest differs from the generated manifest")
@@ -1313,11 +1326,16 @@ jobs:
                   if external[cid] != windows_by_id[cid]:
                       raise SystemExit(f"{channel_key} must share the Windows {cid} asset")
 
-              transported = json.loads(
-                  (Path("out/platform") / f"components-{channel_key}.json").read_text(
-                      encoding="utf-8"
-                  )
+              qemu_metadata_path = Path("out/platform") / f"qemu-{channel_key}.json"
+              qemu_lock_path = Path("out/platform") / f"qemu-lock-{channel_key}.json"
+              fragment_path = Path("out/platform") / f"components-{channel_key}.json"
+              transported_qemu_lock = qemu_component.load_lock(qemu_lock_path)
+              if transported_qemu_lock != qemu_lock_set["platforms"][channel_key]:
+                  raise SystemExit(f"{channel_key} QEMU lock differs from tracked lock")
+              qemu_component.verify_fragment(
+                  qemu_lock_path, qemu_metadata_path, fragment_path
               )
+              transported = json.loads(fragment_path.read_text(encoding="utf-8"))
               transported_components = copy.deepcopy(transported.get("components") or [])
               for node in transported_components:
                   node.pop("source", None)

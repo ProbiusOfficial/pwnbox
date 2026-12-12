@@ -41,7 +41,7 @@ scripts/build-linux.sh 0.1.3 --arch amd64 --dry-run
 | Go | 精确 1.27.5 | app、runtime、guest-agent 三个 `go.mod` 的语言基线均为 1.26；本地、CI 与发布构建统一校验 `toolchain go1.27.5` |
 | Wails CLI | v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`；Linux app 通过 Wails 链接 WebKitGTK |
 | WebView2 / WebKit2GTK | 系统自带 / 4.1 | Windows 10/11 默认有；Linux 需 `libgtk-3-dev` + `libwebkit2gtk-4.1-dev`（Arch 为 `gtk3` + `webkit2gtk-4.1`） |
-| QEMU | 随平台包管理渠道 | Windows 沿用现有 8.2 组件包；macOS/Linux 瘦包可用系统 QEMU，full 分别从原生 Homebrew 或 Ubuntu 22.04 dpkg 便携化（Linux 推荐启用 KVM） |
+| QEMU | 版本化组件 | Windows 沿用现有组件包；macOS/Linux 原生组件由独立 workflow 一次性 stage、验证和发布，app release 按 `qemu-components.lock.json` 下载复用（Linux 推荐启用 KVM） |
 | Python | 3.9+ | `scripts/build.py`、Linux wrapper 和镜像脚本使用；只用标准库 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包，没有构建步骤。
@@ -149,8 +149,8 @@ out/stage/pwnbox_linux_arm64
 
 Linux 当前不提供提权自更新。Release 保留瘦包
 `pwnbox-<v>-linux-amd64.tar.gz`（app + `runtime_linux_amd64`），同时提供 full
-`pwnbox-full-setup-<v>-linux-amd64.tar.gz`（另含 Ubuntu 22.04 dpkg 便携化 QEMU、amd64
-kernel/initramfs 与 OCI image）。两种形态都仍需系统 WebKitGTK 4.1 GUI 运行库；瘦包 QEMU
+`pwnbox-full-setup-<v>-linux-amd64.tar.gz`（另含独立组件 workflow 在 Ubuntu 22.04 原生
+stage 并锁定的便携 QEMU、amd64 kernel/initramfs 与 OCI image）。两种形态都仍需系统 WebKitGTK 4.1 GUI 运行库；瘦包 QEMU
 可由系统包管理器或组件流程提供。单独的 `pwnbox-runtime-*-win64.zip` 和
 `pwnbox-qemu-*-win64.zip` 仍是 Windows 组件。macOS 瘦包/full 均使用 `.app.zip`，runtime
 内置于 `Contents/MacOS/` 并与主程序一起签名，见 [build-macos.md](build-macos.md)。
@@ -246,9 +246,10 @@ stage/
 └── assets/                            # Windows full 的 boot pair + OCI image
 ```
 
-这些名字可以同时存在；脚本只会重写相同 target 的文件。Unix full 在原生 job 中使用独立
-临时目录：`stage-qemu.py` 输出 `qemu-payload/`，`materialize-full-assets.py` 输出
-`full-assets/assets/`，再交给 `make-platform-package.py`。最终资产为：
+这些名字可以同时存在；脚本只会重写相同 target 的文件。Unix full 在原生 job 中按
+`qemu-components.lock.json` 下载组件，经 `qemu-component.py` 验证和解包后再用
+`stage-qemu.py verify` 复核；`materialize-full-assets.py` 输出 `full-assets/assets/`，最后交给
+`make-platform-package.py`。最终资产为：
 
 | 平台 | 瘦包（channel `app.asset`） | full（可选 `bundles.full.asset`） |
 |---|---|---|

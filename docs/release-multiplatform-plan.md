@@ -13,8 +13,8 @@
 | 决策 | 结论 | 直接后果 |
 |---|---|---|
 | Apple 开发者账号 | 暂无 → 当前 **ad-hoc 签名 + 不公证**，后续再补 Developer ID | `.app.zip` 首次打开需 `xattr` 或「系统设置 → 仍要打开」；Release 必须置顶说明 |
-| macOS QEMU | 瘦包可用系统 Homebrew/组件流程；full 从原生 Homebrew `qemu` 便携化 | Intel/Apple Silicon 分别在原生 runner 收集依赖、固件、来源 metadata 并重新签名 |
-| Linux 基线 | `ubuntu-22.04` + `-tags webkit2_41`（glibc 2.35 + libsoup3） | app 仍需系统 WebKitGTK 4.1；full QEMU 从 Ubuntu 22.04 dpkg 包便携化 |
+| macOS QEMU | 瘦包可用系统 Homebrew/组件流程；full 消费独立组件 Release | Intel/Apple Silicon 只在 QEMU 组件 workflow 中原生 stage、锁定和发布一次，app release 下载复用 |
+| Linux 基线 | `ubuntu-22.04` + `-tags webkit2_41`（glibc 2.35 + libsoup3） | app 仍需系统 WebKitGTK 4.1；full QEMU 由独立组件 workflow 在 Ubuntu 22.04 原生 stage 并锁定 |
 | full 内容 | 四个平台均含 app、对应 runtime、平台原生 QEMU、amd64 kernel/initramfs、OCI image | 首装按内嵌快照校验镜像并自动导入，不再要求用户另备镜像 |
 | arm64 客户机 | **不做**，客户机固定 amd64 | kernel / image 仍是单一版本，不出现第二套客户机组件 |
 | 发布通道 | schema 4 `channels` + 可选 `bundles.full`，Release 走 verified draft | `app.asset` 保持瘦包语义；full 有独立资产、哈希和 `includes` 契约 |
@@ -26,9 +26,9 @@
 | 通道 | 瘦包 / `app.asset` | full / `bundles.full.asset` | runtime 与 QEMU | 更新 |
 |---|---|---|---|---|
 | `windows-amd64` | `pwnbox.exe` | `pwnbox-full-setup-<v>-win64.exe` | runtime/QEMU 有独立组件；full 全部内置 | Windows app 可 bsdiff/原地替换 |
-| `darwin-amd64` | `pwnbox-<v>-darwin-amd64.zip` | `pwnbox-full-setup-<v>-darwin-amd64.zip` | 瘦包内置 runtime；full 另含 Homebrew 便携 QEMU | 手动替换 `.app` |
-| `darwin-arm64` | `pwnbox-<v>-darwin-arm64.zip` | `pwnbox-full-setup-<v>-darwin-arm64.zip` | 同上 | 手动替换 `.app` |
-| `linux-amd64` | `pwnbox-<v>-linux-amd64.tar.gz` | `pwnbox-full-setup-<v>-linux-amd64.tar.gz` | 瘦包内置 runtime，QEMU 可由系统/组件流程提供；full 含 dpkg 便携 QEMU | 手动替换 |
+| `darwin-amd64` | `pwnbox-<v>-darwin-amd64.zip` | `pwnbox-full-setup-<v>-darwin-amd64.zip` | 瘦包内置 runtime；full 另含锁定的 Intel 原生 QEMU 组件 | 手动替换 `.app` |
+| `darwin-arm64` | `pwnbox-<v>-darwin-arm64.zip` | `pwnbox-full-setup-<v>-darwin-arm64.zip` | 同上，使用 ARM 原生 QEMU 组件 | 手动替换 `.app` |
+| `linux-amd64` | `pwnbox-<v>-linux-amd64.tar.gz` | `pwnbox-full-setup-<v>-linux-amd64.tar.gz` | 瘦包内置 runtime，QEMU 可由系统/组件流程提供；full 含锁定的 Linux 原生 QEMU 组件 | 手动替换 |
 
 命名规范：
 
@@ -193,9 +193,10 @@ reusable CI ─────────────┼─ macOS arm64：slim + f
 | job | runner | 关键动作 |
 |---|---|---|
 | reusable CI | 各 CI runner | app 单测、runtime/guest-agent 检查、Python 语法与组件快照一致性 |
-| macOS amd64 | `macos-15-intel` | 原生 Homebrew QEMU 便携化；生成平台 fragment 与临时 snapshot；构建、签名并校验 slim/full `.app.zip` |
+| QEMU components | 三个原生 runner | 仅在组件版本变化时 stage、验证、确定性打包、attest 并发布平台 QEMU 组件 |
+| macOS amd64 | `macos-15-intel` | 下载并验证锁定 QEMU 组件；生成平台 fragment；构建、签名并校验 slim/full `.app.zip` |
 | macOS arm64 | `macos-latest` | 同上，目标为原生 arm64 app/runtime 与 x86-64 客户机 QEMU |
-| Linux amd64 | `ubuntu-22.04` | 安装 WebKitGTK 4.1 构建依赖和 dpkg QEMU；生成便携 QEMU；构建 slim/full tar.gz |
+| Linux amd64 | `ubuntu-22.04` | 安装 WebKitGTK 4.1 构建依赖；下载并验证锁定 QEMU 组件；构建 slim/full tar.gz |
 | Windows 汇总 | `windows-latest` | 验证上一版组件锁；构建 Windows app/runtime/full；合并 channels；生成 snapshot、patch、checksums/index；验包并事务式发布 |
 
 Windows 汇总的运行步骤统一用 `shell: bash`；macOS/Linux job 也使用 runner 的原生 bash。
@@ -204,7 +205,8 @@ Windows 汇总的运行步骤统一用 `shell: bash`；macOS/Linux job 也使用
 
 | 脚本 | 职责 |
 |---|---|
-| `scripts/stage-qemu.py` | 只接受目标原生 runner；macOS 从 Homebrew、Linux 从 Ubuntu 22.04 dpkg 收集 x86-64 QEMU、依赖、插件和固件，记录包版本/来源/许可，校验架构、动态依赖、逐文件清单和 `--version`。 |
+| `scripts/stage-qemu.py` | 只接受目标原生 runner；在独立 QEMU 组件 workflow 中从 Homebrew/Ubuntu 收集 x86-64 QEMU、依赖、插件和固件，并在 app release 中复核下载组件。 |
+| `scripts/qemu-component.py` | 确定性封装/验证/解包平台 QEMU ZIP，维护三平台总锁，并交叉验证 metadata 与 platform fragment。 |
 | `scripts/platform-components.py` | 将 QEMU metadata 转成 Unix full fragment；full runtime/QEMU 为 bundled，瘦包 snapshot 的 QEMU 使用 system provider，kernel/image 从已评审 Windows snapshot 复制。 |
 | `scripts/materialize-full-assets.py` | 按 fragment 验证 kernel ZIP 和 OCI tar 的资产级/文件级 size+SHA-256，物化一对 amd64 boot assets 与唯一镜像，生成 full 资产 metadata。 |
 
@@ -242,7 +244,7 @@ kernel/initramfs 和唯一 OCI image；这些成员的 size/SHA-256 必须等于
 ### 5.1 当前 ZIP
 
 当前只发布保留 `.app` 的确定性 ZIP：瘦包和 `pwnbox-full-setup-*-darwin-*.zip`。full 在
-`Contents/MacOS/` 内增加原生 Homebrew 便携 QEMU 与共享 amd64 assets；workflow 解压两种包后
+`Contents/Resources/payload/` 内增加锁定原生 QEMU 组件与共享 amd64 assets；workflow 解压两种包后
 都执行 `codesign --verify --deep --strict`，并对 full QEMU 做 `--version` 冒烟。DMG 是后续可选
 格式，不属于当前资产集合。
 
@@ -278,8 +280,9 @@ Release 文案必须保留这条提示，不能写成已公证或双击即开。
 
 - workflow 在 Ubuntu 22.04 安装 `libgtk-3-dev`、`libwebkit2gtk-4.1-dev`，app 以
   `webkit2_41` 构建。
-- full QEMU 由 `stage-qemu.py` 从 Ubuntu 22.04 dpkg 包便携化，收集非 glibc 动态依赖、插件、
-  Seabios/x86 固件、wrapper、许可和 `SOURCE.txt`。
+- full QEMU 组件由独立 workflow 在 Ubuntu 22.04 通过 `stage-qemu.py` 原生便携化，收集非
+  glibc 动态依赖、插件、Seabios/x86 固件、wrapper、许可和 `SOURCE.txt`；app release 只下载
+  `qemu-components.lock.json` 指定的已验证 ZIP。
 - **full 仍需目标系统提供 WebKitGTK 4.1 GUI 运行库**；便携化只覆盖 QEMU，不把 Wails GUI
   依赖打进 tar.gz。
 - 瘦包还需系统包管理器提供 QEMU，或按组件流程处理。

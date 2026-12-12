@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -39,6 +40,31 @@ class QEMUComponentTests(unittest.TestCase):
     component_version = "9.1.0-r1"
     source_commit = "a" * 40
     runner = "macos-latest"
+
+    def test_importlib_load_from_repository_root(self):
+        root = Path(SCRIPT_DIR).parent
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import importlib.util; "
+                "s=importlib.util.spec_from_file_location('qc', "
+                "'scripts/qemu-component.py'); "
+                "m=importlib.util.module_from_spec(s); "
+                "s.loader.exec_module(m); "
+                "print(','.join(m.SUPPORTED_PLATFORMS))",
+            ],
+            cwd=root,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "darwin-amd64,darwin-arm64,linux-amd64",
+        )
 
     @staticmethod
     def _clone(value):

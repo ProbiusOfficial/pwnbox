@@ -11,10 +11,15 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if os.fspath(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, os.fspath(SCRIPT_DIR))
 
 import artifact_utils as au
 

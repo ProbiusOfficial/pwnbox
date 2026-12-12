@@ -41,16 +41,21 @@ out/state       缓存、metadata 与中间件（artifacts.json、payload-*.zip 
 
 ## 发版顺序（线上）
 
+QEMU components workflow 只在组件 tag 或手动触发时运行：`darwin-amd64`、
+`darwin-arm64`、`linux-amd64` 分别在原生 runner 上 stage 一次，输出确定性 ZIP、metadata、
+逐平台 lock、GitHub asset digest 与 provenance。`qemu-components.lock.json` 经评审提交后，
+app 的 Release workflow 只下载并验证锁定组件，不再重复安装 Homebrew/apt QEMU。
+
 Release workflow 在原生 runner 上分别出包：
 
-1. macOS Intel 使用 `macos-15-intel`，Apple Silicon 使用 `macos-latest`；两者从原生
-   Homebrew QEMU 生成便携树，再输出瘦 `.app.zip` 与 full `.app.zip`。
-2. Linux 使用 Ubuntu 22.04；从 dpkg 包生成便携 QEMU，再输出 app+runtime 瘦包与 full
+1. macOS Intel 使用 `macos-15-intel`，Apple Silicon 使用 `macos-latest`；两者下载并验证
+   锁定 QEMU 组件，再输出瘦 `.app.zip` 与 full `.app.zip`。
+2. Linux 使用 Ubuntu 22.04；下载并验证锁定 QEMU 组件，再输出 app+runtime 瘦包与 full
    `.tar.gz`。
 3. Windows job 验证并复用上一稳定版的组件，构建 app/runtime、Windows full、schema 4
    清单、补丁与精确上传索引。
-4. 汇总 job 校验每个 full 的内部文件及 manifest 哈希，事务式发布 draft，读回资产集合与
-   GitHub digest 后才公开。
+4. 汇总 job 校验 tracked QEMU lock、metadata、fragment、每个 full 的内部文件及 manifest
+   哈希，事务式发布 draft，读回资产集合与 GitHub digest 后才公开。
 
 Unix full 的共享 kernel/image 复用锁是：从已提交的 Windows 内嵌快照取得资产名和文件元数据，
 从上一稳定版下载同名资产，`platform-components.py` 原样复制锁定节点，

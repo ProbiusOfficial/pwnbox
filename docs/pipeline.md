@@ -83,10 +83,12 @@ pwnbox/
 ├── scripts/                          构建 / 发布 / 校验（Python 3.12）
 │   ├── paths.py                      固定 out/ 目录约定
 │   ├── build.py                      Windows 本地入口：runtime/app/release/bundle/publish/...
-│   ├── components.json               组件版本来源（runtime/qemu/kernel/image）
+│   ├── components.json               Windows 组件版本来源（runtime/qemu/kernel/image）
+│   ├── qemu-components.lock.json     三平台原生 QEMU 组件总锁
 │   ├── make-release.py               Windows 组件 + schema 4 manifest + bsdiff
 │   ├── make-installer.py             Windows full 单文件安装器（manifest 精确 payload）
-│   ├── stage-qemu.py                 Homebrew/dpkg → 原生便携 x86-64 QEMU + metadata
+│   ├── stage-qemu.py                 原生 runner 上的 QEMU producer/verifier
+│   ├── qemu-component.py             平台 QEMU 确定性打包、验证、解包与总锁
 │   ├── platform-components.py        QEMU metadata + reviewed snapshot → Unix fragment
 │   ├── materialize-full-assets.py    锁定 kernel/image → full assets + metadata
 │   ├── make-platform-package.py      Unix 瘦包 / full 确定性 ZIP 或 tar.gz
@@ -244,12 +246,12 @@ python scripts/build-pwn-image.py --load
 
 `.github/workflows/release.yml`：
 
-1. **原生矩阵**：macOS Intel 使用 `macos-15-intel`，Apple Silicon 使用 `macos-latest`；
-   Linux 使用 `ubuntu-22.04`；三个 job 都构建瘦包和 full。
-2. **锁定共享资产**：从仓库内 reviewed Windows snapshot 读取 kernel/image 资产名，从上一稳定版
+1. **独立 QEMU 组件**：组件 workflow 在 `macos-15-intel`、`macos-latest`、`ubuntu-22.04`
+   原生 runner 上一次性 stage、验证、确定性打包、attest 并发布；总锁提交到仓库。
+2. **原生矩阵**：app release 的 macOS/Linux job 按总锁下载组件，安全解包并再次执行原生验证，
+   然后构建瘦包和 full。
+3. **锁定共享资产**：从仓库内 reviewed Windows snapshot 读取 kernel/image 资产名，从上一稳定版
    下载同名资产；平台 fragment 保留锁定节点，物化脚本按 size/SHA-256 逐文件验证。
-3. **便携原生 QEMU**：macOS 从 Homebrew formula、Linux 从 Ubuntu 22.04 dpkg 包收集
-   x86-64 QEMU、依赖、插件、固件、许可和 `SOURCE.txt`；执行架构、动态依赖与版本冒烟。
 4. **构建 Unix 包**：瘦包内置 app/runtime；full 另含 QEMU 与 materialized assets。macOS
    full 对嵌套内容逐项签名并递归验证；Linux full 仍要求目标系统 WebKitGTK 4.1。
 5. **验证并组装 Windows**：读取上一稳定版 manifest、SHA256SUMS、GitHub digest 和组件成员，

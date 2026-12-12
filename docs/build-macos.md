@@ -19,7 +19,7 @@ macOS 版与 Windows 版共用同一套 `runtime` 和 `app`，差异只在桌面
 | Go | 精确使用 1.27.5；app、runtime、guest-agent 三个模块的语言基线均为 1.26，发布构建会校验 `toolchain go1.27.5` |
 | Wails CLI v2.17.2 | `go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.2`；脚本会检查 CLI 版本 |
 | Xcode Command Line Tools | `xcode-select --install`，提供 `codesign`、`lipo`、`plutil`、`PlistBuddy` |
-| QEMU | 瘦包构建/运行可 `brew install qemu`；full 由 `stage-qemu.py` 从原生 Homebrew 安装便携化，包内同时带 `qemu-system-x86_64`、`qemu-img`、依赖与 x86 固件 |
+| QEMU | 瘦包构建/运行可 `brew install qemu`；full 下载独立组件 workflow 原生 stage 并按总锁发布的 ZIP，包内同时带 `qemu-system-x86_64`、`qemu-img`、依赖与 x86 固件 |
 | Python 3.9+ | `build-pwn-image.py`、`stage-qemu.py`、`platform-components.py` 与 full 资产脚本使用 |
 
 不需要 Node / npm——前端是纯静态 HTML + JS，用 `//go:embed` 打包。脚本使用 Wails 的
@@ -83,9 +83,9 @@ PWNBOX_MACOS_OUTPUT_DIR="$PWD/out/stage/macos" \
 和 runtime 放在临时位置，完成全部校验后再替换目标架构的旧产物。任一步失败都会删除本次不完整输出并恢复之前的有效 bundle，
 不会因为 Wails 的清理逻辑误删另一架构的产物。
 
-`make-platform-package.py --variant slim|full` 将 bundle 打成确定性 ZIP。Release workflow 的
-Intel job 使用 `macos-15-intel`，Apple Silicon job 使用 `macos-latest`；每个 job 都从该 runner
-的原生 Homebrew QEMU 便携化，最终同时发布：
+`make-platform-package.py --variant slim|full` 将 bundle 打成确定性 ZIP。QEMU components
+workflow 在 `macos-15-intel` 与 Apple Silicon 原生 runner 上分别 stage 并发布锁定组件；app
+Release workflow 下载、验证和解包这些组件，最终同时发布：
 
 ```text
 pwnbox-<版本>-darwin-amd64.zip
@@ -174,8 +174,8 @@ xattr -dr com.apple.quarantine /path/to/pwnbox-arm64.app
 
 ## 组件与镜像
 
-- full：内置同架构 runtime、从原生 Homebrew QEMU 便携化的 x86-64 QEMU、共享 amd64
-  kernel/initramfs 与 OCI 镜像。首装会按内嵌 schema 4 快照中的 image 文件记录校验大小和
+- full：内置同架构 runtime、独立组件 workflow 原生 stage 且经总锁验证的 x86-64 QEMU、共享
+  amd64 kernel/initramfs 与 OCI 镜像。首装会按内嵌 schema 4 快照中的 image 文件记录校验大小和
   SHA-256，daemon 就绪后自动导入；重新安装时也会导入，确保同 tag 的新镜像生效。
 - 瘦包：内置同架构 runtime；QEMU 可由系统 Homebrew 或组件流程提供，kernel/image 可在线下载
   或从离线包导入。
