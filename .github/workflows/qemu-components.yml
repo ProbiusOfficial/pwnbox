@@ -1,0 +1,253 @@
+name: QEMU components
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Native host platform
+        required: true
+        type: choice
+        options:
+          - darwin-amd64
+          - darwin-arm64
+          - linux-amd64
+      component_version:
+        description: Component version including -rN
+        required: true
+        type: string
+      publish:
+        description: Publish an immutable component release
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags: ["component-qemu-*-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      platform: ${{ steps.resolve.outputs.platform }}
+      component_version: ${{ steps.resolve.outputs.component_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      runner: ${{ steps.resolve.outputs.runner }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      source_commit: ${{ steps.resolve.outputs.source_commit }}
+    steps:
+      - name: Resolve component identity
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_COMPONENT_VERSION: ${{ inputs.component_version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          REF_NAME: ${{ github.ref_name }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              match = re.fullmatch(
+                  r"component-qemu-(darwin-amd64|darwin-arm64|linux-amd64)-v(.+)",
+                  os.environ["REF_NAME"],
+              )
+              if match is None:
+                  raise SystemExit("invalid QEMU component tag")
+              platform, component_version = match.groups()
+              publish = True
+          elif event == "workflow_dispatch":
+              platform = os.environ["INPUT_PLATFORM"]
+              component_version = os.environ["INPUT_COMPONENT_VERSION"].strip()
+              publish = os.environ["INPUT_PUBLISH"].lower() == "true"
+          else:
+              raise SystemExit(f"unsupported event: {event}")
+
+          if platform not in {"darwin-amd64", "darwin-arm64", "linux-amd64"}:
+              raise SystemExit(f"invalid platform: {platform!r}")
+          if re.fullmatch(r"[0-9][0-9A-Za-z.+-]*-r[1-9][0-9]*", component_version) is None:
+              raise SystemExit(f"invalid component version: {component_version!r}")
+          source_commit = os.environ["SOURCE_COMMIT"].lower()
+          if re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+              raise SystemExit(f"invalid source commit: {source_commit!r}")
+          runner = {
+              "darwin-amd64": "macos-15-intel",
+              "darwin-arm64": "macos-latest",
+              "linux-amd64": "ubuntu-22.04",
+          }[platform]
+          values = {
+              "platform": platform,
+              "component_version": component_version,
+              "release_tag": f"component-qemu-{platform}-v{component_version}",
+              "runner": runner,
+              "publish": str(publish).lower(),
+              "source_commit": source_commit,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          print(json.dumps(values, sort_keys=True))
+          PY
+
+  build:
+    needs: resolve
+    runs-on: ${{ needs.resolve.outputs.runner }}
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      PLATFORM: ${{ needs.resolve.outputs.platform }}
+      COMPONENT_VERSION: ${{ needs.resolve.outputs.component_version }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+      SOURCE_COMMIT: ${{ needs.resolve.outputs.source_commit }}
+      COMPONENT_RUNNER: ${{ needs.resolve.outputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+      - name: Install pinned Intel QEMU bottle
+        if: needs.resolve.outputs.platform == 'darwin-amd64'
+        run: bash scripts/install-macos-intel-qemu.sh
+      - name: Install pinned Apple Silicon QEMU bottle
+        if: needs.resolve.outputs.platform == 'darwin-arm64'
+        run: bash scripts/install-macos-arm64-qemu.sh
+      - name: Install pinned Ubuntu QEMU packages
+        if: needs.resolve.outputs.platform == 'linux-amd64'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils seabios
+      - name: Stage and verify native QEMU
+        run: |
+          set -euo pipefail
+          python scripts/stage-qemu.py \
+            --platform "$PLATFORM" \
+            --output out/qemu-payload \
+            --metadata out/component-metadata.json
+          python scripts/stage-qemu.py verify \
+            --platform "$PLATFORM" \
+            --output out/qemu-payload \
+            --metadata out/component-metadata.json
+      - name: Pack and verify QEMU component
+        run: |
+          set -euo pipefail
+          asset="pwnbox-qemu-${COMPONENT_VERSION}-${PLATFORM}.zip"
+          lock_asset="${asset%.zip}.lock.json"
+          python scripts/qemu-component.py pack \
+            --platform "$PLATFORM" \
+            --payload out/qemu-payload \
+            --metadata out/component-metadata.json \
+            --component-version "$COMPONENT_VERSION" \
+            --release-tag "$RELEASE_TAG" \
+            --source-commit "$SOURCE_COMMIT" \
+            --runner "$COMPONENT_RUNNER" \
+            --output "out/$asset" \
+            --lock-entry "out/$lock_asset"
+          python scripts/qemu-component.py verify-archive \
+            --archive "out/$asset" \
+            --lock-entry "out/$lock_asset"
+          {
+            echo "ASSET=$asset"
+            echo "LOCK_ASSET=$lock_asset"
+          } >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qemu-component-${{ needs.resolve.outputs.platform }}
+          path: |
+            out/pwnbox-qemu-*.zip
+            out/pwnbox-qemu-*.lock.json
+            out/component-metadata.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Attest QEMU component
+        if: needs.resolve.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/pwnbox-qemu-*.zip
+      - name: Publish immutable component release
+        if: needs.resolve.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          commit = os.environ["SOURCE_COMMIT"]
+          paths = [Path("out") / os.environ["ASSET"], Path("out") / os.environ["LOCK_ASSET"]]
+
+          def gh(arguments, capture=False, check=True):
+              result = subprocess.run(
+                  ["gh", *arguments], text=True, capture_output=capture
+              )
+              if capture:
+                  return result
+              if result.returncode and check:
+                  raise SystemExit(f"gh {' '.join(arguments)} failed")
+              return result
+
+          def local_record(path):
+              with path.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              return path.stat().st_size, f"sha256:{digest}"
+
+          def remote_assets():
+              result = gh([
+                  "release", "view", tag, "--repo", repo,
+                  "--json", "assets,isDraft,isPrerelease,targetCommitish",
+              ], capture=True, check=False)
+              if result.returncode:
+                  return None
+              return json.loads(result.stdout)
+
+          info = remote_assets()
+          if info is None:
+              gh([
+                  "release", "create", tag, "--repo", repo, "--draft",
+                  "--target", commit, "--title", tag,
+                  "--notes", "Versioned native QEMU component. Verify with the accompanying lock entry.",
+                  "--latest=false",
+              ])
+              info = remote_assets()
+          if info is None:
+              raise SystemExit("component release was not created")
+          if str(info.get("targetCommitish") or "").lower() != commit:
+              raise SystemExit("existing component release target differs from source commit")
+
+          remote = {item["name"]: item for item in info.get("assets") or []}
+          for path in paths:
+              size, digest = local_record(path)
+              item = remote.get(path.name)
+              if item is not None and (item.get("size") != size or item.get("digest") != digest):
+                  raise SystemExit(f"immutable component asset differs: {path.name}")
+          gh(["release", "upload", tag, "--repo", repo, "--clobber", *map(str, paths)])
+          info = remote_assets()
+          remote = {item["name"]: item for item in info.get("assets") or []}
+          for path in paths:
+              size, digest = local_record(path)
+              item = remote.get(path.name)
+              if item is None or item.get("state") != "uploaded" or item.get("size") != size or item.get("digest") != digest:
+                  raise SystemExit(f"remote component asset mismatch: {path.name}")
+          gh(["release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease=false", "--latest=false"])
+          info = remote_assets()
+          if info.get("isDraft") or info.get("isPrerelease"):
+              raise SystemExit("component release is not published as stable")
+          print(f"published {tag}: {len(paths)} verified assets")
+          PY
