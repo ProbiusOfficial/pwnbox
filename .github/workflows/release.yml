@@ -40,14 +40,18 @@ jobs:
       contents: read
 
   macos:
-    name: Package macOS ${{ matrix.arch }}
+    name: Package macOS ${{ matrix.arch }} slim + full
     needs: ci
-    runs-on: macos-latest
-    timeout-minutes: 40
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: macos-15-intel
+          - arch: arm64
+            runner: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,33 +74,134 @@ jobs:
           version="${raw#v}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Resolve and download locked shared components
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_FROM: ${{ inputs.from_version }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          target = "v" + os.environ["VERSION"]
+          explicit = os.environ.get("INPUT_FROM", "").strip().lstrip("vV")
+          source = ""
+          if explicit:
+              if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", explicit):
+                  raise SystemExit(f"invalid explicit previous version: {explicit!r}")
+              source = "v" + explicit
+          else:
+              result = subprocess.run([
+                  "gh", "release", "list", "--repo", os.environ["GH_REPO"],
+                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
+              ], check=True, text=True, capture_output=True)
+              for release in json.loads(result.stdout):
+                  tag = str(release.get("tagName") or "")
+                  if (not release.get("isDraft") and not release.get("isPrerelease")
+                          and tag != target
+                          and re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag)):
+                      source = tag
+                      break
+          if not source:
+              raise SystemExit("no previous stable release provides locked full-package components")
+          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          components = (snapshot.get("channels", {}).get("windows-amd64", {})
+                        .get("components") or snapshot.get("components") or [])
+          by_id = {item.get("id"): item for item in components}
+          if list(by_id) != ["runtime", "qemu", "kernel", "image"]:
+              raise SystemExit("tracked Windows snapshot has an invalid component order")
+          values = {
+              "COMPONENT_SOURCE_TAG": source,
+              "KERNEL_ASSET": by_id["kernel"]["asset"],
+              "IMAGE_ASSET": by_id["image"]["asset"],
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          print(f"reusing {source}: {values['KERNEL_ASSET']}, {values['IMAGE_ASSET']}")
+          PY
+          mkdir -p out/component-assets out/platform-meta
+          gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
+            --dir out/component-assets \
+            --pattern "$KERNEL_ASSET" --pattern "$IMAGE_ASSET"
+      - name: Install and stage native QEMU
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          if ! brew list --versions qemu >/dev/null 2>&1; then brew install qemu; fi
+          python scripts/stage-qemu.py \
+            --platform "darwin-${{ matrix.arch }}" \
+            --output out/qemu-payload \
+            --metadata "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json"
+          python scripts/platform-components.py \
+            --platform "darwin-${{ matrix.arch }}" \
+            --qemu-metadata "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json" \
+            --output "out/platform-meta/components-darwin-${{ matrix.arch }}.json" \
+            --snapshot-output "out/platform-meta/full-snapshot-darwin-${{ matrix.arch }}.json" \
+            --slim-snapshot-output app/manifest_snapshot.json
+          python scripts/materialize-full-assets.py \
+            --platform "darwin-${{ matrix.arch }}" \
+            --fragment "out/platform-meta/components-darwin-${{ matrix.arch }}.json" \
+            --kernel-archive "out/component-assets/$KERNEL_ASSET" \
+            --image "out/component-assets/$IMAGE_ASSET" \
+            --output out/full-assets \
+            --metadata "out/platform-meta/assets-darwin-${{ matrix.arch }}.json"
       - name: Install pinned Wails CLI
         run: |
           go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
           [[ "$(wails version 2>&1)" == *"${WAILS_VERSION}"* ]]
-      - name: Build and package .app
+      - name: Build and package slim/full .app
         run: |
           GOARCH="${{ matrix.arch }}" bash scripts/build-macos.sh "$VERSION"
           python scripts/make-platform-package.py \
-            --version "$VERSION" --platform "darwin-${{ matrix.arch }}" \
+            --version "$VERSION" --platform "darwin-${{ matrix.arch }}" --variant slim \
             --input "app/build/bin/pwnbox-${{ matrix.arch }}.app"
-          rm -rf out/verify-macos
-          mkdir -p out/verify-macos
+
+          cp "out/platform-meta/full-snapshot-darwin-${{ matrix.arch }}.json" \
+            app/manifest_snapshot.json
+          PWNBOX_MACOS_OUTPUT_DIR=out/full-macos \
+          PWNBOX_QEMU_PAYLOAD_DIR=out/qemu-payload \
+          PWNBOX_ASSETS_PAYLOAD_DIR=out/full-assets/assets \
+            GOARCH="${{ matrix.arch }}" bash scripts/build-macos.sh "$VERSION"
+          python scripts/make-platform-package.py \
+            --version "$VERSION" --platform "darwin-${{ matrix.arch }}" --variant full \
+            --input "out/full-macos/pwnbox-${{ matrix.arch }}.app"
+
+          rm -rf out/verify-macos out/verify-macos-full
+          mkdir -p out/verify-macos out/verify-macos-full
           ditto -x -k "out/release/pwnbox-${VERSION}-darwin-${{ matrix.arch }}.zip" out/verify-macos
+          ditto -x -k "out/release/pwnbox-full-setup-${VERSION}-darwin-${{ matrix.arch }}.zip" out/verify-macos-full
+          test -x out/verify-macos/pwnbox.app/Contents/MacOS/pwnbox
+          test -x "out/verify-macos/pwnbox.app/Contents/MacOS/runtime_darwin_${{ matrix.arch }}"
+          test -x out/verify-macos-full/pwnbox.app/Contents/MacOS/pwnbox
+          test -x "out/verify-macos-full/pwnbox.app/Contents/MacOS/runtime_darwin_${{ matrix.arch }}"
           codesign --verify --deep --strict out/verify-macos/pwnbox.app
+          codesign --verify --deep --strict out/verify-macos-full/pwnbox.app
+          out/verify-macos-full/pwnbox.app/Contents/Resources/payload/qemu/bin/qemu-system-x86_64 --version
+          out/verify-macos-full/pwnbox.app/Contents/Resources/payload/qemu/bin/qemu-img --version
+
+          mkdir -p out/platform-artifact
+          cp "out/release/pwnbox-${VERSION}-darwin-${{ matrix.arch }}.zip" \
+            "out/release/pwnbox-full-setup-${VERSION}-darwin-${{ matrix.arch }}.zip" \
+            "out/platform-meta/qemu-darwin-${{ matrix.arch }}.json" \
+            "out/platform-meta/components-darwin-${{ matrix.arch }}.json" \
+            out/platform-artifact/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-darwin-${{ matrix.arch }}
-          path: out/release/pwnbox-*-darwin-${{ matrix.arch }}.zip
+          path: out/platform-artifact/*
           if-no-files-found: error
           retention-days: 2
           overwrite: true
 
   linux:
-    name: Package Linux amd64
+    name: Package Linux amd64 slim + full
     needs: ci
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,10 +213,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12.10"
-      - name: Install Linux build dependencies
+      - name: Install Linux build and QEMU dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            qemu-system-x86 qemu-utils seabios
       - name: Resolve version and source epoch
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -123,21 +230,118 @@ jobs:
           version="${raw#v}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Resolve and download locked shared components
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_FROM: ${{ inputs.from_version }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          target = "v" + os.environ["VERSION"]
+          explicit = os.environ.get("INPUT_FROM", "").strip().lstrip("vV")
+          source = ""
+          if explicit:
+              if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", explicit):
+                  raise SystemExit(f"invalid explicit previous version: {explicit!r}")
+              source = "v" + explicit
+          else:
+              result = subprocess.run([
+                  "gh", "release", "list", "--repo", os.environ["GH_REPO"],
+                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
+              ], check=True, text=True, capture_output=True)
+              for release in json.loads(result.stdout):
+                  tag = str(release.get("tagName") or "")
+                  if (not release.get("isDraft") and not release.get("isPrerelease")
+                          and tag != target
+                          and re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag)):
+                      source = tag
+                      break
+          if not source:
+              raise SystemExit("no previous stable release provides locked full-package components")
+          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          components = (snapshot.get("channels", {}).get("windows-amd64", {})
+                        .get("components") or snapshot.get("components") or [])
+          by_id = {item.get("id"): item for item in components}
+          if list(by_id) != ["runtime", "qemu", "kernel", "image"]:
+              raise SystemExit("tracked Windows snapshot has an invalid component order")
+          values = {
+              "COMPONENT_SOURCE_TAG": source,
+              "KERNEL_ASSET": by_id["kernel"]["asset"],
+              "IMAGE_ASSET": by_id["image"]["asset"],
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          print(f"reusing {source}: {values['KERNEL_ASSET']}, {values['IMAGE_ASSET']}")
+          PY
+          mkdir -p out/component-assets out/platform-meta
+          gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
+            --dir out/component-assets \
+            --pattern "$KERNEL_ASSET" --pattern "$IMAGE_ASSET"
+      - name: Stage native QEMU and full assets
+        run: |
+          python scripts/stage-qemu.py \
+            --platform linux-amd64 \
+            --output out/qemu-payload \
+            --metadata out/platform-meta/qemu-linux-amd64.json
+          python scripts/platform-components.py \
+            --platform linux-amd64 \
+            --qemu-metadata out/platform-meta/qemu-linux-amd64.json \
+            --output out/platform-meta/components-linux-amd64.json \
+            --snapshot-output out/platform-meta/full-snapshot-linux-amd64.json \
+            --slim-snapshot-output app/manifest_snapshot.json
+          python scripts/materialize-full-assets.py \
+            --platform linux-amd64 \
+            --fragment out/platform-meta/components-linux-amd64.json \
+            --kernel-archive "out/component-assets/$KERNEL_ASSET" \
+            --image "out/component-assets/$IMAGE_ASSET" \
+            --output out/full-assets \
+            --metadata out/platform-meta/assets-linux-amd64.json
       - name: Install pinned Wails CLI
         run: |
           go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
           [[ "$(wails version 2>&1)" == *"${WAILS_VERSION}"* ]]
-      - name: Build and package Linux desktop
+      - name: Build and package Linux slim/full desktop
         run: |
           scripts/build-linux.sh "$VERSION" --arch amd64
           python scripts/make-platform-package.py \
-            --version "$VERSION" --platform linux-amd64 \
+            --version "$VERSION" --platform linux-amd64 --variant slim \
             --input out/stage/pwnbox_linux_amd64 \
             --runtime out/stage/runtime_linux_amd64
+          cp out/platform-meta/full-snapshot-linux-amd64.json \
+            app/manifest_snapshot.json
+          scripts/build-linux.sh "$VERSION" --arch amd64
+          python scripts/make-platform-package.py \
+            --version "$VERSION" --platform linux-amd64 --variant full \
+            --input out/stage/pwnbox_linux_amd64 \
+            --runtime out/stage/runtime_linux_amd64 \
+            --qemu out/qemu-payload --assets out/full-assets
+
+          rm -rf out/verify-linux-full
+          mkdir -p out/verify-linux-full
+          tar -xzf "out/release/pwnbox-full-setup-${VERSION}-linux-amd64.tar.gz" \
+            -C out/verify-linux-full
+          test -x out/verify-linux-full/pwnbox/pwnbox
+          test -x out/verify-linux-full/pwnbox/runtime_linux_amd64
+          out/verify-linux-full/pwnbox/qemu/bin/qemu-system-x86_64 --version
+          out/verify-linux-full/pwnbox/qemu/bin/qemu-img --version
+
+          mkdir -p out/platform-artifact
+          cp "out/release/pwnbox-${VERSION}-linux-amd64.tar.gz" \
+            "out/release/pwnbox-full-setup-${VERSION}-linux-amd64.tar.gz" \
+            out/platform-meta/qemu-linux-amd64.json \
+            out/platform-meta/components-linux-amd64.json \
+            out/platform-artifact/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-linux-amd64
-          path: out/release/pwnbox-*-linux-amd64.tar.gz
+          path: out/platform-artifact/*
           if-no-files-found: error
           retention-days: 2
           overwrite: true
@@ -146,7 +350,7 @@ jobs:
     name: Assemble and publish multi-platform release
     needs: [ci, macos, linux]
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: write
       id-token: write
@@ -686,26 +890,14 @@ jobs:
 
           windows_by_id = {node["id"]: node for node in components}
 
-          def external_components(channel_key, qemu_hint):
-              runtime_component = {
-                  "id": "runtime", "version": versions["runtime"], "tier": 1,
-                  "required": True, "asset": "", "size": 0, "sha256": "",
-                  "kind": "bundled", "target": "install", "files": [],
-                  "bundled": True, "platforms": [channel_key],
-              }
-              qemu_component = {
-                  "id": "qemu", "version": versions["qemu"], "tier": 2,
-                  "required": True, "asset": "", "size": 0, "sha256": "",
-                  "kind": "system", "target": "data", "files": [],
-                  "provider": "system", "installHint": qemu_hint,
-                  "platforms": [channel_key],
-              }
-              shared = []
-              for cid in ("kernel", "image"):
-                  item = copy.deepcopy(windows_by_id[cid])
-                  item.pop("source", None)
-                  shared.append(item)
-              return [runtime_component, qemu_component, *shared]
+          # Platform jobs build native QEMU and validate their component fragments before
+          # embedding the same fragment into the app. Re-validate the transported JSON here.
+          import importlib.util
+          component_spec = importlib.util.spec_from_file_location(
+              "platform_components", "scripts/platform-components.py"
+          )
+          platform_components = importlib.util.module_from_spec(component_spec)
+          component_spec.loader.exec_module(platform_components)
 
           release = Path("out/release")
           if release.exists():
@@ -713,23 +905,52 @@ jobs:
               shutil.rmtree(release)
           release.mkdir(parents=True)
           platform_channels = {}
-          platform_files = {}
-          for channel_key, filename, package_format, qemu_hint in (
-              ("darwin-amd64", f"pwnbox-{os.environ['VERSION']}-darwin-amd64.zip", "zip", "brew install qemu"),
-              ("darwin-arm64", f"pwnbox-{os.environ['VERSION']}-darwin-arm64.zip", "zip", "brew install qemu"),
-              ("linux-amd64", f"pwnbox-{os.environ['VERSION']}-linux-amd64.tar.gz", "tar.gz", "sudo apt install qemu-system-x86"),
+          platform_files = []
+          for channel_key, filename, full_filename, package_format in (
+              ("darwin-amd64", f"pwnbox-{os.environ['VERSION']}-darwin-amd64.zip",
+               f"pwnbox-full-setup-{os.environ['VERSION']}-darwin-amd64.zip", "zip"),
+              ("darwin-arm64", f"pwnbox-{os.environ['VERSION']}-darwin-arm64.zip",
+               f"pwnbox-full-setup-{os.environ['VERSION']}-darwin-arm64.zip", "zip"),
+              ("linux-amd64", f"pwnbox-{os.environ['VERSION']}-linux-amd64.tar.gz",
+               f"pwnbox-full-setup-{os.environ['VERSION']}-linux-amd64.tar.gz", "tar.gz"),
           ):
               source = Path("out/platform") / filename
-              if not source.is_file():
-                  raise SystemExit(f"missing platform candidate: {source}")
-              platform_files[channel_key] = source
+              full_source = Path("out/platform") / full_filename
+              fragment_path = Path("out/platform") / f"components-{channel_key}.json"
+              for candidate in (source, full_source, fragment_path):
+                  if not candidate.is_file():
+                      raise SystemExit(f"missing platform candidate: {candidate}")
+              fragment = platform_components.read_json(
+                  fragment_path, f"{channel_key} component fragment"
+              )
+              platform_components.validate_platform_fragment(fragment, channel_key)
+              full_component_nodes = copy.deepcopy(fragment["components"])
+              full_by_id = {node["id"]: node for node in full_component_nodes}
+              for cid in ("kernel", "image"):
+                  if full_by_id[cid] != windows_by_id[cid]:
+                      raise SystemExit(
+                          f"{channel_key} fragment does not reuse the locked Windows {cid} node"
+                      )
+              platform_component_nodes = platform_components.build_slim_components(
+                  full_component_nodes, channel_key, versions
+              )
+              platform_files.extend((source, full_source))
               platform_channels[channel_key] = {
                   "app": {
                       "version": os.environ["VERSION"], "asset": filename,
                       "size": source.stat().st_size, "sha256": au.sha256_file(source),
                       "patches": [], "format": package_format, "updateMode": "manual",
                   },
-                  "components": external_components(channel_key, qemu_hint),
+                  "components": platform_component_nodes,
+                  "bundles": {
+                      "full": {
+                          "version": os.environ["VERSION"], "asset": full_filename,
+                          "size": full_source.stat().st_size,
+                          "sha256": au.sha256_file(full_source),
+                          "format": package_format, "updateMode": "manual",
+                          "includes": ["app", "runtime", "qemu", "kernel", "image"],
+                      },
+                  },
               }
 
           channels = {
@@ -746,7 +967,7 @@ jobs:
               "channels": channels,
           }
           au.atomic_write_json(components_out / "manifest.json", manifest)
-          for source in platform_files.values():
+          for source in platform_files:
               au.atomic_copy_file(source, release / source.name)
           for stale in (Path("out/state/artifacts.json"), Path("out/state/.release-state.json")):
               stale.unlink(missing_ok=True)
@@ -834,9 +1055,12 @@ jobs:
           TARGET_SHA: ${{ steps.version.outputs.target_sha }}
         run: |
           python - <<'PY'
+          import copy
+          import hashlib
           import json
           import os
           import re
+          import tarfile
           import zipfile
           from pathlib import Path
 
@@ -884,29 +1108,150 @@ jobs:
               if node.get("platforms") != expected_platforms:
                   raise SystemExit(f"component {node.get('id')} has invalid platforms")
           platform_specs = {
-              "darwin-amd64": (f"pwnbox-{version}-darwin-amd64.zip", "zip"),
-              "darwin-arm64": (f"pwnbox-{version}-darwin-arm64.zip", "zip"),
-              "linux-amd64": (f"pwnbox-{version}-linux-amd64.tar.gz", "tar.gz"),
+              "darwin-amd64": (
+                  f"pwnbox-{version}-darwin-amd64.zip",
+                  f"pwnbox-full-setup-{version}-darwin-amd64.zip", "zip",
+              ),
+              "darwin-arm64": (
+                  f"pwnbox-{version}-darwin-arm64.zip",
+                  f"pwnbox-full-setup-{version}-darwin-arm64.zip", "zip",
+              ),
+              "linux-amd64": (
+                  f"pwnbox-{version}-linux-amd64.tar.gz",
+                  f"pwnbox-full-setup-{version}-linux-amd64.tar.gz", "tar.gz",
+              ),
           }
           windows_by_id = {node["id"]: node for node in components}
-          for channel_key, (asset, package_format) in platform_specs.items():
+          required_qemu = {
+              "qemu/bin/qemu-system-x86_64", "qemu/bin/qemu-img",
+              "qemu/share/qemu/bios-256k.bin",
+          }
+
+          def verify_full_payload(path, package_format, prefix, platform_components):
+              expected = {}
+              by_component = {node["id"]: node for node in platform_components}
+              for record in by_component["qemu"]["files"]:
+                  expected[prefix + record["path"]] = record
+              for record in by_component["kernel"]["files"]:
+                  if record["path"] == "kernels/current":
+                      continue
+                  expected[prefix + "assets/" + record["path"].rsplit("/", 1)[-1]] = record
+              image_record = by_component["image"]["files"][0]
+              expected[prefix + "assets/" + image_record["path"].rsplit("/", 1)[-1]] = image_record
+
+              if package_format == "zip":
+                  archive = zipfile.ZipFile(path)
+                  entries = [info for info in archive.infolist() if not info.is_dir()]
+                  members = {info.filename: info for info in entries}
+                  size_of = lambda member: member.file_size
+                  opener = archive.open
+              elif package_format == "tar.gz":
+                  archive = tarfile.open(path, "r:gz")
+                  entries = [member for member in archive.getmembers() if member.isfile()]
+                  members = {member.name: member for member in entries}
+                  size_of = lambda member: member.size
+                  opener = archive.extractfile
+              else:
+                  raise SystemExit(f"unsupported full package format: {package_format}")
+
+              try:
+                  if len(members) != len(entries):
+                      raise SystemExit(f"duplicate full package member: {path.name}")
+                  for name, record in expected.items():
+                      member = members.get(name)
+                      if member is None:
+                          raise SystemExit(f"full package lacks {name}: {path.name}")
+                      if size_of(member) != record["size"]:
+                          raise SystemExit(f"full package member size mismatch: {path.name}:{name}")
+                      source = opener(member)
+                      if source is None:
+                          raise SystemExit(f"unable to read full package member: {path.name}:{name}")
+                      digest = hashlib.sha256()
+                      with source:
+                          while True:
+                              chunk = source.read(8 << 20)
+                              if not chunk:
+                                  break
+                              digest.update(chunk)
+                      if digest.hexdigest() != record["sha256"]:
+                          raise SystemExit(f"full package member SHA-256 mismatch: {path.name}:{name}")
+              finally:
+                  archive.close()
+
+          for channel_key, (asset, full_asset, package_format) in platform_specs.items():
               platform_channel = channels[channel_key]
               platform_app = platform_channel.get("app") or {}
               if (platform_app.get("version"), platform_app.get("asset"),
                       platform_app.get("format"), platform_app.get("updateMode")) != (
                           version, asset, package_format, "manual"):
                   raise SystemExit(f"invalid {channel_key} app node")
+              full = ((platform_channel.get("bundles") or {}).get("full") or {})
+              if (full.get("version"), full.get("asset"), full.get("format"),
+                      full.get("updateMode"), full.get("includes")) != (
+                          version, full_asset, package_format, "manual",
+                          ["app", "runtime", "qemu", "kernel", "image"]):
+                  raise SystemExit(f"invalid {channel_key} full bundle node")
+              full_path = Path("out/release") / full_asset
+              au.verify_file(full_path, full.get("size"), full.get("sha256"))
+
               platform_components = platform_channel.get("components") or []
               if [node.get("id") for node in platform_components] != ["runtime", "qemu", "kernel", "image"]:
                   raise SystemExit(f"invalid {channel_key} component order")
               external = {node["id"]: node for node in platform_components}
-              if not external["runtime"].get("bundled") or external["runtime"].get("asset"):
+              if (external["runtime"].get("kind"), external["runtime"].get("bundled"),
+                      external["runtime"].get("asset")) != ("bundled", True, ""):
                   raise SystemExit(f"{channel_key} runtime must be bundled")
-              if external["qemu"].get("provider") != "system" or external["qemu"].get("asset"):
-                  raise SystemExit(f"{channel_key} qemu must use the system provider")
+              slim_qemu = external["qemu"]
+              expected_hint = (
+                  "brew install qemu" if channel_key.startswith("darwin-")
+                  else "sudo apt install qemu-system-x86"
+              )
+              if (slim_qemu.get("version"), slim_qemu.get("kind"),
+                      slim_qemu.get("provider"), slim_qemu.get("asset"),
+                      slim_qemu.get("size"), slim_qemu.get("sha256"),
+                      slim_qemu.get("files"), slim_qemu.get("installHint")) != (
+                          versions["qemu"], "system", "system", "", 0, "", [],
+                          expected_hint):
+                  raise SystemExit(f"{channel_key} slim qemu must use the system provider")
+              if "bundled" in slim_qemu:
+                  raise SystemExit(f"{channel_key} slim qemu must not claim bundled content")
               for cid in ("kernel", "image"):
                   if external[cid] != windows_by_id[cid]:
                       raise SystemExit(f"{channel_key} must share the Windows {cid} asset")
+
+              transported = json.loads(
+                  (Path("out/platform") / f"components-{channel_key}.json").read_text(
+                      encoding="utf-8"
+                  )
+              )
+              transported_components = copy.deepcopy(transported.get("components") or [])
+              for node in transported_components:
+                  node.pop("source", None)
+              if transported.get("schema") != 1 or transported.get("platform") != channel_key:
+                  raise SystemExit(f"{channel_key} component fragment identity is invalid")
+              full_by_id = {node.get("id"): node for node in transported_components}
+              full_qemu = full_by_id.get("qemu") or {}
+              full_qemu_files = full_qemu.get("files") or []
+              full_qemu_paths = {item.get("path") for item in full_qemu_files}
+              if (full_qemu.get("kind"), full_qemu.get("bundled"),
+                      full_qemu.get("asset"), full_qemu.get("sha256")) != (
+                          "bundled", True, "", ""):
+                  raise SystemExit(f"{channel_key} full qemu must be bundled")
+              if not required_qemu.issubset(full_qemu_paths):
+                  raise SystemExit(f"{channel_key} full qemu lacks executable/firmware records")
+              if full_qemu.get("size") != sum(
+                      int(item.get("size") or 0) for item in full_qemu_files):
+                  raise SystemExit(f"{channel_key} full qemu size differs from its records")
+              for cid in ("kernel", "image"):
+                  if full_by_id.get(cid) != windows_by_id[cid]:
+                      raise SystemExit(f"{channel_key} full fragment changed {cid}")
+              payload_prefix = (
+                  "pwnbox.app/Contents/Resources/payload/" if channel_key.startswith("darwin-")
+                  else "pwnbox/"
+              )
+              verify_full_payload(
+                  full_path, package_format, payload_prefix, transported_components
+              )
 
           specs = {
               "runtime": (versions["runtime"], f"pwnbox-runtime-{versions['runtime']}-win64.zip", "zip", "install"),
@@ -943,6 +1288,8 @@ jobs:
               "manifest.json", "pwnbox.exe", f"pwnbox-full-setup-{version}-win64.exe",
               "SHA256SUMS.txt", *(node["asset"] for node in components),
               *(node["app"]["asset"] for key, node in channels.items() if key != "windows-amd64"),
+              *(node["bundles"]["full"]["asset"] for key, node in channels.items()
+                if key != "windows-amd64"),
               *patch_names,
           }
           if len(artifact_names) != len(set(artifact_names)) or set(artifact_names) != required_names:
@@ -1126,5 +1473,5 @@ jobs:
           remote_sha = resolve_tag()
           if remote_sha != target_sha:
               raise SystemExit(f"published tag {tag} points to {remote_sha}, expected {target_sha}")
-          print(f"draft transaction complete: {tag}, {len(expected)} verified Windows assets")
+          print(f"draft transaction complete: {tag}, {len(expected)} verified multi-platform assets")
           PY

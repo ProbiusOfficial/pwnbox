@@ -6,6 +6,7 @@
 #
 # 用法：scripts/build-macos.sh [版本号]
 #   GOARCH=amd64 scripts/build-macos.sh 0.1.2
+#   PWNBOX_QEMU_PAYLOAD_DIR=out/qemu PWNBOX_ASSETS_PAYLOAD_DIR=out/assets scripts/build-macos.sh 0.1.2
 #   CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)" scripts/build-macos.sh 0.1.2
 set -euo pipefail
 shopt -s nullglob
@@ -28,6 +29,11 @@ usage() {
   CODESIGN_IDENTITY=-               签名身份，- 表示 ad-hoc（默认）
   CODESIGN_ENTITLEMENTS=文件         可选，主程序/app 的 entitlements
   CODESIGN_RUNTIME_ENTITLEMENTS=文件 可选，runtime 的 entitlements
+  PWNBOX_QEMU_PAYLOAD_DIR=目录       可选，stage-qemu.py 输出根（直接含 bin/lib/share）
+  PWNBOX_ASSETS_PAYLOAD_DIR=目录     可选，直接含 amd64 boot pair 和唯一 *.oci.tar 的根
+
+两个 PWNBOX_*_PAYLOAD_DIR 必须同时提供；提供后构建 full .app，均不提供时保持 thin 构建。
+full 的 LSMinimumSystemVersion 取 macOS 13.0 与 QEMU Mach-O 最大最低系统版本中的较高者。
 
 默认输出：
   app/build/bin/pwnbox-arm64.app 或 app/build/bin/pwnbox-amd64.app
@@ -80,6 +86,148 @@ assert_macos_13() {
     || die "$label 最低系统版本不是 macOS 13.0"
 }
 
+normalize_macos_system_version() {
+  local value="$1"
+  local major
+  local minor
+  local patch
+
+  if [[ ! "$value" =~ ^([0-9]+)(\.([0-9]+))?(\.([0-9]+))?$ ]]; then
+    return 1
+  fi
+  major="$(normalize_version_part "${BASH_REMATCH[1]}")"
+  minor="$(normalize_version_part "${BASH_REMATCH[3]:-0}")"
+  patch="$(normalize_version_part "${BASH_REMATCH[5]:-0}")"
+  printf '%s.%s.%s\n' "$major" "$minor" "$patch"
+}
+
+macos_system_version_is_greater() {
+  local left
+  local right
+  local left_major
+  local left_minor
+  local left_patch
+  local right_major
+  local right_minor
+  local right_patch
+
+  left="$(normalize_macos_system_version "$1")" || return 1
+  right="$(normalize_macos_system_version "$2")" || return 1
+  IFS=. read -r left_major left_minor left_patch <<<"$left"
+  IFS=. read -r right_major right_minor right_patch <<<"$right"
+
+  if (( left_major > right_major )); then
+    return 0
+  elif (( left_major < right_major )); then
+    return 1
+  fi
+  if (( left_major == right_major && left_minor > right_minor )); then
+    return 0
+  elif (( left_major == right_major && left_minor < right_minor )); then
+    return 1
+  fi
+  (( left_patch > right_patch ))
+}
+
+is_macho() {
+  local path="$1"
+  "$LIPO" -archs "$path" >/dev/null 2>&1
+}
+
+macho_min_system_version() {
+  local path="$1"
+  local build_info
+  local key
+  local value
+  local candidate
+  local normalized
+  local maximum=""
+  local old_version_command=0
+
+  build_info="$("$VTOOL" -show-build "$path" 2>/dev/null)" || return 1
+  while read -r key value _; do
+    candidate=""
+    case "$key" in
+      cmd)
+        old_version_command=0
+        if [[ "$value" == "LC_VERSION_MIN_MACOSX" ]]; then
+          old_version_command=1
+        fi
+        ;;
+      minos)
+        candidate="$value"
+        ;;
+      version)
+        if [[ "$old_version_command" -eq 1 ]]; then
+          candidate="$value"
+          old_version_command=0
+        fi
+        ;;
+    esac
+    if [[ -z "$candidate" ]]; then
+      continue
+    fi
+    normalized="$(normalize_macos_system_version "$candidate")" || return 1
+    if [[ -z "$maximum" ]] || macos_system_version_is_greater "$normalized" "$maximum"; then
+      maximum="$normalized"
+    fi
+  done <<<"$build_info"
+
+  [[ -n "$maximum" ]] || return 1
+  printf '%s\n' "$maximum"
+}
+
+derive_full_min_system_version() {
+  local qemu_root="$1"
+  local subtree
+  local path
+  local version
+  local maximum="13.0.0"
+  local qemu_system_seen=0
+  local qemu_img_seen=0
+
+  for subtree in bin lib plugins; do
+    [[ -d "$qemu_root/$subtree" ]] || continue
+    while IFS= read -r -d '' path; do
+      if ! is_macho "$path"; then
+        continue
+      fi
+      if ! version="$(macho_min_system_version "$path")"; then
+        if [[ "$path" == "$qemu_root/bin/qemu-system-x86_64" ||
+          "$path" == "$qemu_root/bin/qemu-img" ]]; then
+          die "QEMU 关键二进制缺少可解析的 Mach-O 最低系统版本：$path"
+        fi
+        continue
+      fi
+      if [[ "$path" == "$qemu_root/bin/qemu-system-x86_64" ]]; then
+        qemu_system_seen=1
+      elif [[ "$path" == "$qemu_root/bin/qemu-img" ]]; then
+        qemu_img_seen=1
+      fi
+      if macos_system_version_is_greater "$version" "$maximum"; then
+        maximum="$version"
+      fi
+    done < <(/usr/bin/find -s "$qemu_root/$subtree" -type f -print0)
+  done
+
+  if [[ "$qemu_system_seen" -ne 1 || "$qemu_img_seen" -ne 1 ]]; then
+    die "QEMU 关键二进制必须是具有可解析最低系统版本的 Mach-O"
+  fi
+  printf '%s\n' "$maximum"
+}
+
+assert_macho_min_system_at_most() {
+  local path="$1"
+  local maximum="$2"
+  local label="$3"
+  local actual
+
+  actual="$(macho_min_system_version "$path")" || die "$label 缺少可解析的 Mach-O 最低系统版本：$path"
+  if macos_system_version_is_greater "$actual" "$maximum"; then
+    die "$label 最低系统版本高于 Info.plist：${actual} > ${maximum}"
+  fi
+}
+
 assert_plist_version() {
   local plist="$1"
   local short_version
@@ -94,6 +242,17 @@ assert_plist_version() {
   fi
 }
 
+assert_plist_min_system_version() {
+  local plist="$1"
+  local expected="$2"
+  local actual
+
+  actual="$("$PLISTBUDDY" -c 'Print :LSMinimumSystemVersion' "$plist" 2>/dev/null)" \
+    || die "Info.plist 缺少 LSMinimumSystemVersion：$plist"
+  [[ "$actual" == "$expected" ]] \
+    || die "Info.plist 最低系统版本校验失败：期望 ${expected}，实际 ${actual}"
+}
+
 resolve_file() {
   local path="$1"
   if [[ "$path" = /* ]]; then
@@ -101,6 +260,127 @@ resolve_file() {
   else
     printf '%s\n' "$ROOT/$path"
   fi
+}
+
+resolve_payload_dir() {
+  local path="$1"
+  local label="$2"
+  local resolved
+
+  path="$(resolve_file "$path")"
+  [[ -d "$path" ]] || die "$label 不存在或不是目录：$path"
+  resolved="$(cd "$path" 2>/dev/null && pwd -P)" || die "无法解析 $label：$path"
+  printf '%s\n' "$resolved"
+}
+
+validate_full_payloads() {
+  local qemu_root="$1"
+  local assets_root="$2"
+
+  "$PYTHON_BIN" - "$qemu_root" "$assets_root" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+BOOT_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+QEMU_REQUIRED = (
+    "bin/qemu-system-x86_64",
+    "bin/qemu-img",
+    "share/qemu/bios-256k.bin",
+)
+QEMU_EXECUTABLES = (
+    "bin/qemu-system-x86_64",
+    "bin/qemu-img",
+)
+
+
+def fail(message):
+    print("full payload 校验失败：" + message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def scan_root(raw, label):
+    root = Path(raw)
+    try:
+        root_info = root.lstat()
+    except OSError as exc:
+        fail(f"{label} 无法读取：{root}: {exc}")
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        fail(f"{label} 必须是无 symlink 的目录：{root}")
+
+    files = {}
+
+    def walk(directory, prefix):
+        try:
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError as exc:
+            fail(f"无法读取 {label}：{directory}: {exc}")
+        for entry in entries:
+            relative = entry.name if not prefix else prefix + "/" + entry.name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                fail(f"无法检查 {label} 条目：{entry.path}: {exc}")
+            if stat.S_ISLNK(info.st_mode):
+                fail(f"{label} 不得含 symlink：{relative}")
+            if stat.S_ISDIR(info.st_mode):
+                walk(Path(entry.path), relative)
+            elif stat.S_ISREG(info.st_mode):
+                files[relative] = stat.S_IMODE(info.st_mode)
+            else:
+                fail(f"{label} 含非普通文件：{relative}")
+
+    walk(root, "")
+    return files
+
+
+qemu_files = scan_root(Path(sys.argv[1]), "QEMU payload")
+assets_files = scan_root(Path(sys.argv[2]), "assets payload")
+
+for relative in QEMU_REQUIRED:
+    if relative not in qemu_files:
+        fail(f"QEMU payload 缺少普通文件：{relative}")
+for relative in QEMU_EXECUTABLES:
+    if not qemu_files[relative] & stat.S_IXUSR:
+        fail(f"QEMU payload 缺少 owner execute 位：{relative}")
+
+initramfs = []
+kernels = []
+for relative in sorted(assets_files):
+    name = relative.rsplit("/", 1)[-1]
+    if name.startswith("initramfs-") and name.endswith("-amd64.img"):
+        version = name[len("initramfs-"):-len("-amd64.img")]
+        if BOOT_VERSION_RE.fullmatch(version) is None:
+            fail(f"amd64 initramfs 文件名无效：{relative}")
+        initramfs.append((version, relative))
+    elif name.startswith("vmlinuz-") and name.endswith("-amd64"):
+        version = name[len("vmlinuz-"):-len("-amd64")]
+        if BOOT_VERSION_RE.fullmatch(version) is None:
+            fail(f"amd64 vmlinuz 文件名无效：{relative}")
+        kernels.append((version, relative))
+
+if len(initramfs) != 1 or len(kernels) != 1:
+    fail(
+        "assets payload 必须恰有一对 amd64 initramfs/vmlinuz："
+        f"initramfs={len(initramfs)}, vmlinuz={len(kernels)}"
+    )
+if initramfs[0][0] != kernels[0][0]:
+    fail(
+        "assets payload 的 amd64 initramfs/vmlinuz 版本不一致："
+        f"{initramfs[0][0]} != {kernels[0][0]}"
+    )
+if "/" in initramfs[0][1] or "/" in kernels[0][1]:
+    fail("assets payload 的 amd64 boot pair 必须直接位于源根")
+
+images = [relative for relative in assets_files if relative.endswith(".oci.tar")]
+if len(images) != 1:
+    fail(f"assets payload 必须恰有一个 *.oci.tar：{len(images)}")
+if "/" in images[0]:
+    fail("assets payload 的 *.oci.tar 必须直接位于源根")
+PY
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -191,6 +471,26 @@ if [[ -n "$RUNTIME_ENTITLEMENTS" ]]; then
   RUNTIME_ENTITLEMENTS="$(resolve_file "$RUNTIME_ENTITLEMENTS")"
   [[ -f "$RUNTIME_ENTITLEMENTS" ]] || die "找不到 runtime entitlements：$RUNTIME_ENTITLEMENTS"
   "$PLUTIL" -lint "$RUNTIME_ENTITLEMENTS" >/dev/null || die "runtime entitlements 不是有效 plist：$RUNTIME_ENTITLEMENTS"
+fi
+
+QEMU_PAYLOAD_INPUT="${PWNBOX_QEMU_PAYLOAD_DIR:-}"
+ASSETS_PAYLOAD_INPUT="${PWNBOX_ASSETS_PAYLOAD_DIR:-}"
+if [[ -n "$QEMU_PAYLOAD_INPUT" && -z "$ASSETS_PAYLOAD_INPUT" ]]; then
+  die "PWNBOX_QEMU_PAYLOAD_DIR 与 PWNBOX_ASSETS_PAYLOAD_DIR 必须同时提供"
+fi
+if [[ -z "$QEMU_PAYLOAD_INPUT" && -n "$ASSETS_PAYLOAD_INPUT" ]]; then
+  die "PWNBOX_QEMU_PAYLOAD_DIR 与 PWNBOX_ASSETS_PAYLOAD_DIR 必须同时提供"
+fi
+
+FULL_BUILD=0
+QEMU_PAYLOAD_DIR=""
+ASSETS_PAYLOAD_DIR=""
+if [[ -n "$QEMU_PAYLOAD_INPUT" ]]; then
+  FULL_BUILD=1
+  QEMU_PAYLOAD_DIR="$(resolve_payload_dir "$QEMU_PAYLOAD_INPUT" "QEMU payload 源根")"
+  ASSETS_PAYLOAD_DIR="$(resolve_payload_dir "$ASSETS_PAYLOAD_INPUT" "assets payload 源根")"
+  validate_full_payloads "$QEMU_PAYLOAD_DIR" "$ASSETS_PAYLOAD_DIR"
+  PLIST_MIN_SYSTEM_VERSION="$(derive_full_min_system_version "$QEMU_PAYLOAD_DIR")"
 fi
 
 APP_DIR="$ROOT/app"
@@ -284,6 +584,33 @@ sign_path() {
   "$CODESIGN" "${args[@]}" "$path"
 }
 
+sign_and_verify_path() {
+  local path="$1"
+  local entitlements="$2"
+
+  sign_path "$path" "$entitlements"
+  "$CODESIGN" --verify --strict "$path"
+}
+
+sign_macho_tree() {
+  local root="$1"
+  local path
+  local -a macho_paths=()
+
+  [[ -d "$root" ]] || return 0
+  while IFS= read -r -d '' path; do
+    if is_macho "$path"; then
+      macho_paths+=("$path")
+    fi
+  done < <(/usr/bin/find -s "$root" -type f -print0)
+
+  if (( ${#macho_paths[@]} > 0 )); then
+    for path in "${macho_paths[@]}"; do
+      sign_and_verify_path "$path" ""
+    done
+  fi
+}
+
 echo "==> 编译桌面端 (darwin/$TARGET_ARCH, $VERSION)"
 (
   cd "$APP_DIR"
@@ -322,22 +649,60 @@ chmod 755 "$RUNTIME_BIN"
 assert_thin_macho "$RUNTIME_BIN" "$TARGET_ARCH" "bundle 内 runtime"
 assert_macos_13 "$RUNTIME_BIN" "bundle 内 runtime"
 
+PAYLOAD_BUNDLE_DIR="$WAILS_APP/Contents/Resources/payload"
+QEMU_BUNDLE_DIR="$PAYLOAD_BUNDLE_DIR/qemu"
+ASSETS_BUNDLE_DIR="$PAYLOAD_BUNDLE_DIR/assets"
+LEGACY_QEMU_BUNDLE_DIR="$WAILS_APP/Contents/MacOS/qemu"
+LEGACY_ASSETS_BUNDLE_DIR="$WAILS_APP/Contents/MacOS/assets"
+if [[ "$FULL_BUILD" -eq 1 ]]; then
+  echo "==> 复制 full QEMU 与 amd64 assets"
+  validate_full_payloads "$QEMU_PAYLOAD_DIR" "$ASSETS_PAYLOAD_DIR"
+  QEMU_MIN_SYSTEM_VERSION_CHECK="$(derive_full_min_system_version "$QEMU_PAYLOAD_DIR")"
+  [[ "$QEMU_MIN_SYSTEM_VERSION_CHECK" == "$PLIST_MIN_SYSTEM_VERSION" ]] \
+    || die "QEMU payload 最低系统版本在构建期间发生变化"
+  assert_thin_macho \
+    "$QEMU_PAYLOAD_DIR/bin/qemu-system-x86_64" "$TARGET_ARCH" "QEMU payload qemu-system-x86_64"
+  assert_thin_macho \
+    "$QEMU_PAYLOAD_DIR/bin/qemu-img" "$TARGET_ARCH" "QEMU payload qemu-img"
+
+  rm -rf "$QEMU_BUNDLE_DIR" "$ASSETS_BUNDLE_DIR" \
+    "$LEGACY_QEMU_BUNDLE_DIR" "$LEGACY_ASSETS_BUNDLE_DIR"
+  mkdir -p "$QEMU_BUNDLE_DIR" "$ASSETS_BUNDLE_DIR"
+  /bin/cp -R "$QEMU_PAYLOAD_DIR/." "$QEMU_BUNDLE_DIR/"
+  /bin/cp -R "$ASSETS_PAYLOAD_DIR/." "$ASSETS_BUNDLE_DIR/"
+  validate_full_payloads "$QEMU_BUNDLE_DIR" "$ASSETS_BUNDLE_DIR"
+  assert_thin_macho \
+    "$QEMU_BUNDLE_DIR/bin/qemu-system-x86_64" "$TARGET_ARCH" "bundle 内 qemu-system-x86_64"
+  assert_thin_macho \
+    "$QEMU_BUNDLE_DIR/bin/qemu-img" "$TARGET_ARCH" "bundle 内 qemu-img"
+fi
+
 "$PLISTBUDDY" -c "Set :CFBundleShortVersionString $BUNDLE_VERSION" "$PLIST" >/dev/null
 "$PLISTBUDDY" -c "Set :CFBundleVersion $BUNDLE_VERSION" "$PLIST" >/dev/null
 "$PLISTBUDDY" -c "Set :LSMinimumSystemVersion $PLIST_MIN_SYSTEM_VERSION" "$PLIST" >/dev/null
 assert_plist_version "$PLIST"
-[[ "$("$PLISTBUDDY" -c 'Print :LSMinimumSystemVersion' "$PLIST")" == "$PLIST_MIN_SYSTEM_VERSION" ]] \
-  || die "LSMinimumSystemVersion 与构建目标不一致"
+assert_plist_min_system_version "$PLIST" "$PLIST_MIN_SYSTEM_VERSION"
 "$PLUTIL" -lint "$PLIST" >/dev/null
 
 echo "==> 签名并校验 (${SIGN_IDENTITY})"
-# 先签嵌套 runtime，再签主程序和外层 bundle；不依赖 --deep 传递签名选项。
-sign_path "$RUNTIME_BIN" "$RUNTIME_ENTITLEMENTS"
-sign_path "$MAIN_BIN" "$APP_ENTITLEMENTS"
-sign_path "$WAILS_APP" "$APP_ENTITLEMENTS"
-"$CODESIGN" --verify --strict "$RUNTIME_BIN"
-"$CODESIGN" --verify --strict "$MAIN_BIN"
-"$CODESIGN" --verify --deep --strict "$WAILS_APP"
+# 从嵌套代码到外层逐项签名；不依赖 --deep 传递签名选项。
+if [[ "$FULL_BUILD" -eq 1 ]]; then
+  # Resources/payload 中的普通数据由外层 app 签名 seal，只独签其中的 Mach-O。
+  sign_macho_tree "$QEMU_BUNDLE_DIR/lib"
+  sign_macho_tree "$QEMU_BUNDLE_DIR/plugins"
+  sign_macho_tree "$QEMU_BUNDLE_DIR/bin"
+  sign_and_verify_path "$RUNTIME_BIN" "$RUNTIME_ENTITLEMENTS"
+  sign_and_verify_path "$MAIN_BIN" "$APP_ENTITLEMENTS"
+  sign_and_verify_path "$WAILS_APP" "$APP_ENTITLEMENTS"
+  "$CODESIGN" --verify --deep --strict "$WAILS_APP"
+else
+  sign_path "$RUNTIME_BIN" "$RUNTIME_ENTITLEMENTS"
+  sign_path "$MAIN_BIN" "$APP_ENTITLEMENTS"
+  sign_path "$WAILS_APP" "$APP_ENTITLEMENTS"
+  "$CODESIGN" --verify --strict "$RUNTIME_BIN"
+  "$CODESIGN" --verify --strict "$MAIN_BIN"
+  "$CODESIGN" --verify --deep --strict "$WAILS_APP"
+fi
 
 # 先完成全部校验，再替换已有的架构化产物。
 if [[ -e "$FINAL_APP" || -L "$FINAL_APP" ]]; then
@@ -361,7 +726,22 @@ assert_macos_13 "$FINAL_MAIN_BIN" "最终 Wails 主程序"
 assert_thin_macho "$FINAL_RUNTIME_BIN" "$TARGET_ARCH" "最终 bundle 内 runtime"
 assert_macos_13 "$FINAL_RUNTIME_BIN" "最终 bundle 内 runtime"
 assert_plist_version "$FINAL_PLIST"
+assert_plist_min_system_version "$FINAL_PLIST" "$PLIST_MIN_SYSTEM_VERSION"
 "$PLUTIL" -lint "$FINAL_PLIST" >/dev/null
+if [[ "$FULL_BUILD" -eq 1 ]]; then
+  FINAL_PAYLOAD_DIR="$FINAL_APP/Contents/Resources/payload"
+  FINAL_QEMU_DIR="$FINAL_PAYLOAD_DIR/qemu"
+  FINAL_ASSETS_DIR="$FINAL_PAYLOAD_DIR/assets"
+  validate_full_payloads "$FINAL_QEMU_DIR" "$FINAL_ASSETS_DIR"
+  assert_thin_macho \
+    "$FINAL_QEMU_DIR/bin/qemu-system-x86_64" "$TARGET_ARCH" "最终 bundle 内 qemu-system-x86_64"
+  assert_thin_macho \
+    "$FINAL_QEMU_DIR/bin/qemu-img" "$TARGET_ARCH" "最终 bundle 内 qemu-img"
+  assert_macho_min_system_at_most \
+    "$FINAL_QEMU_DIR/bin/qemu-system-x86_64" "$PLIST_MIN_SYSTEM_VERSION" "最终 qemu-system-x86_64"
+  assert_macho_min_system_at_most \
+    "$FINAL_QEMU_DIR/bin/qemu-img" "$PLIST_MIN_SYSTEM_VERSION" "最终 qemu-img"
+fi
 "$CODESIGN" --verify --deep --strict "$FINAL_APP"
 if [[ "$DEFAULT_OUTPUT" -eq 1 ]]; then
   "$CODESIGN" --verify --deep --strict "$LEGACY_APP"
@@ -381,7 +761,12 @@ printf '架构：darwin/%s；runtime：%s\n' "$TARGET_ARCH" "$RUNTIME_NAME"
 if [[ "$DEFAULT_OUTPUT" -eq 1 ]]; then
   printf '兼容入口：%s\n' "$LEGACY_APP"
 fi
-printf '首次启动前请确认已安装 QEMU：brew install qemu\n'
+if [[ "$FULL_BUILD" -eq 1 ]]; then
+  printf '模式：full（已内置 QEMU 与 amd64 assets）\n'
+  printf '最低系统版本：macOS %s\n' "$PLIST_MIN_SYSTEM_VERSION"
+else
+  printf '首次启动前请确认已安装 QEMU：brew install qemu\n'
+fi
 printf '数据目录：~/Library/Application Support/pwnbox/data\n'
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
   printf '跨机器拷贝如被 Gatekeeper 拦截：xattr -dr com.apple.quarantine %s\n' "$FINAL_APP"
