@@ -49,6 +49,11 @@ type VMState struct {
 type Daemon struct {
 	stateDir string // ~/.helloctf/vms/
 
+	stateMu sync.RWMutex
+
+	lifecycleMu sync.Mutex
+	lifecycle   map[string]*sync.Mutex
+
 	touchMu sync.Mutex
 	touchAt map[string]time.Time // in-memory LastActive (debounced disk writes)
 }
@@ -81,6 +86,22 @@ func NewDaemon(stateDir string) *Daemon {
 	go d.touchFlushLoop()
 	daemonInstances[key] = d
 	return d
+}
+
+func (d *Daemon) lockVM(name string) func() {
+	d.lifecycleMu.Lock()
+	if d.lifecycle == nil {
+		d.lifecycle = make(map[string]*sync.Mutex)
+	}
+	lock := d.lifecycle[name]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		d.lifecycle[name] = lock
+	}
+	d.lifecycleMu.Unlock()
+
+	lock.Lock()
+	return lock.Unlock
 }
 
 func DefaultStateDir() string {
@@ -127,10 +148,14 @@ func validateVMName(name string) error {
 	if name == "" {
 		return fmt.Errorf("VM name is required")
 	}
-	if name == "." || name == ".." || filepath.Base(name) != name {
-		return fmt.Errorf("invalid VM name %q", name)
-	}
-	if strings.ContainsAny(name, `/\`) {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		if i > 0 && (c == '-' || c == '_' || c == '.') {
+			continue
+		}
 		return fmt.Errorf("invalid VM name %q", name)
 	}
 	return nil
@@ -207,12 +232,14 @@ func (d *Daemon) Start(name, kernelPath, initrdPath, arch string, memory int64, 
 	if err := validateVMName(name); err != nil {
 		return nil, nil, err
 	}
+	unlock := d.lockVM(name)
+	defer unlock()
 
 	if state, err := d.GetState(name); err == nil {
 		if d.isAlive(state.PID) {
 			return nil, nil, fmt.Errorf("VM %s already running (PID %d)", name, state.PID)
 		}
-		d.teardownVM(name, state.AgentPort)
+		d.teardownVMLocked(state)
 	}
 
 	// 确定架构；显式未知值不能回退到宿主架构。
@@ -415,15 +442,16 @@ func (d *Daemon) runQEMU(name, qemuBin string, args []string, qemuAccel, arch st
 		return nil, nil, fmt.Errorf("save state: %w", err)
 	}
 
+	instance := *state
 	exited := make(chan struct{})
 	go func() {
 		<-cmdWait
 		close(exited)
-		d.teardownVM(name, agentPort)
+		d.teardownVM(&instance)
 	}()
 
-	if state.IdleTimeout > 0 {
-		go d.idleWatcher(name, state.IdleTimeout)
+	if instance.IdleTimeout > 0 {
+		go d.idleWatcher(&instance)
 	}
 
 	return state, exited, nil
@@ -657,31 +685,54 @@ func startQEMUFallback(qemuBin string, args []string, logFile string, failedAcce
 
 // Stop 停止 VM
 func (d *Daemon) Stop(name string) error {
+	if err := validateVMName(name); err != nil {
+		return err
+	}
+	unlock := d.lockVM(name)
+	defer unlock()
+
 	state, err := d.GetState(name)
 	if err != nil {
 		return fmt.Errorf("VM %s not found", name)
 	}
+	return d.stopVMLocked(state)
+}
 
+func (d *Daemon) stopVMLocked(state *VMState) error {
 	if !d.qemuProcessMatchesState(state) {
-		d.teardownVM(name, state.AgentPort)
-		return fmt.Errorf("VM %s not running (stale state cleaned)", name)
+		d.teardownVMLocked(state)
+		return fmt.Errorf("VM %s not running (stale state cleaned)", state.Name)
 	}
 
 	// 直接终止 QEMU 会丢失 page cache（来宾刚写入的文件重启后内容为空）。
 	// 因此先触发来宾 sync 并自行 poweroff，超时未退出时才回退到强制终止。
 	d.gracefulGuestShutdown(state, 6*time.Second)
 	if !d.isAlive(state.PID) {
-		d.teardownVM(name, state.AgentPort)
+		d.teardownVMLocked(state)
 		return nil
 	}
 	if err := killProcess(state.PID); err != nil {
-		return fmt.Errorf("stop VM %s: %w", name, err)
+		return fmt.Errorf("stop VM %s: %w", state.Name, err)
 	}
 	if d.isAlive(state.PID) {
-		return fmt.Errorf("stop VM %s: process %d is still running", name, state.PID)
+		return fmt.Errorf("stop VM %s: process %d is still running", state.Name, state.PID)
 	}
-	d.teardownVM(name, state.AgentPort)
+	d.teardownVMLocked(state)
 	return nil
+}
+
+func (d *Daemon) stopVMIfMatches(expected *VMState) error {
+	if expected == nil {
+		return nil
+	}
+	unlock := d.lockVM(expected.Name)
+	defer unlock()
+
+	current, err := d.GetState(expected.Name)
+	if err != nil || !sameVMIdentity(current, expected) {
+		return nil
+	}
+	return d.stopVMLocked(current)
 }
 
 // gracefulGuestShutdown 通过 guest agent 先落盘再尝试干净关机。
@@ -712,6 +763,12 @@ func (d *Daemon) gracefulGuestShutdown(state *VMState, wait time.Duration) {
 
 // GetState 获取 VM 状态
 func (d *Daemon) GetState(name string) (*VMState, error) {
+	d.stateMu.RLock()
+	defer d.stateMu.RUnlock()
+	return d.getStateLocked(name)
+}
+
+func (d *Daemon) getStateLocked(name string) (*VMState, error) {
 	path, err := d.containedPath(name, ".json")
 	if err != nil {
 		return nil, err
@@ -730,13 +787,19 @@ func (d *Daemon) GetState(name string) (*VMState, error) {
 
 // IsRunning 检查 VM 是否运行中
 func (d *Daemon) IsRunning(name string) bool {
+	if validateVMName(name) != nil {
+		return false
+	}
+	unlock := d.lockVM(name)
+	defer unlock()
+
 	state, err := d.GetState(name)
 	if err != nil {
 		return false
 	}
 	alive := d.isAlive(state.PID)
 	if !alive {
-		d.teardownVM(name, state.AgentPort) // 清理过期状态
+		d.teardownVMLocked(state) // 清理过期状态
 	}
 	return alive
 }
@@ -765,18 +828,30 @@ func (d *Daemon) List() []*VMState {
 
 // GetAgentPort 获取 VM 的 Agent 端口（检查是否存活）
 func (d *Daemon) GetAgentPort(name string) (int, error) {
+	if err := validateVMName(name); err != nil {
+		return 0, err
+	}
+	unlock := d.lockVM(name)
+	defer unlock()
+
 	state, err := d.GetState(name)
 	if err != nil {
 		return 0, err
 	}
 	if !d.isAlive(state.PID) {
-		d.teardownVM(name, state.AgentPort)
+		d.teardownVMLocked(state)
 		return 0, fmt.Errorf("VM %s not running", name)
 	}
 	return state.AgentPort, nil
 }
 
 func (d *Daemon) saveState(state *VMState) error {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	return d.saveStateLocked(state)
+}
+
+func (d *Daemon) saveStateLocked(state *VMState) error {
 	path, err := d.containedPath(state.Name, ".json")
 	if err != nil {
 		return err
@@ -818,6 +893,12 @@ func (d *Daemon) saveState(state *VMState) error {
 }
 
 func (d *Daemon) removeState(name string) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.removeStateLocked(name)
+}
+
+func (d *Daemon) removeStateLocked(name string) {
 	d.touchMu.Lock()
 	if d.touchAt != nil {
 		delete(d.touchAt, name)
@@ -831,7 +912,13 @@ func (d *Daemon) removeState(name string) {
 
 func (d *Daemon) cleanupRuntimeFiles(name string) {
 	state, err := d.GetState(name)
-	if err != nil {
+	if err == nil {
+		d.cleanupRuntimeFilesForState(state)
+	}
+}
+
+func (d *Daemon) cleanupRuntimeFilesForState(state *VMState) {
+	if state == nil {
 		return
 	}
 	if state.LogFile != "" {
@@ -841,22 +928,50 @@ func (d *Daemon) cleanupRuntimeFiles(name string) {
 	}
 	// 磁盘 (.qcow2) 保留，下次启动复用其中的 containerd 镜像，避免重新拉取
 	for _, ext := range []string{".agent-token", ".log", ".monitor.sock", ".restore.qcow2"} {
-		if path, err := d.containedPath(name, ext); err == nil {
+		if path, err := d.containedPath(state.Name, ext); err == nil {
 			_ = os.Remove(path)
 		}
 	}
 }
 
-// teardownVM 清理 VM 的 token、日志和状态文件（保留磁盘），并通知调用方清理连接缓存。
-func (d *Daemon) teardownVM(name string, agentPort int) {
-	d.cleanupRuntimeFiles(name)
-	d.removeState(name)
-	if OnVMTeardown != nil {
-		OnVMTeardown(name, agentPort)
+func sameVMIdentity(a, b *VMState) bool {
+	return a != nil && b != nil &&
+		a.Name == b.Name && a.PID == b.PID && a.AgentToken == b.AgentToken
+}
+
+// teardownVM 仅清理 expected 对应的 VM 实例，避免旧 watcher 删除同名新实例。
+func (d *Daemon) teardownVM(expected *VMState) bool {
+	if expected == nil || validateVMName(expected.Name) != nil {
+		return false
 	}
+	unlock := d.lockVM(expected.Name)
+	defer unlock()
+	return d.teardownVMLocked(expected)
+}
+
+func (d *Daemon) teardownVMLocked(expected *VMState) bool {
+	if expected == nil {
+		return false
+	}
+	d.stateMu.Lock()
+	current, err := d.getStateLocked(expected.Name)
+	if err != nil || !sameVMIdentity(current, expected) {
+		d.stateMu.Unlock()
+		return false
+	}
+	d.cleanupRuntimeFilesForState(current)
+	d.removeStateLocked(current.Name)
+	d.stateMu.Unlock()
+
+	if OnVMTeardown != nil {
+		OnVMTeardown(current.Name, current.AgentPort)
+	}
+	return true
 }
 
 func (d *Daemon) stateMtime(name string) time.Time {
+	d.stateMu.RLock()
+	defer d.stateMu.RUnlock()
 	path, err := d.containedPath(name, ".json")
 	if err != nil {
 		return time.Time{}
@@ -1045,15 +1160,18 @@ func (d *Daemon) flushTouches() {
 
 	var dead []string
 	for name, t := range snapshot {
+		unlock := d.lockVM(name)
 		state, err := d.GetState(name)
 		if err != nil || !d.isAlive(state.PID) {
 			dead = append(dead, name)
+			unlock()
 			continue
 		}
 		if t.After(state.LastActive) {
 			state.LastActive = t
 			_ = d.saveState(state)
 		}
+		unlock()
 	}
 
 	if len(dead) > 0 {
@@ -1075,24 +1193,27 @@ func (d *Daemon) effectiveLastActive(name string, disk time.Time) time.Time {
 }
 
 // idleWatcher 后台检查 VM 空闲超时
-func (d *Daemon) idleWatcher(name string, timeout time.Duration) {
+func (d *Daemon) idleWatcher(owner *VMState) {
+	if owner == nil {
+		return
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		state, err := d.GetState(name)
-		if err != nil || !d.isAlive(state.PID) {
+		state, err := d.GetState(owner.Name)
+		if err != nil || !sameVMIdentity(state, owner) || !d.isAlive(state.PID) {
 			return
 		}
 
-		last := d.effectiveLastActive(name, state.LastActive)
+		last := d.effectiveLastActive(owner.Name, state.LastActive)
 		idle := time.Since(last)
-		if idle >= timeout {
+		if idle >= owner.IdleTimeout {
 			if guestHasRunningContainers(state.AgentPort, state.AgentToken) {
 				continue
 			}
-			fmt.Printf("[idle-watcher] VM %s idle for %v, stopping...\n", name, idle.Round(time.Second))
-			d.Stop(name)
+			fmt.Printf("[idle-watcher] VM %s idle for %v, stopping...\n", owner.Name, idle.Round(time.Second))
+			_ = d.stopVMIfMatches(owner)
 			return
 		}
 	}

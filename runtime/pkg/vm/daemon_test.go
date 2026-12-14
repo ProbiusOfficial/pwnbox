@@ -16,9 +16,22 @@ func TestDaemonRejectsUnsafeVMNames(t *testing.T) {
 		"",
 		".",
 		"..",
+		".hidden",
+		"-leading",
+		"_leading",
 		"../escape",
 		"nested/name",
 		`nested\name`,
+		"with space",
+		"semi;colon",
+		"dollar$(id)",
+		"back`id`",
+		"hash#comment",
+		"single'quote",
+		`double"quote`,
+		"percent%PATH%",
+		"amp&ersand",
+		"管道|name",
 	}
 
 	for _, name := range tests {
@@ -34,6 +47,14 @@ func TestDaemonRejectsUnsafeVMNames(t *testing.T) {
 				t.Fatalf("saveState(%q) succeeded", name)
 			}
 		})
+	}
+}
+
+func TestValidateVMNameAcceptsSafeTokens(t *testing.T) {
+	for _, name := range []string{"a", "A0", "0", "safe-vm_1", "vm.example", "DEFAULT-amd64"} {
+		if err := validateVMName(name); err != nil {
+			t.Errorf("validateVMName(%q): %v", name, err)
+		}
 	}
 }
 
@@ -89,6 +110,87 @@ func TestDaemonCleanupRuntimeFilesRefusesPathsOutsideStateDir(t *testing.T) {
 	d.cleanupRuntimeFiles(state.Name)
 	if _, err := os.Stat(outside); err != nil {
 		t.Fatalf("outside log should not be removed: %v", err)
+	}
+}
+
+func TestOldWatcherDoesNotTeardownRestartedState(t *testing.T) {
+	dir := t.TempDir()
+	d := NewDaemon(dir)
+	name := "restart-race"
+	oldState := &VMState{Name: name, PID: 4101, AgentToken: "old-token", StartedAt: time.Now()}
+	if err := d.saveState(oldState); err != nil {
+		t.Fatalf("save old state: %v", err)
+	}
+
+	oldCallback := OnVMTeardown
+	defer func() { OnVMTeardown = oldCallback }()
+	callbacks := 0
+	OnVMTeardown = func(string, int) { callbacks++ }
+
+	watcherDone := make(chan bool, 1)
+	oldQEMUExited := make(chan struct{})
+	unlock := d.lockVM(name) // 模拟 restart 持有该 VM 的生命周期锁。
+	go func() {
+		<-oldQEMUExited
+		watcherDone <- d.teardownVM(oldState)
+	}()
+	close(oldQEMUExited)
+
+	newState := &VMState{Name: name, PID: 4102, AgentToken: "new-token", StartedAt: time.Now()}
+	if err := d.saveState(newState); err != nil {
+		unlock()
+		t.Fatalf("save new state: %v", err)
+	}
+	for _, ext := range []string{".agent-token", ".log", ".monitor.sock", ".restore.qcow2"} {
+		if err := os.WriteFile(filepath.Join(dir, name+ext), []byte("new"), 0o600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+	}
+	unlock()
+
+	select {
+	case removed := <-watcherDone:
+		if removed {
+			t.Fatal("old watcher removed the restarted VM")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old watcher did not finish")
+	}
+	got, err := d.GetState(name)
+	if err != nil {
+		t.Fatalf("new state was removed: %v", err)
+	}
+	if got.PID != newState.PID || got.AgentToken != newState.AgentToken {
+		t.Fatalf("state identity = PID %d token %q, want PID %d token %q", got.PID, got.AgentToken, newState.PID, newState.AgentToken)
+	}
+	for _, ext := range []string{".agent-token", ".log", ".monitor.sock", ".restore.qcow2"} {
+		if _, err := os.Stat(filepath.Join(dir, name+ext)); err != nil {
+			t.Fatalf("new runtime file %s was removed: %v", ext, err)
+		}
+	}
+	if callbacks != 0 {
+		t.Fatalf("teardown callbacks = %d, want 0", callbacks)
+	}
+}
+
+func TestTeardownVMRequiresPIDAndTokenIdentity(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	expected := &VMState{Name: "identity", PID: 5101, AgentToken: "token-a", StartedAt: time.Now()}
+	for _, current := range []*VMState{
+		{Name: expected.Name, PID: expected.PID, AgentToken: "token-b", StartedAt: time.Now()},
+		{Name: expected.Name, PID: expected.PID + 1, AgentToken: expected.AgentToken, StartedAt: time.Now()},
+	} {
+		if err := d.saveState(current); err != nil {
+			t.Fatalf("save current state: %v", err)
+		}
+		if d.teardownVM(expected) {
+			t.Fatalf("old identity %+v removed current state %+v", expected, current)
+		}
+		got, err := d.GetState(current.Name)
+		if err != nil || got.PID != current.PID || got.AgentToken != current.AgentToken {
+			t.Fatalf("current state changed: got %+v, err %v", got, err)
+		}
 	}
 }
 

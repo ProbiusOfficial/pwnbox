@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -19,10 +20,13 @@ import (
 )
 
 const (
-	snapshotManifestExt = ".snapshot.json"
-	snapshotStateExt    = ".snapshot.zst"
-	snapshotDiskExt     = ".snap.qcow2"
-	restoreDiskExt      = ".restore.qcow2"
+	snapshotManifestExt  = ".snapshot.json"
+	snapshotStateExt     = ".snapshot.zst"
+	snapshotDiskExt      = ".snap.qcow2"
+	restoreDiskExt       = ".restore.qcow2"
+	snapshotMigrateLimit = 10 * time.Minute
+	snapshotQuitLimit    = 10 * time.Second
+	snapshotExitPoll     = 100 * time.Millisecond
 )
 
 // SnapshotManifest 保存快照时的 VM 配置，用于恢复前校验。
@@ -47,15 +51,46 @@ type SnapshotManifest struct {
 // 测试可以覆盖此变量，避免依赖 runtime 二进制。
 var snapshotHelperPath = os.Executable
 
+type snapshotQMP interface {
+	execute(cmd string, args map[string]any) (map[string]any, error)
+	waitForMigrate(timeout time.Duration) error
+}
+
 // Snapshot 把运行中的 VM 完整状态（RAM+设备）保存为快照文件并停止 VM。
 // 迁移完成后会把当时的 qcow2 磁盘复制为 <name>.snap.qcow2，作为恢复时的只读基盘。
 func (d *Daemon) Snapshot(name string) error {
+	if err := validateVMName(name); err != nil {
+		return err
+	}
+	unlock := d.lockVM(name)
+	defer unlock()
+
 	state, err := d.GetState(name)
 	if err != nil {
 		return err
 	}
 	if !d.qemuProcessMatchesState(state) {
 		return fmt.Errorf("VM %s not running", name)
+	}
+	if state.DiskPath == "" {
+		return fmt.Errorf("VM %s has no disk path", name)
+	}
+
+	helper, err := snapshotHelperPath()
+	if err != nil {
+		return fmt.Errorf("snapshot helper path: %w", err)
+	}
+	stateFile, err := d.containedPath(name, snapshotStateExt)
+	if err != nil {
+		return err
+	}
+	snapDisk, err := d.containedPath(name, snapshotDiskExt)
+	if err != nil {
+		return err
+	}
+	qemuImg, err := qemusetup.ResolveQEMUImgPath()
+	if err != nil {
+		return fmt.Errorf("qemu-img not found: %w", err)
 	}
 
 	// 确认 agent 仍可用，避免在 guest 未就绪时迁移。
@@ -69,59 +104,18 @@ func (d *Daemon) Snapshot(name string) error {
 	}
 	defer qmp.close()
 
-	// 暂停 CPU，保证内存与设备状态一致。
-	if _, err := qmp.execute("stop", nil); err != nil {
-		return fmt.Errorf("qmp stop: %w", err)
-	}
-
-	// 启用压缩能力，减少状态文件体积；失败也不阻断迁移。
-	_, _ = qmp.execute("migrate-set-capabilities", map[string]any{
-		"capabilities": []map[string]any{
-			{"capability": "compress", "state": true},
-		},
-	})
-
-	helper, err := snapshotHelperPath()
-	if err != nil {
-		return fmt.Errorf("snapshot helper path: %w", err)
-	}
-	stateFile, err := d.containedPath(name, snapshotStateExt)
-	if err != nil {
-		return err
-	}
 	uri := "exec:" + execURICommand(helper, "__snapshot-pipe-out", stateFile)
-	if _, err := qmp.execute("migrate", map[string]any{"uri": uri}); err != nil {
-		return fmt.Errorf("qmp migrate: %w", err)
-	}
-
-	// 等待迁移完成。
-	if err := qmp.waitForMigrate(10 * time.Minute); err != nil {
-		return fmt.Errorf("migrate wait: %w", err)
-	}
-
-	// 退出 QEMU。
-	_, _ = qmp.execute("quit", nil)
-
-	// 等待进程退出。
-	deadline := time.Now().Add(10 * time.Second)
-	for d.isAlive(state.PID) && time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// 复制快照时刻的磁盘作为只读基盘。
-	qemuImg, err := qemusetup.ResolveQEMUImgPath()
-	if err != nil {
-		return fmt.Errorf("qemu-img not found: %w", err)
-	}
-	snapDisk, err := d.containedPath(name, snapshotDiskExt)
-	if err != nil {
+	if err := migrateSnapshotState(qmp, uri, func() error {
+		return waitForExit(snapshotQuitLimit, snapshotExitPoll, func() bool {
+			return isProcessAlive(state.PID) && !isZombieProcess(state.PID)
+		})
+	}); err != nil {
 		return err
 	}
+
+	// QEMU 已确认退出，复制快照时刻的磁盘作为只读基盘。
 	if err := os.Remove(snapDisk); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale snapshot disk: %w", err)
-	}
-	if state.DiskPath == "" {
-		return fmt.Errorf("VM %s has no disk path", name)
 	}
 	copyCmd := exec.Command(qemuImg, "convert", "-f", "qcow2", "-O", "qcow2", state.DiskPath, snapDisk)
 	copyCmd.SysProcAttr = sysprocess.DaemonAttr()
@@ -150,11 +144,64 @@ func (d *Daemon) Snapshot(name string) error {
 	}
 
 	// 清理运行时文件，保留 qcow2 基盘与快照文件。
-	d.teardownVM(name, state.AgentPort)
+	d.teardownVMLocked(state)
 	if p, err := d.containedPath(name, restoreDiskExt); err == nil {
 		_ = os.Remove(p)
 	}
 	return nil
+}
+
+func migrateSnapshotState(qmp snapshotQMP, uri string, waitForExit func() error) (retErr error) {
+	if _, err := qmp.execute("stop", nil); err != nil {
+		return fmt.Errorf("qmp stop: %w", err)
+	}
+	resume := true
+	defer func() {
+		if !resume {
+			return
+		}
+		if _, err := qmp.execute("cont", nil); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("qmp cont: %w", err))
+		}
+	}()
+
+	// 启用压缩能力，减少状态文件体积；失败也不阻断迁移。
+	_, _ = qmp.execute("migrate-set-capabilities", map[string]any{
+		"capabilities": []map[string]any{
+			{"capability": "compress", "state": true},
+		},
+	})
+	if _, err := qmp.execute("migrate", map[string]any{"uri": uri}); err != nil {
+		return fmt.Errorf("qmp migrate: %w", err)
+	}
+	if err := qmp.waitForMigrate(snapshotMigrateLimit); err != nil {
+		return fmt.Errorf("migrate wait: %w", err)
+	}
+	if _, err := qmp.execute("quit", nil); err != nil {
+		return fmt.Errorf("qmp quit: %w", err)
+	}
+	if err := waitForExit(); err != nil {
+		return fmt.Errorf("wait for QEMU exit: %w", err)
+	}
+	resume = false
+	return nil
+}
+
+func waitForExit(timeout, poll time.Duration, alive func() bool) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !alive() {
+			return nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("process is still running after %v", timeout)
+		}
+		if poll <= 0 || poll > remaining {
+			poll = remaining
+		}
+		time.Sleep(poll)
+	}
 }
 
 // connectQMP 根据 MonitorAddr 的协议连接到 QMP。
@@ -164,12 +211,13 @@ func (d *Daemon) connectQMP(monitorAddr string) (*qmpClient, error) {
 	}
 	var conn net.Conn
 	var err error
+	dialer := net.Dialer{Timeout: qmpDialTimeout}
 	if strings.HasPrefix(monitorAddr, "tcp:") {
 		addr := strings.TrimPrefix(monitorAddr, "tcp:")
-		conn, err = net.Dial("tcp", addr)
+		conn, err = dialer.Dial("tcp", addr)
 	} else if strings.HasPrefix(monitorAddr, "unix:") {
 		addr := strings.TrimPrefix(monitorAddr, "unix:")
-		conn, err = net.Dial("unix", addr)
+		conn, err = dialer.Dial("unix", addr)
 	} else {
 		return nil, fmt.Errorf("unsupported monitor address %q", monitorAddr)
 	}
@@ -197,29 +245,75 @@ func pingAgent(agentPort int, token string, timeout time.Duration) error {
 	return err
 }
 
-// execURICommand 把参数组合成 QEMU exec: URI 的命令字符串，并对含空白/引号的参数做转义。
+// execURICommand 把参数组合成 QEMU exec: URI 使用的宿主 shell 命令。
 func execURICommand(args ...string) string {
+	return execURICommandForOS(runtime.GOOS, args...)
+}
+
+func execURICommandForOS(goos string, args ...string) string {
 	quoted := make([]string, len(args))
-	for i, a := range args {
-		quoted[i] = execURIArg(a)
+	for i, arg := range args {
+		if goos == "windows" {
+			if i == 0 {
+				quoted[i] = windowsShellCommand(arg)
+			} else {
+				quoted[i] = windowsShellArg(arg)
+			}
+			continue
+		}
+		quoted[i] = unixShellArg(arg)
 	}
 	return strings.Join(quoted, " ")
 }
 
-func execURIArg(s string) string {
-	if !strings.ContainsAny(s, " \t\n\r\"\\") {
+func unixShellArg(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			strings.ContainsRune("_@%+=:,./-", r))
+	}) == -1 {
 		return s
 	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		if r == '\\' || r == '"' {
-			b.WriteByte('\\')
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func windowsShellCommand(s string) string {
+	return escapeCmdMeta(s)
+}
+
+func windowsShellArg(s string) string {
+	var quoted strings.Builder
+	quoted.Grow(len(s) + 2)
+	quoted.WriteByte('"')
+	backslashes := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			backslashes++
+		case '"':
+			quoted.WriteString(strings.Repeat("\\", backslashes*2+1))
+			quoted.WriteByte('"')
+			backslashes = 0
+		default:
+			quoted.WriteString(strings.Repeat("\\", backslashes))
+			quoted.WriteByte(s[i])
+			backslashes = 0
 		}
-		b.WriteRune(r)
 	}
-	b.WriteByte('"')
-	return b.String()
+	quoted.WriteString(strings.Repeat("\\", backslashes*2))
+	quoted.WriteByte('"')
+	return escapeCmdMeta(quoted.String())
+}
+
+func escapeCmdMeta(s string) string {
+	var escaped strings.Builder
+	escaped.Grow(len(s))
+	for _, r := range s {
+		if strings.ContainsRune("()[]%!^\"`<>&|;, *?", r) {
+			escaped.WriteByte('^')
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.String()
 }
 
 // allocateMonitorAddr 为 QMP 监控通道分配地址：Unix 用域套接字，Windows 用 loopback TCP。
