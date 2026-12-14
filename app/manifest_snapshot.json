@@ -3,11 +3,11 @@
     "windows-amd64": {
       "components": [
         {
-          "asset": "pwnbox-runtime-1.0.5-win64.zip",
+          "asset": "pwnbox-runtime-1.0.6-win64.zip",
           "files": [
             {
               "path": "runtime_windows_amd64.exe",
-              "sha256": "d3ddce57779082bb99038ebdcb07575b45a137f0f0493949418c6caf896bd063",
+              "sha256": "dc571649a4e134e741bafba741e1e2a5ba599cf617666ab4c002e56150553105",
               "size": 28692480
             }
           ],
@@ -17,11 +17,11 @@
             "windows-amd64"
           ],
           "required": true,
-          "sha256": "46af90dc518b48fc6d22002ef70258b4f62703b583a6f1d9e09421729712a7ed",
-          "size": 18152462,
+          "sha256": "8b569827199887828e94b57943c17901fd05e70f4fe1a763b0f79b11f18cd8b3",
+          "size": 18152630,
           "target": "install",
           "tier": 1,
-          "version": "1.0.5"
+          "version": "1.0.6"
         },
         {
           "asset": "pwnbox-qemu-8.2.0-r2-win64.zip",
@@ -1126,11 +1126,11 @@
   },
   "components": [
     {
-      "asset": "pwnbox-runtime-1.0.5-win64.zip",
+      "asset": "pwnbox-runtime-1.0.6-win64.zip",
       "files": [
         {
           "path": "runtime_windows_amd64.exe",
-          "sha256": "d3ddce57779082bb99038ebdcb07575b45a137f0f0493949418c6caf896bd063",
+          "sha256": "dc571649a4e134e741bafba741e1e2a5ba599cf617666ab4c002e56150553105",
           "size": 28692480
         }
       ],
@@ -1140,11 +1140,11 @@
         "windows-amd64"
       ],
       "required": true,
-      "sha256": "46af90dc518b48fc6d22002ef70258b4f62703b583a6f1d9e09421729712a7ed",
-      "size": 18152462,
+      "sha256": "8b569827199887828e94b57943c17901fd05e70f4fe1a763b0f79b11f18cd8b3",
+      "size": 18152630,
       "target": "install",
       "tier": 1,
-      "version": "1.0.5"
+      "version": "1.0.6"
     },
     {
       "asset": "pwnbox-qemu-8.2.0-r2-win64.zip",
