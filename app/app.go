@@ -1947,6 +1947,13 @@ var macOpenCombinedOutput = func(cmd *exec.Cmd) ([]byte, error) {
 
 // startInstalledApp 启动安装后的新实例。macOS 必须等 open 返回并检查状态，
 // 这样 open 失败时旧进程仍可继续运行；裸程序保持异步 Start。
+func combinedOutputAndCancel(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd) ([]byte, error, error) {
+	out, runErr := cmd.CombinedOutput()
+	contextErr := ctx.Err()
+	cancel()
+	return out, runErr, contextErr
+}
+
 func startInstalledApp(bundle, destSelf, launchExe, installDir string, pid int) error {
 	if bundle != "" {
 		cmd := exec.Command("/usr/bin/open", "-n", destSelf, "--args", fmt.Sprintf("--after-update=%d", pid))
@@ -2362,10 +2369,9 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		}
 		cmd.Env = runtimeEnvFor(envOverrides)
 		cmd.SysProcAttr = procAttrs(true)
-		out, runErr := cmd.CombinedOutput()
-		cancel()
-		if ctx.Err() != nil {
-			return fmt.Errorf("本地服务启动超时（端口 %s）：%w", addr, ctx.Err())
+		out, runErr, contextErr := combinedOutputAndCancel(ctx, cancel, cmd)
+		if contextErr != nil {
+			return fmt.Errorf("本地服务启动超时（端口 %s）：%w", addr, contextErr)
 		}
 		if runErr != nil && !strings.Contains(string(out), "already running") {
 			return fmt.Errorf("本地服务启动失败（端口 %s 可能被占用）：%v %s", addr, runErr, strings.TrimSpace(string(out)))
