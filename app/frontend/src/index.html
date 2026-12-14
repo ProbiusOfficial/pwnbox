@@ -199,6 +199,30 @@
             <button class="btn sm ghost" id="exportComp" type="button">导出离线包</button>
           </div>
         </div>
+        <div class="panel proxy-panel">
+          <div class="section-head"><span class="section-title">网络代理</span><span class="meta">NETWORK</span></div>
+          <div class="kv"><label for="proxyMode">模式</label>
+            <select id="proxyMode" aria-label="网络代理模式">
+              <option value="auto">自动（系统代理 / 本地探测）</option>
+              <option value="direct">不使用代理</option>
+              <option value="manual">使用代理</option>
+            </select>
+          </div>
+          <div id="proxyManualFields" class="proxy-manual-fields" hidden>
+            <div class="kv"><label for="proxyScheme">类型</label>
+              <select id="proxyScheme" aria-label="代理类型">
+                <option value="http">HTTP</option>
+                <option value="socks5">SOCKS5</option>
+              </select>
+            </div>
+            <div class="kv"><label for="proxyHost">地址</label><input id="proxyHost" type="text" spellcheck="false" autocomplete="off" placeholder="例如 127.0.0.1"/></div>
+            <div class="kv"><label for="proxyPort">端口</label><input id="proxyPort" type="number" min="1" max="65535" inputmode="numeric" placeholder="例如 7890"/></div>
+            <div class="kv"><label for="proxyUsername">账号</label><input id="proxyUsername" type="text" spellcheck="false" autocomplete="off" placeholder="选填"/></div>
+            <div class="kv"><label for="proxyPassword">密码</label><input id="proxyPassword" type="password" autocomplete="new-password" placeholder="选填"/></div>
+          </div>
+          <div class="hint" id="proxyHint">自动模式优先使用系统代理，必要时探测本地常见代理端口。</div>
+          <div class="panel-actions"><button class="btn sm primary" id="proxySave" type="button">保存</button><span class="proxy-status" id="proxyStatus" aria-live="polite"></span></div>
+        </div>
         <div class="panel">
           <div class="section-head"><span class="section-title">运行时</span><span class="meta">本地服务</span></div>
           <div class="kv"><label>地址</label><span class="mono" id="setDaemonAddr">读取中…</span></div>

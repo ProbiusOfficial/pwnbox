@@ -1563,6 +1563,77 @@ $('#usePortableDir').addEventListener('click', async () => {
 });
 $('#openDataDir').addEventListener('click', () => api.OpenDataDir().catch((e) => toast(e.message || String(e), 'error')));
 
+/* ---------- 网络代理 ---------- */
+
+function syncProxyManualFields() {
+  const mode = $('#proxyMode')?.value || 'auto';
+  const manual = mode === 'manual';
+  const fields = $('#proxyManualFields');
+  if (fields) fields.hidden = !manual;
+  const hint = $('#proxyHint');
+  if (hint) {
+    hint.textContent = manual
+      ? '手动模式按填写的 HTTP 或 SOCKS5 地址连接；账号和密码可留空。'
+      : mode === 'direct'
+        ? '强制直连，不使用环境变量、系统代理或本地探测到的代理。'
+        : '自动模式优先使用系统代理，必要时探测本地常见代理端口；失效候选会在后续请求重新探测。';
+  }
+}
+
+function setProxyStatus(text, kind = '') {
+  const el = $('#proxyStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.dataset.kind = kind;
+  el.title = text || '';
+}
+
+async function refreshProxySettings() {
+  if (!api.ProxySettings) return;
+  try {
+    const v = await api.ProxySettings();
+    const mode = ['auto', 'direct', 'manual'].includes(v.mode) ? v.mode : 'auto';
+    $('#proxyMode').value = mode;
+    $('#proxyScheme').value = v.scheme || v.type || 'http';
+    $('#proxyHost').value = v.host || '';
+    $('#proxyPort').value = v.port || '';
+    $('#proxyUsername').value = v.username || '';
+    $('#proxyPassword').value = v.password || '';
+    syncProxyManualFields();
+    const effective = v.effectiveProxy || v.effective || '';
+    setProxyStatus(effective ? `当前：${effective}` : '', effective ? 'ok' : '');
+  } catch (err) {
+    setProxyStatus(err.message || String(err), 'error');
+  }
+}
+
+$('#proxyMode')?.addEventListener('change', syncProxyManualFields);
+$('#proxySave')?.addEventListener('click', async () => {
+  if (!api.SaveProxySettings) return;
+  const btn = $('#proxySave');
+  btn.disabled = true;
+  setProxyStatus('保存中…');
+  try {
+    await api.SaveProxySettings({
+      mode: $('#proxyMode').value,
+      scheme: $('#proxyScheme').value,
+      type: $('#proxyScheme').value,
+      host: $('#proxyHost').value.trim(),
+      port: $('#proxyPort').value.trim(),
+      username: $('#proxyUsername').value,
+      password: $('#proxyPassword').value,
+    });
+    await refreshProxySettings();
+    setProxyStatus('已保存，立即生效', 'ok');
+    toast('网络代理设置已保存', 'ok');
+  } catch (err) {
+    setProxyStatus(err.message || String(err), 'error');
+    toast(err.message || String(err), 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 /* ---------- 专业设置 ----------
    常规设置页只留一个入口：这些参数直接进 QEMU 命令行与端口绑定，
    堆在日常设置里迟早被误改。进之前先弹风险确认，进去后每行右侧显示「实际生效值」，
@@ -1953,6 +2024,7 @@ async function refreshSettings() {
   } catch (err) { $('#releaseHint').textContent = err.message || String(err); }
   refreshAiMode();
   refreshDataDir();
+  refreshProxySettings();
   refreshEndpoints();
   try { if ($('#setVersion')) $('#setVersion').textContent = await api.AppVersion(); } catch (_) {}
   try { $('#updCurrent').textContent = await api.AppVersion(); } catch (_) {}

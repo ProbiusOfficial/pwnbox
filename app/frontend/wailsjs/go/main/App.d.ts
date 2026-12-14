@@ -78,6 +78,8 @@ export function PickUninstallDataDir():Promise<string>;
 
 export function PrepareInstall(arg1:string,arg2:string):Promise<void>;
 
+export function ProxySettings():Promise<main.ProxySettingsView>;
+
 export function RawControlEnabled():Promise<boolean>;
 
 export function RawLogPath():Promise<string>;
@@ -103,6 +105,8 @@ export function RunUninstaller(arg1:string):Promise<void>;
 export function RuntimeEnv():Promise<Record<string, string>>;
 
 export function SaveAdvancedSettings(arg1:main.AdvancedSettingsView):Promise<void>;
+
+export function SaveProxySettings(arg1:main.ProxySettingsView):Promise<void>;
 
 export function SetAITakeoverMode(arg1:string):Promise<void>;
 

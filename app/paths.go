@@ -35,14 +35,22 @@ const (
 // 以前只有 DataDir，于是每加一个自定义路径都要在调用点手拼环境变量；现在统一放这里，
 // 由 BuildRuntimeEnv() 一次注入，漏传不会再发生。
 type appSettings struct {
-	DataDir     string `json:"dataDir,omitempty"`
-	InstallDir  string `json:"installDir,omitempty"`
-	RuntimePath string `json:"runtimePath,omitempty"` // 覆盖 runtime 可执行文件
-	QemuDir     string `json:"qemuDir,omitempty"`     // 覆盖 QEMU 目录
-	QemuBios    string `json:"qemuBios,omitempty"`    // 覆盖 -L 固件目录
-	ProxyBind   string `json:"proxyBind,omitempty"`   // 覆盖端口代理绑定地址
-	DaemonAddr  string `json:"daemonAddr,omitempty"`  // 覆盖 daemon 监听地址
-	RawAddr     string `json:"rawAddr,omitempty"`     // 覆盖 RAW 控制端点地址
+	DataDir       string `json:"dataDir,omitempty"`
+	InstallDir    string `json:"installDir,omitempty"`
+	RuntimePath   string `json:"runtimePath,omitempty"` // 覆盖 runtime 可执行文件
+	QemuDir       string `json:"qemuDir,omitempty"`     // 覆盖 QEMU 目录
+	QemuBios      string `json:"qemuBios,omitempty"`    // 覆盖 -L 固件目录
+	ProxyBind     string `json:"proxyBind,omitempty"`   // 覆盖端口代理绑定地址
+	DaemonAddr    string `json:"daemonAddr,omitempty"`  // 覆盖 daemon 监听地址
+	RawAddr       string `json:"rawAddr,omitempty"`     // 覆盖 RAW 控制端点地址
+	ProxyMode     string `json:"proxyMode,omitempty"`   // auto | direct | manual
+	ProxyScheme   string `json:"proxyScheme,omitempty"` // http | socks5
+	ProxyType     string `json:"proxyType,omitempty"`   // ProxyScheme 的兼容别名
+	ProxyHost     string `json:"proxyHost,omitempty"`
+	ProxyPort     string `json:"proxyPort,omitempty"`
+	ProxyUsername string `json:"proxyUsername,omitempty"`
+	ProxyUser     string `json:"proxyUser,omitempty"` // ProxyUsername 的兼容别名
+	ProxyPassword string `json:"proxyPassword,omitempty"`
 }
 
 // ---------- 配置文件定位 ----------
@@ -97,11 +105,20 @@ func dirWritable(dir string) bool {
 	return true
 }
 
+// settingsMu 保护设置文件的读写以及 read-modify-write，避免代理请求在保存期间读到半截 JSON。
+var settingsMu sync.RWMutex
+
 // loadSettings 按 settingsCandidates 读配置。
 //
 // 两个位置都可能存在（例如管理员预置了便携配置、用户又在 %AppData% 里改过），
 // 取 mtime 最新的那份，让「最后写的赢」。Windows 再用有效注册表记录补全缺失或失效目录。
 func loadSettings() appSettings {
+	settingsMu.RLock()
+	defer settingsMu.RUnlock()
+	return loadSettingsUnlocked()
+}
+
+func loadSettingsUnlocked() appSettings {
 	return applyRegisteredSettingsFallback(loadSettingsFrom(settingsCandidates()))
 }
 
@@ -138,9 +155,23 @@ func settingsWithInstallDirs(s appSettings, installDir, dataDir string) appSetti
 // settingsForInstall 保留现有高级设置，只替换本次安装选择的两个目录。
 // 目标目录的便携设置也加入候选，覆盖从另一目录中的瘦 exe 发起重装的场景。
 func settingsForInstall(installDir, dataDir string) appSettings {
+	settingsMu.RLock()
+	defer settingsMu.RUnlock()
 	paths := append([]string{}, settingsCandidates()...)
 	paths = append(paths, filepath.Join(installDir, "pwnbox-settings.json"))
-	return settingsWithInstallDirs(loadSettingsFrom(paths), installDir, dataDir)
+	loaded := applyRegisteredSettingsFallback(loadSettingsFrom(paths))
+	return settingsWithInstallDirs(loaded, installDir, dataDir)
+}
+
+// updateSettings 在一个锁内完成读取、修改和保存，供需要立即生效的设置使用。
+func updateSettings(update func(*appSettings) error) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	next := loadSettingsUnlocked()
+	if err := update(&next); err != nil {
+		return err
+	}
+	return saveSettingsUnlocked(next)
 }
 
 // saveSettings 写到「读取时会先命中的那个位置」，保证读写同一份：
@@ -148,6 +179,12 @@ func settingsForInstall(installDir, dataDir string) appSettings {
 //  2. 已存在用户配置 → 继续写用户配置（手工装的 Program Files 场景）
 //  3. 都不存在 → exe 目录可写就唱便携，否则用户目录
 func saveSettings(s appSettings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return saveSettingsUnlocked(s)
+}
+
+func saveSettingsUnlocked(s appSettings) error {
 	portable := portableSettingsPath()
 	user := userSettingsPath()
 	targets := []string{}
@@ -170,7 +207,8 @@ func saveSettings(s appSettings) error {
 			targets = append(targets, portable)
 		}
 	} else {
-		// 便携优先命中，另一个作为写失败时的兜底
+		// 便携优先命中；两个位置都存在时一起更新，避免旧文件的 mtime
+		// 让 loadSettings 在保存后仍选到过期内容。
 		if portable != "" && !containsPath(targets, portable) {
 			targets = append(targets, portable)
 		}
@@ -179,12 +217,16 @@ func saveSettings(s appSettings) error {
 		}
 	}
 	var firstErr error
+	wrote := false
 	for _, path := range targets {
-		if err := writeSettingsFile(path, s); err == nil {
-			return nil
+		if err := writeSettingsFileUnlocked(path, s); err == nil {
+			wrote = true
 		} else if firstErr == nil {
 			firstErr = err
 		}
+	}
+	if wrote {
+		return nil
 	}
 	return firstErr
 }
@@ -193,23 +235,29 @@ func saveSettings(s appSettings) error {
 // 当前进程仍从旧位置运行，只有用户配置会立即进入 settingsCandidates；目标目录的
 // 便携配置则保证重启到新位置后仍能读取。绝不写当前 Downloads 目录。
 func saveSettingsIn(dir string, s appSettings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return saveSettingsInUnlocked(dir, s)
+}
+
+func saveSettingsInUnlocked(dir string, s appSettings) error {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return fmt.Errorf("安装目录为空")
 	}
 	if appBundlePath() != "" {
 		if p := userSettingsPath(); p != "" {
-			return writeSettingsFile(p, s)
+			return writeSettingsFileUnlocked(p, s)
 		}
 	}
 	wrotePortable := false
 	if dirWritable(dir) {
-		if err := writeSettingsFile(filepath.Join(dir, "pwnbox-settings.json"), s); err == nil {
+		if err := writeSettingsFileUnlocked(filepath.Join(dir, "pwnbox-settings.json"), s); err == nil {
 			wrotePortable = true
 		}
 	}
 	if p := userSettingsPath(); p != "" {
-		if err := writeSettingsFile(p, s); err == nil {
+		if err := writeSettingsFileUnlocked(p, s); err == nil {
 			return nil
 		} else if !wrotePortable {
 			return err
@@ -234,14 +282,44 @@ func configuredInstallDir() string {
 }
 
 func writeSettingsFile(path string, s appSettings) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return writeSettingsFileUnlocked(path, s)
+}
+
+func writeSettingsFileUnlocked(path string, s appSettings) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	buf, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf, 0o644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+		}
+	}()
+	// OpenFile 的 mode 只对新文件生效；旧版本留下的 0644 文件也要收紧。
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(buf); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 func containsPath(list []string, p string) bool {

@@ -13,7 +13,11 @@ func TestProxySmoke(t *testing.T) {
 	if os.Getenv("PWNBOX_TEST_NET") == "" {
 		t.Skip("设置 PWNBOX_TEST_NET=1 才跑网络测试")
 	}
-	t.Logf("探测到的代理: %q", resolveProxy())
+	if addr := resolveProxy(); addr != "" {
+		t.Logf("探测到的代理: %q", redactProxyURL(addr))
+	} else {
+		t.Logf("探测到的代理: direct")
+	}
 
 	client := newFetchClient()
 	client.Timeout = 60 * time.Second

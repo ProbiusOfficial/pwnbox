@@ -154,6 +154,10 @@ export function PrepareInstall(arg1, arg2) {
   return window['go']['main']['App']['PrepareInstall'](arg1, arg2);
 }
 
+export function ProxySettings() {
+  return window['go']['main']['App']['ProxySettings']();
+}
+
 export function RawControlEnabled() {
   return window['go']['main']['App']['RawControlEnabled']();
 }
@@ -204,6 +208,10 @@ export function RuntimeEnv() {
 
 export function SaveAdvancedSettings(arg1) {
   return window['go']['main']['App']['SaveAdvancedSettings'](arg1);
+}
+
+export function SaveProxySettings(arg1) {
+  return window['go']['main']['App']['SaveProxySettings'](arg1);
 }
 
 export function SetAITakeoverMode(arg1) {

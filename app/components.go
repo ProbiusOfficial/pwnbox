@@ -786,7 +786,7 @@ func logAppError(msg string) {
 		return
 	}
 	defer f.Close()
-	_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05") + " " + msg + "\n")
+	_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05") + " " + redactProxyText(msg) + "\n")
 }
 
 func manifestUsable(m *ManifestV3) bool {

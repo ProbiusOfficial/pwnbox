@@ -420,10 +420,12 @@ func downloadManifest() (*ManifestV3, error) {
 	}
 	req.Header.Set("User-Agent", fetchUA())
 	req.Header.Set("Accept", "application/json")
-	client := &http.Client{Timeout: 20 * time.Second, Transport: newTransport()}
+	// 清单和资产共用同一套代理与重定向策略，避免清单能下、资产却在 302 后失效。
+	client := newFetchClient()
+	client.Timeout = 20 * time.Second
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接更新服务器：%w", err)
+		return nil, fmt.Errorf("无法连接更新服务器：%s", redactProxyText(err.Error()))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

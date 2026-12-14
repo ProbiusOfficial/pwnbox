@@ -34,18 +34,7 @@ func newFetchClient() *http.Client {
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	tr.TLSHandshakeTimeout = 15 * time.Second
 	tr.IdleConnTimeout = 90 * time.Second
-	return &http.Client{
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("下载重定向次数过多")
-			}
-			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return errors.New("下载被重定向到明文 HTTP，已拒绝")
-			}
-			return nil
-		},
-	}
+	return newHTTPClientWithTransport(tr, 0)
 }
 
 // idleReader 记录最后一次收到字节的时间，供看门狗判断连接是否已经停住。
@@ -232,7 +221,7 @@ func downloadOnce(url, part string, expectSize int64, onProgress progressFunc) e
 
 	resp, err := newFetchClient().Do(req)
 	if err != nil {
-		return fmt.Errorf("连接下载源失败：%w", err)
+		return fmt.Errorf("连接下载源失败：%s", redactProxyText(err.Error()))
 	}
 	defer resp.Body.Close()
 
