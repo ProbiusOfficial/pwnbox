@@ -592,3 +592,67 @@ func TestStartInstalledAppWaitsForMacOpenFailure(t *testing.T) {
 		t.Fatalf("open 失败应返回带输出的错误，实际: %v", err)
 	}
 }
+
+func TestFullDistributionReconcilesOnlineSlimQEMU(t *testing.T) {
+	var exe string
+	if goruntime.GOOS == "darwin" {
+		exe = filepath.Join(t.TempDir(), "Pwnbox.app", "Contents", "MacOS", appExeName())
+	} else {
+		exe = filepath.Join(t.TempDir(), appExeName())
+	}
+	payload := bundledPayloadRootForCurrent(exe)
+	writeCompleteBundledQEMU(t, payload)
+
+	platform := manifestChannelKey(goruntime.GOOS, goruntime.GOARCH)
+	useBundledTestManifest(t, &ManifestV3{
+		Schema: 3,
+		Components: []ManifestComponent{{
+			ID: "qemu", Version: "full-qemu", Kind: "bundled", Target: "data",
+			Bundled: true, Platforms: []string{platform},
+		}},
+	})
+	online := &ManifestV3{
+		Schema: 4,
+		Components: []ManifestComponent{{
+			ID: "qemu", Version: "slim-qemu", Kind: "system", Target: "data",
+			Provider: "system", Platforms: []string{platform},
+		}},
+	}
+	got := reconcileManifestForEXE(online, exe)
+	if len(got.Components) != 1 || got.Components[0].Version != "full-qemu" || !componentIsBundled(&got.Components[0]) {
+		t.Fatalf("full distribution QEMU contract = %+v", got.Components)
+	}
+	if online.Components[0].Version != "slim-qemu" {
+		t.Fatal("reconcile must not mutate the caller manifest")
+	}
+}
+
+func TestExternalProviderRefreshesVariantRecord(t *testing.T) {
+	dataRoot := t.TempDir()
+	oldRoots := componentRoots
+	componentRoots = func() (string, string) { return t.TempDir(), dataRoot }
+	t.Cleanup(func() { componentRoots = oldRoots })
+
+	qemuDir := t.TempDir()
+	qemu := filepath.Join(qemuDir, qemuBinaryName())
+	if err := os.WriteFile(qemu, []byte("qemu"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWNBOX_QEMU_DIR", qemuDir)
+	if err := saveComponentRecord(componentRecord{ID: "qemu", Version: "old-variant"}); err != nil {
+		t.Fatal(err)
+	}
+	platform := manifestChannelKey(goruntime.GOOS, goruntime.GOARCH)
+	m := &ManifestV3{Schema: 4, Components: []ManifestComponent{{
+		ID: "qemu", Version: "current-variant", Kind: "system", Target: "data",
+		Provider: "system", Platforms: []string{platform},
+	}}}
+	status := (&App{}).componentsStatusFromManifest(m)
+	if len(status) != 1 || status[0].State != "ok" || status[0].Installed != "current-variant" {
+		t.Fatalf("external provider status = %+v", status)
+	}
+	record := loadComponentState().Components["qemu"]
+	if record.Version != "current-variant" {
+		t.Fatalf("external provider record = %+v", record)
+	}
+}

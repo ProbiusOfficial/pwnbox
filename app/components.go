@@ -893,14 +893,14 @@ func loadManifestUncachedIn(loadCtx manifestLoadContext) (*ManifestV3, error) {
 				}
 			}
 			setManifestErr("")
-			return m, nil
+			return reconcileManifestForCurrentDistribution(m), nil
 		} else {
 			reasons = append(reasons, "联网："+err.Error())
 		}
 	}
 	if m, err := readCachedManifestAt(loadCtx.cachePath, loadCtx.offline); err == nil {
 		setManifestErr("")
-		return m, nil
+		return reconcileManifestForCurrentDistribution(m), nil
 	} else {
 		reasons = append(reasons, "本地缓存："+err.Error())
 	}
@@ -991,6 +991,47 @@ func parseEmbeddedManifest() (*ManifestV3, error) {
 		return nil, errors.New("内置组件清单损坏，请重新下载程序")
 	}
 	return &m, nil
+}
+
+// reconcileManifestForEXE 让 full 分发继续遵守内嵌的 bundled QEMU 合同。
+// 在线 channel 为 slim 包发布 system provider；同一台机器的 full 包联网后不能因此
+// 丢失 qemu-img/BIOS 严格检查，也不能在两种版本之间反复显示 outdated。
+func reconcileManifestForEXE(m *ManifestV3, exe string) *ManifestV3 {
+	if m == nil || strings.TrimSpace(exe) == "" || !bundledQEMUAtExecutable(exe) {
+		return m
+	}
+	embedded, err := parseEmbeddedManifest()
+	if err != nil {
+		return m
+	}
+	var bundledQEMU *ManifestComponent
+	for i := range embedded.Components {
+		candidate := &embedded.Components[i]
+		if candidate.ID == "qemu" && componentIsBundled(candidate) && componentMatchesCurrentPlatform(candidate) {
+			bundledQEMU = candidate
+			break
+		}
+	}
+	if bundledQEMU == nil {
+		return m
+	}
+	out := cloneManifest(m)
+	for i := range out.Components {
+		if out.Components[i].ID == "qemu" {
+			out.Components[i] = *bundledQEMU
+			markManifestComponents(out)
+			return out
+		}
+	}
+	return m
+}
+
+func reconcileManifestForCurrentDistribution(m *ManifestV3) *ManifestV3 {
+	exe, err := os.Executable()
+	if err != nil {
+		return m
+	}
+	return reconcileManifestForEXE(m, exe)
 }
 
 func readCachedManifest() (*ManifestV3, error) {
@@ -1553,6 +1594,19 @@ func (a *App) componentsStatusFromManifest(m *ManifestV3) []ComponentStatus {
 			note = "文件与官方包不同（本地构建或重新打包），可用但建议重装"
 		}
 		switch {
+		case present && componentUsesExternalProvider(c):
+			// system/bundled provider 的版本是分发合同，不是可下载目录的登记版本。
+			// full/slim 切换后只要当前 provider 的严格检查通过，就刷新登记而不是永久报 outdated。
+			st.State = "ok"
+			st.Installed = c.Version
+			st.Detail = "已就绪"
+			if note != "" {
+				st.Detail = note
+			}
+			if !hasRec || rec.Version != c.Version || rec.Sha256 != c.Sha256 {
+				_ = saveComponentRecord(componentRecord{ID: c.ID, Version: c.Version,
+					Sha256: c.Sha256, Installed: time.Now().Format(time.RFC3339)})
+			}
 		case present && hasRec && rec.Version == c.Version:
 			st.State = "ok"
 			st.Detail = "已就绪"
