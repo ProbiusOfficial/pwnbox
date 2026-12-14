@@ -497,7 +497,9 @@ func recoverStaleGameboxDaemonPID(pid int) error {
 }
 
 func daemonPing() error {
-	_, err := daemonRequest(context.Background(), http.MethodGet, "/v1/health", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := daemonRequest(ctx, http.MethodGet, "/v1/health", nil)
 	return err
 }
 

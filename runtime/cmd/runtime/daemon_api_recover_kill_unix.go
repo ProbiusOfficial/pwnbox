@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -35,13 +36,22 @@ func processIdentity(pid int) (string, time.Time, bool) {
 	if pid <= 0 {
 		return "", time.Time{}, false
 	}
-	nameOut, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return "", time.Time{}, false
+	name := ""
+	// Linux ps 的 comm 最多 15 字节，会把 runtime_linux_amd64 截断。
+	// /proc/<pid>/exe 返回完整路径；macOS 没有 procfs 时继续使用 ps。
+	if executable, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe"); err == nil {
+		name = strings.TrimSpace(executable)
+	}
+	if name == "" {
+		nameOut, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
+		if err != nil {
+			return "", time.Time{}, false
+		}
+		name = strings.TrimSpace(string(nameOut))
 	}
 	start, ok := sysprocess.ProcessStartTime(pid)
 	if !ok {
 		return "", time.Time{}, false
 	}
-	return strings.TrimSpace(string(nameOut)), start, true
+	return name, start, true
 }

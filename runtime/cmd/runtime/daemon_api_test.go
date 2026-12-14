@@ -156,6 +156,73 @@ func blockingDaemonProcessCommand() *exec.Cmd {
 	return cmd
 }
 
+func TestDaemonPingHasRequestDeadline(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+	if _, err := ensureDaemonAdminToken(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	t.Setenv(daemonAddressEnv, listener.Addr().String())
+
+	release := make(chan struct{})
+	accepted := make(chan struct{})
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		close(accepted)
+		<-release
+		_ = conn.Close()
+	}()
+	result := make(chan error, 1)
+	started := time.Now()
+	go func() { result <- daemonPing() }()
+	select {
+	case err = <-result:
+		if err == nil {
+			t.Fatal("daemonPing unexpectedly succeeded against a silent server")
+		}
+		if elapsed := time.Since(started); elapsed > 3*time.Second {
+			t.Fatalf("daemonPing took %s, want bounded request", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemonPing did not honor its request deadline")
+	}
+	close(release)
+	<-accepted
+}
+
+func TestProcessIdentityUsesFullExecutablePathOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux procfs identity test")
+	}
+	name, _, ok := processIdentity(os.Getpid())
+	if !ok {
+		t.Fatal("processIdentity did not resolve current process")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		want = executable
+	}
+	got, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		got = name
+	}
+	if filepath.Clean(got) != filepath.Clean(want) {
+		t.Fatalf("processIdentity path = %q, want full executable path %q", name, executable)
+	}
+}
+
 func TestRecoverStaleGameboxDaemonPID_RemovesPidFileWhenProcessGone(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PWNBOX_HOME", home)
