@@ -7,6 +7,12 @@ on:
     branches: [main]
   # 供 release.yml 在发版前复用同一套检查，避免维护两份门禁。
   workflow_call:
+    inputs:
+      target_sha:
+        description: Exact commit SHA selected by the release preflight
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -63,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.target_sha || github.sha }}
           persist-credentials: false
 
       - id: setup_go
@@ -71,24 +78,42 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      # GOMODCACHE 可跨架构复用；GOCACHE 按目标与 github.sha 分隔，并仅通过
-      # restore-keys 复用同一目标的历史缓存。
+      # module cache 按 go.sum 所属 module 分 key；build cache 按目标恢复，
+      # 但只有 main push 保存新的 SHA key，避免 PR/tag 为每个 SHA 留下缓存。
       - name: Resolve Go cache directories
         id: go_cache
         run: |
           printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go module cache
+      - name: Restore app Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}
+          key: go-mod-app-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum') }}
           restore-keys: |
-            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+            go-mod-app-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: Restore runtime Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gomodcache }}
+          key: go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.sum') }}
+          restore-keys: |
+            go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: Restore guest-agent Go module cache
+        if: ${{ matrix.goos == 'linux' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gomodcache }}
+          key: go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/guest-agent/go.sum') }}
+          restore-keys: |
+            go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Restore Go build cache (${{ matrix.cache_scope }})
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore_go_build_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gocache }}
           key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ matrix.cache_scope }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}-${{ github.sha }}
@@ -218,6 +243,16 @@ jobs:
           test -x "app/build/bin/pwnbox.app/Contents/MacOS/runtime_darwin_${other_arch}"
           codesign --verify --deep --strict app/build/bin/pwnbox.app
 
+      - name: Save Go build cache (${{ matrix.cache_scope }})
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore_go_build_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ matrix.cache_scope }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}-${{ github.sha }}
+
   runtime-cross:
     name: Runtime compile-only (${{ matrix.target_os }}/${{ matrix.target_arch }})
     runs-on: ubuntu-22.04
@@ -230,6 +265,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.target_sha || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -243,16 +279,17 @@ jobs:
           printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go module cache
+      - name: Restore runtime Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}
+          key: go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.sum') }}
           restore-keys: |
-            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+            go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Restore Go build cache (runtime ${{ matrix.target_os }}/${{ matrix.target_arch }})
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore_go_build_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gocache }}
           key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-runtime-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ hashFiles('runtime/go.sum') }}-${{ github.sha }}
@@ -277,6 +314,16 @@ jobs:
           grep -F "GOOS=${TARGET_OS}" <<< "$metadata"
           grep -F "GOARCH=${TARGET_ARCH}" <<< "$metadata"
 
+      - name: Save Go build cache (runtime ${{ matrix.target_os }}/${{ matrix.target_arch }})
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore_go_build_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-runtime-${{ matrix.target_os }}-${{ matrix.target_arch }}-${{ hashFiles('runtime/go.sum') }}-${{ github.sha }}
+
   guest-agent-cross:
     name: Guest Agent rebuild (linux/${{ matrix.target_arch }})
     runs-on: ubuntu-22.04
@@ -288,6 +335,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.target_sha || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -301,16 +349,25 @@ jobs:
           printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go module cache
+      - name: Restore runtime Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum', 'runtime/go.sum', 'runtime/guest-agent/go.sum') }}
+          key: go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.sum') }}
           restore-keys: |
-            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+            go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: Restore guest-agent Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gomodcache }}
+          key: go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/guest-agent/go.sum') }}
+          restore-keys: |
+            go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Restore Go build cache (guest-agent linux/${{ matrix.target_arch }})
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore_go_build_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gocache }}
           key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-guest-agent-linux-${{ matrix.target_arch }}-${{ hashFiles('runtime/go.sum', 'runtime/guest-agent/go.sum') }}-${{ github.sha }}
@@ -337,6 +394,16 @@ jobs:
           go run ./cmd/embedcompress -input "$binary" -output "$compressed"
           cmp "$compressed" "embed/guest_agent_linux_${TARGET_ARCH}.zst"
 
+      - name: Save Go build cache (guest-agent linux/${{ matrix.target_arch }})
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore_go_build_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go_cache.outputs.gocache }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-guest-agent-linux-${{ matrix.target_arch }}-${{ hashFiles('runtime/go.sum', 'runtime/guest-agent/go.sum') }}-${{ github.sha }}
+
   scripts-validate:
     name: Scripts & Manifest Snapshot
     runs-on: ubuntu-22.04
@@ -344,6 +411,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.target_sha || github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -354,6 +422,75 @@ jobs:
         run: |
           python -m py_compile scripts/*.py
           bash -n scripts/*.sh
+
+      - name: Syntax check frontend JavaScript
+        run: |
+          node --check app/frontend/src/main.js
+          node --input-type=module --check < app/frontend/wailsjs/go/main/App.js
+          node --input-type=module --check < app/frontend/wailsjs/runtime/runtime.js
+
+      - name: Verify Wails API call targets
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          source = Path("app/frontend/src/main.js").read_text(encoding="utf-8")
+          app_bindings_source = Path(
+              "app/frontend/wailsjs/go/main/App.js"
+          ).read_text(encoding="utf-8")
+          runtime_bindings_source = Path(
+              "app/frontend/wailsjs/runtime/runtime.js"
+          ).read_text(encoding="utf-8")
+
+          if re.search(
+                  r"\bconst\s+api\s*=\s*window\.go\.main\.App\s*;", source
+          ) is None:
+              raise SystemExit("frontend Wails App binding alias is missing")
+          app_calls = set(re.findall(
+              r"\bapi\s*(?:\?\.|\.)\s*([A-Z][A-Za-z0-9_$]*)"
+              r"\s*(?:\?\.)?\s*\(",
+              source,
+          ))
+          app_bindings = set(re.findall(
+              r"export\s+function\s+([A-Z][A-Za-z0-9_$]*)\s*\(",
+              app_bindings_source,
+          ))
+          missing_app = sorted(app_calls - app_bindings)
+          if not app_calls or missing_app:
+              raise SystemExit(f"missing generated Wails App APIs: {missing_app}")
+
+          aliases = set(re.findall(
+              r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+              r"\s*=\s*window\.runtime\s*\|\|\s*\{\}",
+              source,
+          ))
+          runtime_objects = [r"window\.runtime"]
+          runtime_objects.extend(
+              rf"\b{re.escape(alias)}" for alias in sorted(aliases)
+          )
+          runtime_calls = set()
+          for runtime_object in runtime_objects:
+              runtime_calls.update(re.findall(
+                  runtime_object
+                  + r"\s*(?:\?\.|\.)\s*([A-Z][A-Za-z0-9_$]*)"
+                  + r"\s*(?:\?\.)?\s*\(",
+                  source,
+              ))
+          runtime_bindings = set(re.findall(
+              r"export\s+function\s+([A-Z][A-Za-z0-9_$]*)\s*\(",
+              runtime_bindings_source,
+          ))
+          missing_runtime = sorted(runtime_calls - runtime_bindings)
+          if not runtime_calls or missing_runtime:
+              raise SystemExit(
+                  f"missing generated Wails runtime APIs: {missing_runtime}"
+              )
+          print(
+              f"verified Wails API calls: app={len(app_calls)}, "
+              f"runtime={len(runtime_calls)}"
+          )
+          PY
 
       - name: Run script unit tests
         run: python -m unittest discover -s scripts -p "test*.py" -v
