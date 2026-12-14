@@ -75,10 +75,10 @@ func resolveKernelArch(overrides []string) (string, error) {
 	if len(overrides) > 0 {
 		value = overrides[0]
 	}
-	return paths.ResolveArch(value)
+	return paths.ResolveGuestArch(value)
 }
 
-// Download 下载指定版本的内核（arch 为空时使用 host 架构）
+// Download 下载指定版本的内核（arch 为空时使用 PWNBOX_GUEST_ARCH，未设置则回退 host）
 func (m *Manager) Download(ctx context.Context, version string, archOverride ...string) error {
 	idx, ok := findVersion(version)
 	if !ok {
@@ -95,6 +95,9 @@ func (m *Manager) Download(ctx context.Context, version string, archOverride ...
 
 	if _, err := os.Stat(kernelPath); err == nil {
 		return fmt.Errorf("kernel %s already downloaded at %s", version, kernelPath)
+	}
+	if gbconfig.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): kernel %s for %s is not available at %s", version, archName, kernelPath)
 	}
 
 	// 1. 查找 APK 包名并下载（多镜像站 fallback）
@@ -142,8 +145,24 @@ func (m *Manager) Download(ctx context.Context, version string, archOverride ...
 	return nil
 }
 
+func validAPKFilename(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid APK filename %q", name)
+	}
+	if filepath.IsAbs(name) || filepath.VolumeName(name) != "" || (len(name) >= 2 && name[1] == ':') {
+		return fmt.Errorf("invalid APK filename %q: absolute and volume paths are not allowed", name)
+	}
+	if !strings.HasSuffix(name, ".apk") {
+		return fmt.Errorf("invalid APK filename %q: expected .apk suffix", name)
+	}
+	return nil
+}
+
 // findApkNameFrom 从指定镜像站索引页查找 linux-virt APK 包名
 func (m *Manager) findApkNameFrom(ctx context.Context, mirrorURL, alpineVer, arch, series string) (string, error) {
+	if gbconfig.OfflineMode() {
+		return "", fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): kernel package index was not cached")
+	}
 	indexURL := fmt.Sprintf("%s/%s/main/%s/", mirrorURL, alpineVer, arch)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", indexURL, nil)
@@ -168,6 +187,9 @@ func (m *Manager) findApkNameFrom(ctx context.Context, mirrorURL, alpineVer, arc
 
 	for _, line := range strings.Split(content, "\"") {
 		if strings.HasPrefix(line, prefix) && strings.HasSuffix(line, ".apk") && !strings.Contains(line, "-dev") {
+			if err := validAPKFilename(line); err != nil {
+				return "", fmt.Errorf("invalid APK index entry at %s: %w", indexURL, err)
+			}
 			return line, nil
 		}
 	}
@@ -239,7 +261,7 @@ func (m *Manager) extractVmlinuz(apkPath, destPath string) (string, error) {
 	return fullVersion, nil
 }
 
-// GetKernelPath 获取内核路径（arch 为空时使用 host 架构）
+// GetKernelPath 获取内核路径（arch 为空时使用 guest 架构）
 func (m *Manager) GetKernelPath(version string, archOverride ...string) (string, error) {
 	archName, err := resolveKernelArch(archOverride)
 	if err != nil {
@@ -263,6 +285,9 @@ func (m *Manager) getInfoPath(version string) string {
 }
 
 func (m *Manager) downloadFile(ctx context.Context, url, dest string) error {
+	if gbconfig.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): kernel download required from %s", url)
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return err

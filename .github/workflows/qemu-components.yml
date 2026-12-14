@@ -98,7 +98,10 @@ jobs:
   build:
     needs: resolve
     runs-on: ${{ needs.resolve.outputs.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 45
+    concurrency:
+      group: qemu-component-${{ github.repository }}-${{ needs.resolve.outputs.platform }}-${{ needs.resolve.outputs.component_version }}
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -112,6 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.resolve.outputs.source_commit }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -128,18 +132,14 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils seabios
-      - name: Stage and verify native QEMU
+      - name: Stage native QEMU
         run: |
           set -euo pipefail
           python scripts/stage-qemu.py \
             --platform "$PLATFORM" \
             --output out/qemu-payload \
             --metadata out/component-metadata.json
-          python scripts/stage-qemu.py verify \
-            --platform "$PLATFORM" \
-            --output out/qemu-payload \
-            --metadata out/component-metadata.json
-      - name: Pack and verify QEMU component
+      - name: Pack QEMU component
         run: |
           set -euo pipefail
           asset="pwnbox-qemu-${COMPONENT_VERSION}-${PLATFORM}.zip"
@@ -153,9 +153,6 @@ jobs:
             --source-commit "$SOURCE_COMMIT" \
             --runner "$COMPONENT_RUNNER" \
             --output "out/$asset" \
-            --lock-entry "out/$lock_asset"
-          python scripts/qemu-component.py verify-archive \
-            --archive "out/$asset" \
             --lock-entry "out/$lock_asset"
           {
             echo "ASSET=$asset"

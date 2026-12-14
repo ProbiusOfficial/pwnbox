@@ -31,17 +31,23 @@ type CheckResult struct {
 
 // PlatformInfo 平台信息
 type PlatformInfo struct {
-	OS   string
-	Arch string
+	OS        string
+	Arch      string
+	GuestArch string
 }
 
 func (d *Detector) GetPlatformInfo() PlatformInfo {
-	return PlatformInfo{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	guestArch, _ := paths.ResolveGuestArch()
+	return PlatformInfo{OS: runtime.GOOS, Arch: runtime.GOARCH, GuestArch: guestArch}
 }
 
-// GetQEMUBinary 获取当前平台对应的 QEMU 二进制名。
+// GetQEMUBinary 获取当前 guest 对应的 QEMU 二进制名。
 func (d *Detector) GetQEMUBinary() string {
-	return paths.QEMUBinaryName("", runtime.GOARCH)
+	arch, err := paths.ResolveGuestArch()
+	if err != nil {
+		return ""
+	}
+	return paths.QEMUBinaryName(arch, runtime.GOARCH)
 }
 
 // CheckAll 执行全部依赖检测
@@ -56,14 +62,16 @@ func (d *Detector) CheckAll(ctx context.Context) []CheckResult {
 var (
 	checkAllMu     sync.Mutex
 	checkAllAt     time.Time
+	checkAllGuest  string
 	checkAllCached []CheckResult
 )
 
 // CheckAllCached 返回带 TTL 的依赖检测结果。/v1/health 会被前端高频轮询，而 WHPX 探测每次都要起
 // 一个短命 QEMU 探针（1.2s 以上），不缓存会让每次健康检查都变成秒级，前端看起来就是「卡」。
 func (d *Detector) CheckAllCached(ctx context.Context, ttl time.Duration) []CheckResult {
+	guestArch, _ := paths.ResolveGuestArch()
 	checkAllMu.Lock()
-	if !checkAllAt.IsZero() && time.Since(checkAllAt) < ttl {
+	if checkAllGuest == guestArch && !checkAllAt.IsZero() && time.Since(checkAllAt) < ttl {
 		out := append([]CheckResult(nil), checkAllCached...)
 		checkAllMu.Unlock()
 		return out
@@ -73,6 +81,7 @@ func (d *Detector) CheckAllCached(ctx context.Context, ttl time.Duration) []Chec
 	res := d.CheckAll(ctx)
 	checkAllMu.Lock()
 	checkAllCached = append([]CheckResult(nil), res...)
+	checkAllGuest = guestArch
 	checkAllAt = time.Now()
 	checkAllMu.Unlock()
 	return res
@@ -81,11 +90,15 @@ func (d *Detector) CheckAllCached(ctx context.Context, ttl time.Duration) []Chec
 // --- QEMU 检测 ---
 
 func (d *Detector) checkQEMU(ctx context.Context) CheckResult {
+	guestArch, err := paths.ResolveGuestArch()
+	if err != nil {
+		return CheckResult{Name: "QEMU", Status: "missing", Detail: err.Error(), InstallHint: "set PWNBOX_GUEST_ARCH to amd64 or arm64"}
+	}
 	binary := d.GetQEMUBinary()
 	if binary == "" {
-		return CheckResult{Name: "QEMU", Status: "missing", Detail: fmt.Sprintf("unsupported host architecture %s", runtime.GOARCH)}
+		return CheckResult{Name: "QEMU", Status: "missing", Detail: fmt.Sprintf("unsupported guest architecture %s", guestArch)}
 	}
-	path, err := qemusetup.ResolveQEMUPath(runtime.GOARCH)
+	path, err := qemusetup.ResolveQEMUPath(guestArch)
 	if err != nil {
 		return CheckResult{
 			Name:        "QEMU",
@@ -122,6 +135,17 @@ func (d *Detector) qemuInstallHint() string {
 // --- 加速器检测 ---
 
 func (d *Detector) checkAccelerator(ctx context.Context) CheckResult {
+	guestArch, err := paths.ResolveGuestArch()
+	if err != nil {
+		return CheckResult{Name: "Accelerator", Status: "warning", Detail: err.Error()}
+	}
+	hostArch, err := paths.ParseArch(runtime.GOARCH)
+	if err != nil {
+		return CheckResult{Name: "Accelerator", Status: "warning", Detail: err.Error()}
+	}
+	if guestArch != hostArch {
+		return CheckResult{Name: "Accelerator", Status: "warning", Detail: fmt.Sprintf("cross-arch guest %s on host %s, using TCG", guestArch, hostArch)}
+	}
 	accel, detail := d.detectAcceleratorReal(ctx)
 	switch accel {
 	case "kvm", "hvf", "whpx":
@@ -171,7 +195,11 @@ func (d *Detector) detectHVF(ctx context.Context) (string, string) {
 }
 
 func (d *Detector) detectWHPX(ctx context.Context) (string, string) {
-	qemuBin, err := qemusetup.ResolveQEMUPath(runtime.GOARCH)
+	guestArch, err := paths.ResolveGuestArch()
+	if err != nil {
+		return "tcg", fmt.Sprintf("cannot resolve guest architecture for WHPX probe: %v", err)
+	}
+	qemuBin, err := qemusetup.ResolveQEMUPath(guestArch)
 	if err != nil {
 		return "tcg", fmt.Sprintf("cannot resolve QEMU for WHPX probe: %v", err)
 	}
@@ -179,7 +207,7 @@ func (d *Detector) detectWHPX(ctx context.Context) (string, string) {
 	// 不依赖 Get-WindowsOptionalFeature：非提权环境会误报。
 	// 直接用 QEMU 起一个短命 -accel whpx 探针，1.2s 内不退出即认为可用。
 	machine := "q35"
-	if runtime.GOARCH == paths.ArchARM64 {
+	if guestArch == paths.ArchARM64 {
 		machine = "virt"
 	}
 	args := []string{
@@ -220,9 +248,9 @@ func (d *Detector) accelInstallHint() string {
 // --- 内核检测 ---
 
 func (d *Detector) checkKernel() CheckResult {
-	arch, err := paths.ResolveArch("")
+	arch, err := paths.ResolveGuestArch()
 	if err != nil {
-		return CheckResult{Name: "Kernel", Status: "warning", Detail: err.Error(), InstallHint: "use an amd64 or arm64 host"}
+		return CheckResult{Name: "Kernel", Status: "warning", Detail: err.Error(), InstallHint: "set PWNBOX_GUEST_ARCH to amd64 or arm64"}
 	}
 	resolver := paths.New()
 	kernelRes, initrdRes := resolver.BootAssetsForArch(arch)

@@ -33,17 +33,440 @@ env:
   GOFLAGS: "-mod=readonly"
 
 jobs:
+  preflight:
+    name: Validate release identity and locked assets
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      previous_version: ${{ steps.release.outputs.previous_version }}
+      previous_tag: ${{ steps.release.outputs.previous_tag }}
+      target_sha: ${{ steps.release.outputs.target_sha }}
+      republish: ${{ steps.release.outputs.republish }}
+      source_date_epoch: ${{ steps.release.outputs.source_date_epoch }}
+      kernel_asset: ${{ steps.release.outputs.kernel_asset }}
+      image_asset: ${{ steps.release.outputs.image_asset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+      - name: Resolve and validate the release once
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FROM: ${{ inputs.from_version }}
+          INPUT_REPUBLISH: ${{ inputs.republish }}
+          TARGET_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_REF_NAME: ${{ github.ref_name }}
+          SOURCE_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import importlib.util
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          SEMVER_RE = re.compile(
+              r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+              r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+              r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+              r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+          )
+
+          def fail(message):
+              raise SystemExit(message)
+
+          def command(arguments, *, check=True):
+              result = subprocess.run(
+                  arguments, text=True, capture_output=True, check=False
+              )
+              if check and result.returncode:
+                  detail = result.stderr.strip() or result.stdout.strip()
+                  fail(f"{' '.join(arguments)} failed: {detail}")
+              return result
+
+          def gh(arguments):
+              return command(["gh", *arguments])
+
+          event = os.environ["EVENT_NAME"]
+          source_ref = os.environ["SOURCE_REF"]
+          source_ref_name = os.environ["SOURCE_REF_NAME"]
+          source_ref_type = os.environ["SOURCE_REF_TYPE"]
+          if event == "push":
+              prefix = "refs/tags/v"
+              if not source_ref.startswith(prefix):
+                  fail(f"release push ref must start with {prefix!r}: {source_ref!r}")
+              version = source_ref[len(prefix):]
+              tag = "v" + version
+              if (source_ref_type != "tag" or source_ref_name != tag
+                      or source_ref != f"refs/tags/{tag}"):
+                  fail(f"release tag/ref identity mismatch: {source_ref_type!r}, {source_ref_name!r}, {source_ref!r}")
+          elif event == "workflow_dispatch":
+              version = os.environ["INPUT_VERSION"]
+              if version != version.strip() or not version:
+                  fail(f"release version must be non-empty without surrounding whitespace: {version!r}")
+              tag = "v" + version
+              if (source_ref_type != "branch" or source_ref_name != "main"
+                      or source_ref != "refs/heads/main"):
+                  fail(
+                      "workflow_dispatch release must run from refs/heads/main: "
+                      f"{source_ref_type!r}, {source_ref_name!r}, {source_ref!r}"
+                  )
+          else:
+              fail(f"unsupported release event: {event!r}")
+
+          if SEMVER_RE.fullmatch(version) is None:
+              fail(f"invalid SemVer release version: {version!r}")
+
+          target_sha = os.environ["TARGET_SHA"]
+          if re.fullmatch(r"[0-9a-f]{40}", target_sha) is None:
+              fail(f"invalid target commit SHA: {target_sha!r}")
+          head = command(["git", "rev-parse", "HEAD"]).stdout.strip()
+          if head != target_sha:
+              fail(f"checked out commit {head} differs from target SHA {target_sha}")
+          main_sha = command([
+              "git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"
+          ]).stdout.strip()
+          if re.fullmatch(r"[0-9a-f]{40}", main_sha) is None:
+              fail(f"invalid origin/main commit SHA: {main_sha!r}")
+          if command([
+              "git", "merge-base", "--is-ancestor", target_sha,
+              "refs/remotes/origin/main",
+          ], check=False).returncode:
+              fail(f"target SHA {target_sha} is not an ancestor of origin/main")
+
+          tag_ref = f"refs/tags/{tag}"
+          tag_result = command([
+              "git", "rev-parse", "--verify", f"{tag_ref}^{{}}"
+          ], check=False)
+          if event == "push" and tag_result.returncode:
+              fail(f"release tag {tag} was not fetched")
+          if not tag_result.returncode:
+              tagged_sha = tag_result.stdout.strip()
+              if tagged_sha != target_sha:
+                  fail(f"tag {tag} points to {tagged_sha}, expected {target_sha}")
+
+          republish_raw = os.environ["INPUT_REPUBLISH"].strip().lower()
+          if event == "workflow_dispatch":
+              if republish_raw not in {"true", "false"}:
+                  fail(f"invalid republish boolean: {republish_raw!r}")
+              republish = republish_raw == "true"
+          else:
+              republish = False
+
+          explicit_raw = os.environ["INPUT_FROM"]
+          if explicit_raw != explicit_raw.strip():
+              fail(f"previous version has surrounding whitespace: {explicit_raw!r}")
+          explicit = explicit_raw
+          if explicit.startswith(("v", "V")):
+              explicit = explicit[1:]
+          if explicit and SEMVER_RE.fullmatch(explicit) is None:
+              fail(f"invalid previous SemVer version: {explicit_raw!r}")
+
+          previous = explicit
+          if not previous:
+              result = gh([
+                  "release", "list", "--repo", os.environ["GH_REPO"],
+                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
+              ])
+              for release in json.loads(result.stdout):
+                  candidate_tag = str(release.get("tagName") or "")
+                  if not candidate_tag.startswith("v"):
+                      continue
+                  candidate = candidate_tag[1:]
+                  if (not release.get("isDraft") and not release.get("isPrerelease")
+                          and candidate != version and SEMVER_RE.fullmatch(candidate)):
+                      previous = candidate
+                      break
+          if not previous:
+              fail("no published stable release is available for component reuse")
+          if previous == version:
+              fail("previous and target versions must differ")
+          previous_tag = "v" + previous
+
+          def release_info(release_tag):
+              result = gh([
+                  "release", "view", release_tag, "--repo", os.environ["GH_REPO"],
+                  "--json", "tagName,isDraft,isPrerelease,assets",
+              ])
+              info = json.loads(result.stdout)
+              if (info.get("tagName") != release_tag or info.get("isDraft")
+                      or info.get("isPrerelease")):
+                  fail(f"{release_tag} is not a published stable release")
+              assets = info.get("assets") or []
+              remote = {}
+              for asset in assets:
+                  name = asset.get("name")
+                  if not name or name in remote:
+                      fail(f"{release_tag} has a duplicate or empty asset name: {name!r}")
+                  remote[name] = asset
+              return remote
+
+          def require_asset(remote, release_tag, record, label):
+              if not isinstance(record, dict):
+                  fail(f"{label} lock record must be an object")
+              name = record.get("asset") or record.get("name")
+              size = record.get("size")
+              digest = record.get("sha256") or record.get("digest")
+              if (not isinstance(name, str) or not name or "/" in name
+                      or not isinstance(size, int) or isinstance(size, bool) or size <= 0
+                      or re.fullmatch(r"[0-9a-f]{64}", digest or "") is None):
+                  fail(f"{label} has invalid locked asset metadata")
+              asset = remote.get(name)
+              if (asset is None or asset.get("state") != "uploaded"
+                      or asset.get("size") != size
+                      or asset.get("digest") != f"sha256:{digest}"):
+                  fail(f"{release_tag} does not provide the locked {label} asset {name}")
+              return name
+
+          previous_remote = release_info(previous_tag)
+          for name in ("manifest.json", "SHA256SUMS.txt", "pwnbox.exe"):
+              asset = previous_remote.get(name)
+              if (asset is None or asset.get("state") != "uploaded"
+                      or not isinstance(asset.get("size"), int) or asset["size"] <= 0
+                      or re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "") is None):
+                  fail(f"{previous_tag} does not provide a valid {name} asset")
+
+          with tempfile.TemporaryDirectory(prefix="pwnbox-release-preflight-") as temporary:
+              gh([
+                  "release", "download", previous_tag,
+                  "--repo", os.environ["GH_REPO"], "--dir", temporary,
+                  "--pattern", "manifest.json",
+              ])
+              previous_manifest_path = Path(temporary) / "manifest.json"
+              if not previous_manifest_path.is_file():
+                  fail(f"unable to download {previous_tag} manifest.json")
+              manifest_size = previous_manifest_path.stat().st_size
+              with previous_manifest_path.open("rb") as stream:
+                  manifest_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+              manifest_asset = previous_remote["manifest.json"]
+              if (manifest_size != manifest_asset["size"]
+                      or manifest_sha256 != manifest_asset["digest"].removeprefix("sha256:")):
+                  fail(f"downloaded {previous_tag} manifest.json differs from GitHub metadata")
+              try:
+                  previous_manifest = json.loads(
+                      previous_manifest_path.read_text(encoding="utf-8")
+                  )
+              except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                  fail(f"unable to parse {previous_tag} manifest.json: {exc}")
+
+          if not isinstance(previous_manifest, dict):
+              fail("previous manifest root must be an object")
+          previous_schema = previous_manifest.get("schema")
+          if previous_schema == 4:
+              previous_channel = ((previous_manifest.get("channels") or {})
+                                  .get("windows-amd64") or {})
+              previous_components = previous_channel.get("components")
+              if previous_components != previous_manifest.get("components"):
+                  fail("previous schema 4 Windows components differ from the top-level mirror")
+          elif previous_schema == 3:
+              previous_components = previous_manifest.get("components")
+          else:
+              fail(f"previous manifest schema must be 3 or 4, got {previous_schema!r}")
+          if (not isinstance(previous_components, list)
+                  or any(not isinstance(node, dict) for node in previous_components)):
+              fail("previous Windows manifest components must be an array of objects")
+          previous_runtime_nodes = [
+              node for node in previous_components if node.get("id") == "runtime"
+          ]
+          if len(previous_runtime_nodes) != 1:
+              fail("previous Windows manifest must contain exactly one runtime component")
+          previous_runtime = previous_runtime_nodes[0]
+          previous_runtime_version = str(previous_runtime.get("version") or "")
+          component_version_re = r"[0-9A-Za-z][0-9A-Za-z.+-]*"
+          if re.fullmatch(component_version_re, previous_runtime_version) is None:
+              fail(f"invalid previous runtime component version: {previous_runtime_version!r}")
+          expected_previous_runtime_asset = (
+              f"pwnbox-runtime-{previous_runtime_version}-win64.zip"
+          )
+          if previous_runtime.get("asset") != expected_previous_runtime_asset:
+              fail("previous runtime asset differs from its component version")
+          if (previous_runtime.get("kind"), previous_runtime.get("target")) != ("zip", "install"):
+              fail("previous runtime kind/target differs from the Windows contract")
+          if (previous_schema == 4
+                  and "windows-amd64" not in (previous_runtime.get("platforms") or [])):
+              fail("previous runtime component lacks windows-amd64")
+          require_asset(
+              previous_remote, previous_tag, previous_runtime, "previous runtime"
+          )
+          previous_runtime_files = previous_runtime.get("files")
+          if (not isinstance(previous_runtime_files, list)
+                  or len(previous_runtime_files) != 1
+                  or not isinstance(previous_runtime_files[0], dict)):
+              fail("previous runtime must contain exactly one inner file record")
+          previous_runtime_file = previous_runtime_files[0]
+          previous_runtime_size = previous_runtime_file.get("size")
+          previous_runtime_sha256 = previous_runtime_file.get("sha256")
+          if (previous_runtime_file.get("path") != "runtime_windows_amd64.exe"
+                  or not isinstance(previous_runtime_size, int)
+                  or isinstance(previous_runtime_size, bool)
+                  or previous_runtime_size <= 0
+                  or re.fullmatch(r"[0-9a-f]{64}", previous_runtime_sha256 or "") is None):
+              fail("previous runtime inner file record is invalid")
+
+          try:
+              component_versions = json.loads(
+                  Path("scripts/components.json").read_text(encoding="utf-8")
+              )
+          except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+              fail(f"unable to parse scripts/components.json: {exc}")
+          if not isinstance(component_versions, dict):
+              fail("scripts/components.json root must be an object")
+          current_runtime_version = str(component_versions.get("runtime") or "")
+          if re.fullmatch(component_version_re, current_runtime_version) is None:
+              fail(f"invalid current runtime component version: {current_runtime_version!r}")
+          runtime_comparison_required = (
+              current_runtime_version == previous_runtime_version
+          )
+
+          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          if snapshot.get("schema") == 4:
+              components = ((snapshot.get("channels") or {})
+                            .get("windows-amd64") or {}).get("components")
+          elif snapshot.get("schema") == 3:
+              components = snapshot.get("components")
+          else:
+              fail(f"unsupported tracked component snapshot schema: {snapshot.get('schema')!r}")
+          expected_ids = ["runtime", "qemu", "kernel", "image"]
+          if not isinstance(components, list) or [node.get("id") for node in components] != expected_ids:
+              fail("tracked Windows snapshot has an invalid component order")
+          by_id = {node["id"]: node for node in components}
+          kernel_asset = require_asset(
+              previous_remote, previous_tag, by_id["kernel"], "kernel"
+          )
+          image_asset = require_asset(
+              previous_remote, previous_tag, by_id["image"], "image"
+          )
+
+          sys.path.insert(0, "scripts")
+          qemu_spec = importlib.util.spec_from_file_location(
+              "qemu_component", "scripts/qemu-component.py"
+          )
+          if qemu_spec is None or qemu_spec.loader is None:
+              fail("unable to load scripts/qemu-component.py")
+          qemu_component = importlib.util.module_from_spec(qemu_spec)
+          qemu_spec.loader.exec_module(qemu_component)
+          try:
+              qemu_lock = qemu_component.load_total_lock(
+                  "scripts/qemu-components.lock.json"
+              )
+          except (qemu_component.QEMUComponentError, OSError, ValueError, TypeError) as exc:
+              fail(f"invalid tracked QEMU component lock: {exc}")
+          for platform in qemu_component.SUPPORTED_PLATFORMS:
+              entry = qemu_lock["platforms"][platform]
+              remote = release_info(entry["releaseTag"])
+              require_asset(
+                  remote, entry["releaseTag"], entry["archive"],
+                  f"QEMU component {platform}",
+              )
+
+          epoch_result = command([
+              "git", "show", "-s", "--format=%ct", target_sha,
+          ])
+          source_date_epoch = epoch_result.stdout.strip()
+          if not source_date_epoch.isdigit():
+              fail(f"invalid SOURCE_DATE_EPOCH: {source_date_epoch!r}")
+
+          values = {
+              "version": version,
+              "tag": tag,
+              "previous_version": previous,
+              "previous_tag": previous_tag,
+              "target_sha": target_sha,
+              "republish": str(republish).lower(),
+              "source_date_epoch": source_date_epoch,
+              "kernel_asset": kernel_asset,
+              "image_asset": image_asset,
+              "runtime_comparison_required": str(
+                  runtime_comparison_required
+              ).lower(),
+              "previous_runtime_version": previous_runtime_version,
+              "previous_runtime_size": str(previous_runtime_size),
+              "previous_runtime_sha256": previous_runtime_sha256,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          print(json.dumps(values, sort_keys=True))
+          PY
+
+      - id: setup_go
+        if: ${{ steps.release.outputs.runtime_comparison_required == 'true' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Verify unchanged runtime component identity
+        if: ${{ steps.release.outputs.runtime_comparison_required == 'true' }}
+        env:
+          PREVIOUS_RUNTIME_SIZE: ${{ steps.release.outputs.previous_runtime_size }}
+          PREVIOUS_RUNTIME_SHA256: ${{ steps.release.outputs.previous_runtime_sha256 }}
+          PREVIOUS_RUNTIME_VERSION: ${{ steps.release.outputs.previous_runtime_version }}
+        run: |
+          set -euo pipefail
+          python scripts/build.py runtime --target windows/amd64
+          python - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          runtime = Path("out/stage/runtime_windows_amd64.exe")
+          if not runtime.is_file():
+              raise SystemExit("Windows runtime build did not produce runtime_windows_amd64.exe")
+          with runtime.open("rb") as stream:
+              actual_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+          actual_size = runtime.stat().st_size
+          expected_size = int(os.environ["PREVIOUS_RUNTIME_SIZE"])
+          expected_sha256 = os.environ["PREVIOUS_RUNTIME_SHA256"]
+          if (actual_size, actual_sha256) != (expected_size, expected_sha256):
+              raise SystemExit(
+                  "runtime changed without a component version bump from "
+                  + os.environ["PREVIOUS_RUNTIME_VERSION"]
+              )
+          print(
+              f"unchanged runtime matches v{os.environ['PREVIOUS_RUNTIME_VERSION']}: "
+              f"size={actual_size}, sha256={actual_sha256}"
+          )
+          PY
+
   ci:
     name: Pre-release CI
+    needs: preflight
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] local reusable workflow
+    with:
+      target_sha: ${{ needs.preflight.outputs.target_sha }}
     permissions:
       contents: read
 
   macos:
     name: Package macOS ${{ matrix.arch }} slim + full
-    needs: ci
+    needs: [preflight, ci]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 240
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      COMPONENT_SOURCE_TAG: ${{ needs.preflight.outputs.previous_tag }}
+      KERNEL_ASSET: ${{ needs.preflight.outputs.kernel_asset }}
+      IMAGE_ASSET: ${{ needs.preflight.outputs.image_asset }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,75 +478,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.preflight.outputs.target_sha }}
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup_go.outputs.go-bin-path }}
+          key: wails-${{ env.WAILS_VERSION }}-go-${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12.10"
-      - name: Resolve version and source epoch
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          raw="$REF_NAME"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then raw="$INPUT_VERSION"; fi
-          version="${raw#v}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
-      - name: Resolve locked shared components
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          INPUT_FROM: ${{ inputs.from_version }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-
-          target = "v" + os.environ["VERSION"]
-          explicit = os.environ.get("INPUT_FROM", "").strip().lstrip("vV")
-          source = ""
-          if explicit:
-              if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", explicit):
-                  raise SystemExit(f"invalid explicit previous version: {explicit!r}")
-              source = "v" + explicit
-          else:
-              result = subprocess.run([
-                  "gh", "release", "list", "--repo", os.environ["GH_REPO"],
-                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
-              ], check=True, text=True, capture_output=True)
-              for release in json.loads(result.stdout):
-                  tag = str(release.get("tagName") or "")
-                  if (not release.get("isDraft") and not release.get("isPrerelease")
-                          and tag != target
-                          and re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag)):
-                      source = tag
-                      break
-          if not source:
-              raise SystemExit("no previous stable release provides locked full-package components")
-          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
-          components = (snapshot.get("channels", {}).get("windows-amd64", {})
-                        .get("components") or snapshot.get("components") or [])
-          by_id = {item.get("id"): item for item in components}
-          if list(by_id) != ["runtime", "qemu", "kernel", "image"]:
-              raise SystemExit("tracked Windows snapshot has an invalid component order")
-          values = {
-              "COMPONENT_SOURCE_TAG": source,
-              "KERNEL_ASSET": by_id["kernel"]["asset"],
-              "IMAGE_ASSET": by_id["image"]["asset"],
-          }
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-              for key, value in values.items():
-                  output.write(f"{key}={value}\n")
-          print(f"reusing {source}: {values['KERNEL_ASSET']}, {values['IMAGE_ASSET']}")
-          PY
       - name: Download locked shared components
         env:
           GH_TOKEN: ${{ github.token }}
@@ -152,9 +520,6 @@ jobs:
             "out/platform-meta/qemu-lock-$platform.json")"
           gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
             --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
-          python scripts/qemu-component.py verify-archive \
-            --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
-            --lock-entry "out/platform-meta/qemu-lock-$platform.json"
           python scripts/qemu-component.py extract \
             --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
             --lock-entry "out/platform-meta/qemu-lock-$platform.json" \
@@ -183,10 +548,18 @@ jobs:
             --image "out/component-assets/$IMAGE_ASSET" \
             --output out/full-assets \
             --metadata "out/platform-meta/assets-darwin-${{ matrix.arch }}.json"
-      - name: Install pinned Wails CLI
+      - name: Install pinned Wails CLI when absent
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
-          [[ "$(wails version 2>&1)" == *"${WAILS_VERSION}"* ]]
+          installed_version=""
+          if command -v wails >/dev/null 2>&1; then
+            installed_version="$(wails version 2>&1 || true)"
+          fi
+          if [[ "$installed_version" != *"${WAILS_VERSION}"* ]]; then
+            go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          fi
+          installed_version="$(wails version 2>&1)"
+          printf '%s\n' "$installed_version"
+          [[ "$installed_version" == *"${WAILS_VERSION}"* ]]
       - name: Build and package slim/full .app
         run: |
           GOARCH="${{ matrix.arch }}" bash scripts/build-macos.sh "$VERSION"
@@ -234,17 +607,29 @@ jobs:
 
   linux:
     name: Package Linux amd64 slim + full
-    needs: ci
+    needs: [preflight, ci]
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      COMPONENT_SOURCE_TAG: ${{ needs.preflight.outputs.previous_tag }}
+      KERNEL_ASSET: ${{ needs.preflight.outputs.kernel_asset }}
+      IMAGE_ASSET: ${{ needs.preflight.outputs.image_asset }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.preflight.outputs.target_sha }}
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup_go.outputs.go-bin-path }}
+          key: wails-${{ env.WAILS_VERSION }}-go-${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12.10"
@@ -252,67 +637,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
-      - name: Resolve version and source epoch
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          raw="$REF_NAME"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then raw="$INPUT_VERSION"; fi
-          version="${raw#v}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
-      - name: Resolve locked shared components
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          INPUT_FROM: ${{ inputs.from_version }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-
-          target = "v" + os.environ["VERSION"]
-          explicit = os.environ.get("INPUT_FROM", "").strip().lstrip("vV")
-          source = ""
-          if explicit:
-              if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", explicit):
-                  raise SystemExit(f"invalid explicit previous version: {explicit!r}")
-              source = "v" + explicit
-          else:
-              result = subprocess.run([
-                  "gh", "release", "list", "--repo", os.environ["GH_REPO"],
-                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
-              ], check=True, text=True, capture_output=True)
-              for release in json.loads(result.stdout):
-                  tag = str(release.get("tagName") or "")
-                  if (not release.get("isDraft") and not release.get("isPrerelease")
-                          and tag != target
-                          and re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag)):
-                      source = tag
-                      break
-          if not source:
-              raise SystemExit("no previous stable release provides locked full-package components")
-          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
-          components = (snapshot.get("channels", {}).get("windows-amd64", {})
-                        .get("components") or snapshot.get("components") or [])
-          by_id = {item.get("id"): item for item in components}
-          if list(by_id) != ["runtime", "qemu", "kernel", "image"]:
-              raise SystemExit("tracked Windows snapshot has an invalid component order")
-          values = {
-              "COMPONENT_SOURCE_TAG": source,
-              "KERNEL_ASSET": by_id["kernel"]["asset"],
-              "IMAGE_ASSET": by_id["image"]["asset"],
-          }
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-              for key, value in values.items():
-                  output.write(f"{key}={value}\n")
-          print(f"reusing {source}: {values['KERNEL_ASSET']}, {values['IMAGE_ASSET']}")
-          PY
       - name: Download locked shared components
         env:
           GH_TOKEN: ${{ github.token }}
@@ -341,9 +665,6 @@ jobs:
             "out/platform-meta/qemu-lock-$platform.json")"
           gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
             --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
-          python scripts/qemu-component.py verify-archive \
-            --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
-            --lock-entry "out/platform-meta/qemu-lock-$platform.json"
           python scripts/qemu-component.py extract \
             --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
             --lock-entry "out/platform-meta/qemu-lock-$platform.json" \
@@ -372,10 +693,18 @@ jobs:
             --image "out/component-assets/$IMAGE_ASSET" \
             --output out/full-assets \
             --metadata "out/platform-meta/assets-$platform.json"
-      - name: Install pinned Wails CLI
+      - name: Install pinned Wails CLI when absent
         run: |
-          go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
-          [[ "$(wails version 2>&1)" == *"${WAILS_VERSION}"* ]]
+          installed_version=""
+          if command -v wails >/dev/null 2>&1; then
+            installed_version="$(wails version 2>&1 || true)"
+          fi
+          if [[ "$installed_version" != *"${WAILS_VERSION}"* ]]; then
+            go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          fi
+          installed_version="$(wails version 2>&1)"
+          printf '%s\n' "$installed_version"
+          [[ "$installed_version" == *"${WAILS_VERSION}"* ]]
       - name: Build and package Linux slim/full desktop
         run: |
           scripts/build-linux.sh "$VERSION" --arch amd64
@@ -418,9 +747,9 @@ jobs:
 
   release:
     name: Assemble and publish multi-platform release
-    needs: [ci, macos, linux]
+    needs: [preflight, ci, macos, linux]
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 45
     permissions:
       contents: write
       id-token: write
@@ -432,10 +761,18 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
       RELEASE_PLATFORM: "windows-amd64"
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      PREVIOUS_VERSION: ${{ needs.preflight.outputs.previous_version }}
+      PREVIOUS_TAG: ${{ needs.preflight.outputs.previous_tag }}
+      TARGET_SHA: ${{ needs.preflight.outputs.target_sha }}
+      REPUBLISH: ${{ needs.preflight.outputs.republish }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.preflight.outputs.target_sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -444,105 +781,43 @@ jobs:
           path: out/platform
           merge-multiple: true
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup_go.outputs.go-bin-path }}
+          key: wails-${{ env.WAILS_VERSION }}-go-${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12.10"
+          cache: pip
+          cache-dependency-path: scripts/requirements-release-windows.lock
 
       - name: Install pinned build dependencies
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check --require-hashes \
             -r scripts/requirements-release-windows.lock
-          go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          installed_version=""
+          if command -v wails >/dev/null 2>&1; then
+            installed_version="$(wails version 2>&1 || true)"
+          fi
+          if [[ "$installed_version" != *"${WAILS_VERSION}"* ]]; then
+            go install github.com/wailsapp/wails/v2/cmd/wails@"${WAILS_VERSION}"
+          fi
           installed_version="$(wails version 2>&1)"
           printf '%s\n' "$installed_version"
           [[ "$installed_version" == *"${WAILS_VERSION}"* ]]
-
-      - name: Resolve release and previous Windows version
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_FROM: ${{ inputs.from_version }}
-          INPUT_REPUBLISH: ${{ inputs.republish }}
-          TARGET_SHA: ${{ github.sha }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-
-          semver = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
-          event = os.environ["EVENT_NAME"]
-          raw_version = os.environ["INPUT_VERSION"] if event == "workflow_dispatch" else os.environ["REF_NAME"]
-          version = raw_version.strip().lstrip("vV")
-          previous = os.environ["INPUT_FROM"].strip().lstrip("vV")
-          republish = event == "workflow_dispatch" and os.environ["INPUT_REPUBLISH"].lower() == "true"
-          target_sha = os.environ["TARGET_SHA"].lower()
-
-          if not semver.fullmatch(version):
-              raise SystemExit(f"invalid release version: {raw_version!r}")
-          if previous and not semver.fullmatch(previous):
-              raise SystemExit(f"invalid previous version: {previous!r}")
-          if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
-              raise SystemExit(f"invalid target commit: {target_sha!r}")
-
-          if not previous:
-              result = subprocess.run([
-                  "gh", "release", "list", "--repo", os.environ["GH_REPO"],
-                  "--limit", "100", "--json", "tagName,isDraft,isPrerelease",
-              ], check=True, text=True, capture_output=True)
-              for release in json.loads(result.stdout):
-                  candidate = str(release.get("tagName") or "").strip().lstrip("vV")
-                  if (not release.get("isDraft") and not release.get("isPrerelease")
-                          and candidate != version and semver.fullmatch(candidate)):
-                      previous = candidate
-                      break
-          if not previous:
-              raise SystemExit("no published stable release is available for Windows component reuse")
-          if previous == version:
-              raise SystemExit("previous and target versions must differ")
-
-          epoch_result = subprocess.run(
-              ["git", "show", "-s", "--format=%ct", target_sha],
-              check=True, text=True, capture_output=True,
-          )
-          source_date_epoch = epoch_result.stdout.strip()
-          if not source_date_epoch.isdigit():
-              raise SystemExit(f"invalid SOURCE_DATE_EPOCH: {source_date_epoch!r}")
-          values = {
-              "version": version,
-              "tag": "v" + version,
-              "previous_version": previous,
-              "previous_tag": "v" + previous,
-              "target_sha": target_sha,
-              "republish": str(republish).lower(),
-              "source_date_epoch": source_date_epoch,
-          }
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              for key, value in values.items():
-                  output.write(f"{key}={value}\n")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"SOURCE_DATE_EPOCH={source_date_epoch}\n")
-          print(f"target={values['tag']}@{target_sha} previous=v{previous} republish={republish}")
-          PY
 
       - name: Verify and materialize the previous Windows release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
-          PREVIOUS_VERSION: ${{ steps.version.outputs.previous_version }}
-          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
         run: |
           python - <<'PY'
           import copy
@@ -810,16 +1085,12 @@ jobs:
           PY
 
       - name: Build Windows amd64 app and runtime
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           python scripts/build.py runtime --target windows/amd64
           python scripts/build.py app --version "$VERSION" --target windows/amd64
 
       - name: Seed the schema 4 Windows component channel
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           python - <<'PY'
           import copy
@@ -1063,9 +1334,6 @@ jobs:
           PY
 
       - name: Generate app manifest, patch, and embedded snapshot
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          PREVIOUS_VERSION: ${{ steps.version.outputs.previous_version }}
         run: |
           set -euo pipefail
           snapshot="app/manifest_snapshot.json"
@@ -1082,8 +1350,6 @@ jobs:
           fi
 
       - name: Canonicalize Windows patch names
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           python - <<'PY'
           import json
@@ -1129,18 +1395,17 @@ jobs:
           PY
 
       - name: Build installer, checksums, and artifact index
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           python scripts/make-installer.py --version "$VERSION"
+          python scripts/verify-windows-installer.py \
+            --installer "out/release/pwnbox-full-setup-${VERSION}-win64.exe" \
+            --manifest out/components/manifest.json \
+            --slim out/release/pwnbox.exe
           python scripts/gen-sums.py --version "$VERSION"
           python scripts/upload-release.py --version "$VERSION" --dry-run
 
       - name: Verify the final multi-platform release contract
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          TARGET_SHA: ${{ steps.version.outputs.target_sha }}
         run: |
           python - <<'PY'
           import copy
@@ -1451,9 +1716,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.version.outputs.tag }}
-          TARGET_SHA: ${{ steps.version.outputs.target_sha }}
-          REPUBLISH: ${{ steps.version.outputs.republish }}
         run: |
           python - <<'PY'
           import json

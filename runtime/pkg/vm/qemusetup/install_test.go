@@ -1,6 +1,8 @@
 package qemusetup
 
 import (
+	"archive/zip"
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 )
 
 func TestQemuBinaryName(t *testing.T) {
+	t.Setenv("PWNBOX_GUEST_ARCH", "")
 	tests := []struct {
 		arch string
 		want string
@@ -272,5 +275,135 @@ func TestCopyExecutable(t *testing.T) {
 func TestResolveQEMUPathRejectsUnknownArchitecture(t *testing.T) {
 	if _, err := ResolveQEMUPath("mips"); err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
 		t.Fatalf("ResolveQEMUPath(mips) error = %v", err)
+	}
+}
+
+func TestPrebuiltComponentLockDarwinARM64ProvidesAMD64Guest(t *testing.T) {
+	component, err := prebuiltComponentForPlatform("darwin", "arm64", "qemu-system-x86_64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if component.ReleaseTag != "component-qemu-darwin-arm64-v11.1.4-r1" ||
+		component.Archive.Asset != "pwnbox-qemu-11.1.4-r1-darwin-arm64.zip" ||
+		component.Archive.SHA256 != "c1af32ab49d96977bdd88ecaf2e53cec8cfdf55eaa5f9da34e1c0c645b741ef6" {
+		t.Fatalf("unexpected Darwin/arm64 component lock: %+v", component)
+	}
+	wantURL := "https://github.com/ProbiusOfficial/pwnbox/releases/download/component-qemu-darwin-arm64-v11.1.4-r1/pwnbox-qemu-11.1.4-r1-darwin-arm64.zip"
+	if got := prebuiltComponentURL(component); got != wantURL {
+		t.Fatalf("component URL = %q, want %q", got, wantURL)
+	}
+	if _, err := prebuiltComponentForPlatform("darwin", "arm64", "qemu-system-aarch64"); err == nil || !strings.Contains(err.Error(), "x86_64 QEMU only") {
+		t.Fatalf("unsupported arm64 guest error = %v", err)
+	}
+	if _, err := prebuiltComponentForPlatform("windows", "amd64", "qemu-system-x86_64"); err == nil || !strings.Contains(err.Error(), "unsupported prebuilt QEMU channel windows-amd64") {
+		t.Fatalf("unsupported Windows channel error = %v", err)
+	}
+}
+
+func writePrebuiltTestArchive(t *testing.T, path string, files map[string]struct {
+	data []byte
+	mode os.FileMode
+}) {
+	t.Helper()
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := zip.NewWriter(file)
+	for name, item := range files {
+		header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		header.SetMode(item.mode)
+		entry, err := writer.CreateHeader(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write(item.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallPrebuiltArchiveInstallsBinaryLibAndShare(t *testing.T) {
+	home := t.TempDir()
+	archive := filepath.Join(t.TempDir(), "component.zip")
+	writePrebuiltTestArchive(t, archive, map[string]struct {
+		data []byte
+		mode os.FileMode
+	}{
+		"component-metadata.json":              {data: []byte(`{}`), mode: 0o644},
+		"qemu/bin/qemu-system-x86_64":          {data: []byte("qemu"), mode: 0o755},
+		"qemu/bin/qemu-img":                    {data: []byte("qemu-img"), mode: 0o755},
+		"qemu/lib/libqemu-test.dylib":          {data: []byte("library"), mode: 0o644},
+		"qemu/share/qemu/bios-256k.bin":        {data: []byte("bios"), mode: 0o644},
+		"qemu/share/qemu/edk2-aarch64-code.fd": {data: []byte("uefi"), mode: 0o644},
+		"qemu/share/licenses/qemu/LICENSE":     {data: []byte("license"), mode: 0o644},
+	})
+
+	component := prebuiltComponent{ComponentVersion: "test-r1", Platform: "darwin-arm64"}
+	if err := installPrebuiltArchive(archive, component, home); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{
+		"qemu/bin/qemu-system-x86_64",
+		"qemu/bin/qemu-img",
+		"qemu/lib/libqemu-test.dylib",
+		"qemu/share/qemu/bios-256k.bin",
+		"qemu/share/licenses/qemu/LICENSE",
+	} {
+		path := filepath.Join(home, filepath.FromSlash(rel))
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("installed component missing %s: %v", rel, err)
+		}
+	}
+	qemu := filepath.Join(home, "qemu", "bin", "qemu-system-x86_64")
+	if got := BIOSDirArgs(qemu); len(got) != 2 || got[1] != filepath.Join(home, "qemu", "share", "qemu") {
+		t.Fatalf("installed QEMU BIOS args = %v", got)
+	}
+}
+
+func TestQEMUInstallChoicesFollowCapabilities(t *testing.T) {
+	choices := qemuInstallChoicesFor("brew install qemu", true, false)
+	if len(choices) != 2 || choices[0].method != qemuInstallPackageManager || choices[1].method != qemuInstallPrebuilt {
+		t.Fatalf("online choices = %+v", choices)
+	}
+	choices = qemuInstallChoicesFor("", true, false)
+	if len(choices) != 1 || choices[0].method != qemuInstallPrebuilt {
+		t.Fatalf("prebuilt-only choices = %+v", choices)
+	}
+	choices = qemuInstallChoicesFor("brew install qemu", false, false)
+	if len(choices) != 1 || choices[0].method != qemuInstallPackageManager {
+		t.Fatalf("package-only choices = %+v", choices)
+	}
+	if choices := qemuInstallChoicesFor("brew install qemu", true, true); len(choices) != 0 {
+		t.Fatalf("offline choices = %+v, want none", choices)
+	}
+}
+
+func TestPackageManagerOfflineDoesNotStartCommand(t *testing.T) {
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	_, err := installViaPackageManager("qemu-system-x86_64")
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") {
+		t.Fatalf("offline package manager error = %v", err)
+	}
+}
+
+func TestEmbeddedQEMULockMatchesRepositoryLock(t *testing.T) {
+	_, currentFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	repositoryLock := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", "..", "scripts", "qemu-components.lock.json"))
+	want, err := os.ReadFile(repositoryLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(prebuiltLockJSON, want) {
+		t.Fatalf("embedded QEMU lock differs from %s", repositoryLock)
 	}
 }

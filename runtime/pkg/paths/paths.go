@@ -30,6 +30,8 @@ const (
 
 	ArchAMD64 = "amd64"
 	ArchARM64 = "arm64"
+
+	GuestArchEnv = "PWNBOX_GUEST_ARCH"
 )
 
 // Resolution 是一次解析的结果。
@@ -152,13 +154,33 @@ func isExecutableFile(goos, path string) bool {
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	return goos == "windows" || st.Mode()&0o111 != 0
+	// Windows 文件系统不向 Go FileMode 暴露 Unix 执行位；在 Windows 上模拟
+	// Darwin/Linux 路径解析时只能验证 regular file，真实目标构建仍会按目标平台检查。
+	if goos == "windows" || runtime.GOOS == "windows" {
+		return true
+	}
+	return st.Mode()&0o111 != 0
 }
 
-// HasFirmware 判断目录是否含 QEMU 固件（x86 BIOS 或 arm64 UEFI）。
+// HasFirmware 判断目录是否含任一受支持的 QEMU 固件。
 func HasFirmware(dir string) bool {
+	return HasFirmwareForArch(dir, "")
+}
+
+// HasFirmwareForArch checks the firmware required by the selected guest.
+func HasFirmwareForArch(dir, arch string) bool {
 	if strings.TrimSpace(dir) == "" {
 		return false
+	}
+	target, err := ParseArch(arch)
+	if err != nil {
+		return false
+	}
+	if target == ArchARM64 {
+		return isRegularFile(filepath.Join(dir, "edk2-aarch64-code.fd"))
+	}
+	if target == ArchAMD64 {
+		return isRegularFile(filepath.Join(dir, "bios-256k.bin"))
 	}
 	return isRegularFile(filepath.Join(dir, "bios-256k.bin")) ||
 		isRegularFile(filepath.Join(dir, "edk2-aarch64-code.fd"))
@@ -167,7 +189,11 @@ func HasFirmware(dir string) bool {
 // QEMUBinary 解析 qemu-system-<arch> 的完整路径。
 func (r *Resolver) QEMUBinary(arch string) Resolution {
 	res := Resolution{Kind: "qemu", Searched: []string{}}
-	bin := QEMUBinaryName(arch, r.GOARCH)
+	target, err := r.resolveGuestArch(arch)
+	if err != nil {
+		return res
+	}
+	bin := QEMUBinaryName(target, r.GOARCH)
 	if bin == "" {
 		return res
 	}
@@ -226,7 +252,15 @@ type pathCandidate struct {
 //   - 便携布局：候选目录是 qemu/bin，固件在 bin/../share/qemu；
 //   - 系统安装：候选目录就是安装根（如 ProgramFiles 下的 qemu），固件在 <root>/share。
 func (r *Resolver) QEMUBios() Resolution {
+	return r.QEMUBiosForArch("")
+}
+
+func (r *Resolver) QEMUBiosForArch(arch string) Resolution {
 	res := Resolution{Kind: "qemu-bios", Searched: []string{}}
+	target, err := r.resolveGuestArch(arch)
+	if err != nil {
+		return res
+	}
 	cands := []pathCandidate{}
 	if v := strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")); v != "" {
 		cands = append(cands, pathCandidate{filepath.Clean(os.ExpandEnv(v)), SourceEnv})
@@ -260,8 +294,8 @@ func (r *Resolver) QEMUBios() Resolution {
 		if st, err := os.Stat(clean); err != nil || !st.IsDir() {
 			continue
 		}
-		// 空目录不算命中：真正的固件目录必须含 BIOS/UEFI 固件
-		if HasFirmware(clean) {
+		// 空目录或仅含其它 guest 架构固件的目录不算命中。
+		if HasFirmwareForArch(clean, target) {
 			res.Path, res.Found, res.Source = clean, true, c.source
 			return res
 		}
@@ -384,7 +418,7 @@ func kernelTagFromName(name, arch string, legacyAllowed bool) (string, bool) {
 
 // BootAssetsForTag returns a kernel and initramfs with the same tag and architecture.
 func (r *Resolver) BootAssetsForTag(tag, arch string) (Resolution, Resolution) {
-	target, err := resolveArchForHost(arch, r.GOARCH)
+	target, err := r.resolveGuestArch(arch)
 	if err != nil {
 		return Resolution{Kind: "kernel", Searched: []string{}}, Resolution{Kind: "initramfs", Searched: []string{}}
 	}
@@ -426,7 +460,7 @@ func (r *Resolver) BootAssetsForArch(arch string) (Resolution, Resolution) {
 
 // KernelForTagArch resolves one kernel asset for a caller-provided initramfs.
 func (r *Resolver) KernelForTagArch(tag, arch string) Resolution {
-	target, err := resolveArchForHost(arch, r.GOARCH)
+	target, err := r.resolveGuestArch(arch)
 	if err != nil {
 		return Resolution{Kind: "kernel", Searched: []string{}}
 	}
@@ -453,7 +487,7 @@ func (r *Resolver) InitramfsForArch(arch string) Resolution {
 	return initrdRes
 }
 
-// All 返回所有组件路径，供 doctor / 环境自检一次性展示。
+// All 返回 guest 所需的所有组件路径，供 doctor / 环境自检一次性展示。
 func (r *Resolver) All() []Resolution {
 	return r.AllForArch("")
 }
@@ -461,7 +495,7 @@ func (r *Resolver) All() []Resolution {
 // AllForArch 按指定客户机架构返回所有组件路径。
 func (r *Resolver) AllForArch(arch string) []Resolution {
 	kernelRes, initrdRes := r.BootAssetsForArch(arch)
-	return []Resolution{r.QEMUBinary(arch), r.QEMUBios(), kernelRes, initrdRes}
+	return []Resolution{r.QEMUBinary(arch), r.QEMUBiosForArch(arch), kernelRes, initrdRes}
 }
 
 // NormalizeArch normalizes common Go, GNU and OCI architecture spellings.
@@ -499,6 +533,60 @@ func ParseArch(value string) (string, error) {
 // ResolveArch resolves an architecture and uses the current host only for empty/auto.
 func ResolveArch(value string) (string, error) {
 	return resolveArchForHost(value, runtime.GOARCH)
+}
+
+// GuestArchExplicit reports whether PWNBOX_GUEST_ARCH contains a concrete selection.
+func GuestArchExplicit() bool {
+	raw := strings.TrimSpace(os.Getenv(GuestArchEnv))
+	return raw != "" && !strings.EqualFold(raw, "auto")
+}
+
+// ResolveGuestArch resolves an explicit guest architecture, then PWNBOX_GUEST_ARCH,
+// and finally the host architecture. An explicit empty or auto value defers to the
+// environment so generic runtime builds retain host-native behavior by default.
+func ResolveGuestArch(explicit ...string) (string, error) {
+	value := ""
+	if len(explicit) > 0 {
+		value = explicit[0]
+	}
+	if parsed, err := ParseArch(value); err != nil {
+		return "", err
+	} else if parsed != "" {
+		return parsed, nil
+	}
+
+	raw := strings.TrimSpace(os.Getenv(GuestArchEnv))
+	if raw != "" && !strings.EqualFold(raw, "auto") {
+		arch, err := ParseArch(raw)
+		if err != nil || arch == "" {
+			if err == nil {
+				err = fmt.Errorf("architecture is required")
+			}
+			return "", fmt.Errorf("%s: %w", GuestArchEnv, err)
+		}
+		return arch, nil
+	}
+	return resolveArchForHost("", runtime.GOARCH)
+}
+
+func (r *Resolver) resolveGuestArch(value string) (string, error) {
+	if parsed, err := ParseArch(value); err != nil {
+		return "", err
+	} else if parsed != "" {
+		return parsed, nil
+	}
+	raw := strings.TrimSpace(os.Getenv(GuestArchEnv))
+	if raw != "" && !strings.EqualFold(raw, "auto") {
+		arch, err := ParseArch(raw)
+		if err != nil || arch == "" {
+			if err == nil {
+				err = fmt.Errorf("architecture is required")
+			}
+			return "", fmt.Errorf("%s: %w", GuestArchEnv, err)
+		}
+		return arch, nil
+	}
+	return resolveArchForHost("", r.GOARCH)
 }
 
 func resolveArchForHost(value, host string) (string, error) {

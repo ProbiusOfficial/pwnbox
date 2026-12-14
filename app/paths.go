@@ -7,7 +7,8 @@ package main
 // 「某个函数写错了」，而是同一份契约被复制成了好几份。下面把契约收敛成几个单点：
 //
 //	appSettings            所有可覆盖项集中在一个结构里（全部可选，留空走默认推导）
-//	settingsCandidates()   loadSettings / saveSettings 共用同一套探测列表
+//	settingsCandidates()   loadSettings / saveSettings 共用同一套设置文件探测列表
+//	registered fallback    Windows 设置缺失/失效时补全有效安装/数据目录
 //	BuildRuntimeEnv()      app → runtime 子进程环境的唯一构造器
 //	daemonAddress()        daemon 端口从「常量」变成「可落盘、可探测的事实」
 
@@ -34,14 +35,22 @@ const (
 // 以前只有 DataDir，于是每加一个自定义路径都要在调用点手拼环境变量；现在统一放这里，
 // 由 BuildRuntimeEnv() 一次注入，漏传不会再发生。
 type appSettings struct {
-	DataDir     string `json:"dataDir,omitempty"`
-	InstallDir  string `json:"installDir,omitempty"`
-	RuntimePath string `json:"runtimePath,omitempty"` // 覆盖 runtime 可执行文件
-	QemuDir     string `json:"qemuDir,omitempty"`     // 覆盖 QEMU 目录
-	QemuBios    string `json:"qemuBios,omitempty"`    // 覆盖 -L 固件目录
-	ProxyBind   string `json:"proxyBind,omitempty"`   // 覆盖端口代理绑定地址
-	DaemonAddr  string `json:"daemonAddr,omitempty"`  // 覆盖 daemon 监听地址
-	RawAddr     string `json:"rawAddr,omitempty"`     // 覆盖 RAW 控制端点地址
+	DataDir       string `json:"dataDir,omitempty"`
+	InstallDir    string `json:"installDir,omitempty"`
+	RuntimePath   string `json:"runtimePath,omitempty"` // 覆盖 runtime 可执行文件
+	QemuDir       string `json:"qemuDir,omitempty"`     // 覆盖 QEMU 目录
+	QemuBios      string `json:"qemuBios,omitempty"`    // 覆盖 -L 固件目录
+	ProxyBind     string `json:"proxyBind,omitempty"`   // 覆盖端口代理绑定地址
+	DaemonAddr    string `json:"daemonAddr,omitempty"`  // 覆盖 daemon 监听地址
+	RawAddr       string `json:"rawAddr,omitempty"`     // 覆盖 RAW 控制端点地址
+	ProxyMode     string `json:"proxyMode,omitempty"`   // auto | direct | manual
+	ProxyScheme   string `json:"proxyScheme,omitempty"` // http | socks5
+	ProxyType     string `json:"proxyType,omitempty"`   // ProxyScheme 的兼容别名
+	ProxyHost     string `json:"proxyHost,omitempty"`
+	ProxyPort     string `json:"proxyPort,omitempty"`
+	ProxyUsername string `json:"proxyUsername,omitempty"`
+	ProxyUser     string `json:"proxyUser,omitempty"` // ProxyUsername 的兼容别名
+	ProxyPassword string `json:"proxyPassword,omitempty"`
 }
 
 // ---------- 配置文件定位 ----------
@@ -96,16 +105,29 @@ func dirWritable(dir string) bool {
 	return true
 }
 
+// settingsMu 保护设置文件的读写以及 read-modify-write，避免代理请求在保存期间读到半截 JSON。
+var settingsMu sync.RWMutex
+
 // loadSettings 按 settingsCandidates 读配置。
 //
 // 两个位置都可能存在（例如管理员预置了便携配置、用户又在 %AppData% 里改过），
-// 取 mtime 最新的那份，让「最后写的赢」——这样即使某一侧不可写，也不会永远读到旧值。
+// 取 mtime 最新的那份，让「最后写的赢」。Windows 再用有效注册表记录补全缺失或失效目录。
 func loadSettings() appSettings {
+	settingsMu.RLock()
+	defer settingsMu.RUnlock()
+	return loadSettingsUnlocked()
+}
+
+func loadSettingsUnlocked() appSettings {
+	return applyRegisteredSettingsFallback(loadSettingsFrom(settingsCandidates()))
+}
+
+func loadSettingsFrom(paths []string) appSettings {
 	var best appSettings
 	var bestAt time.Time
 	found := false
-	for _, path := range settingsCandidates() {
-		data, err := os.ReadFile(path)
+	for _, path := range paths {
+		data, err := readFileConsistent(path)
 		if err != nil {
 			continue
 		}
@@ -124,11 +146,88 @@ func loadSettings() appSettings {
 	return best
 }
 
+func settingsWithInstallDirs(s appSettings, installDir, dataDir string) appSettings {
+	s.InstallDir = filepath.Clean(strings.TrimSpace(installDir))
+	s.DataDir = filepath.Clean(strings.TrimSpace(dataDir))
+	return s
+}
+
+func settingsForInstallUnlocked(installDir string) appSettings {
+	paths := append([]string{}, settingsCandidates()...)
+	if strings.TrimSpace(installDir) != "" {
+		paths = append(paths, filepath.Join(installDir, "pwnbox-settings.json"))
+	}
+	return applyRegisteredSettingsFallback(loadSettingsFrom(paths))
+}
+
+// settingsForInstall 保留现有高级设置，只替换本次安装选择的两个目录。
+// 目标目录的便携设置也加入候选，覆盖从另一目录中的瘦 exe 发起重装的场景。
+// 新调用方应使用 updateSettingsIn，避免读和写之间释放 settingsMu。
+func settingsForInstall(installDir, dataDir string) appSettings {
+	settingsMu.RLock()
+	defer settingsMu.RUnlock()
+	loaded := settingsForInstallUnlocked(installDir)
+	return settingsWithInstallDirs(loaded, installDir, dataDir)
+}
+
+// updateSettings 在一个锁内完成读取、修改和保存，供需要立即生效的设置使用。
+func updateSettings(update func(*appSettings) error) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	next := loadSettingsUnlocked()
+	if strings.TrimSpace(next.InstallDir) != "" {
+		// 外部 slim exe 的当前候选可能没有目标安装目录的便携设置；
+		// 在同一锁内把它纳入 RMW，避免高级/代理字段被旧用户配置覆盖。
+		next = settingsForInstallUnlocked(next.InstallDir)
+	}
+	if err := update(&next); err != nil {
+		return err
+	}
+	return saveSettingsUnlocked(next)
+}
+
+// updateSettingsIn 在目标安装目录的上下文里原子完成 read-modify-write。
+// 它会读取当前候选设置和目标目录的便携设置，避免从外部 slim exe 安装时
+// 用旧的全量 appSettings 覆盖刚刚保存的代理/高级字段。
+func updateSettingsIn(installDir string, update func(*appSettings) error) error {
+	return updateSettingsInWithBackup(installDir, nil, update)
+}
+
+// updateSettingsInWithBackup 与 updateSettingsIn 相同，但把设置文件的备份也
+// 放进同一把 settingsMu，供完整安装事务在写盘失败时恢复旧设置。
+func updateSettingsInWithBackup(installDir string, tx *pathTransaction, update func(*appSettings) error) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	next := settingsForInstallUnlocked(installDir)
+	if err := update(&next); err != nil {
+		return err
+	}
+	if tx != nil {
+		seen := make(map[string]bool, 2)
+		for _, path := range []string{filepath.Join(installDir, "pwnbox-settings.json"), userSettingsPath()} {
+			if strings.TrimSpace(path) == "" || seen[filepath.Clean(path)] {
+				continue
+			}
+			seen[filepath.Clean(path)] = true
+			if err := tx.backupPath(path); err != nil {
+				return fmt.Errorf("备份设置失败: %w", err)
+			}
+		}
+	}
+	return saveSettingsInUnlocked(installDir, next)
+}
+
 // saveSettings 写到「读取时会先命中的那个位置」，保证读写同一份：
 //  1. 已存在便携配置 → 继续写便携（失败再退用户目录）
 //  2. 已存在用户配置 → 继续写用户配置（手工装的 Program Files 场景）
 //  3. 都不存在 → exe 目录可写就唱便携，否则用户目录
 func saveSettings(s appSettings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return saveSettingsUnlocked(s)
+}
+
+func saveSettingsUnlocked(s appSettings) error {
 	portable := portableSettingsPath()
 	user := userSettingsPath()
 	targets := []string{}
@@ -151,7 +250,8 @@ func saveSettings(s appSettings) error {
 			targets = append(targets, portable)
 		}
 	} else {
-		// 便携优先命中，另一个作为写失败时的兜底
+		// 便携优先命中；两个位置都存在时一起更新，避免旧文件的 mtime
+		// 让 loadSettings 在保存后仍选到过期内容。
 		if portable != "" && !containsPath(targets, portable) {
 			targets = append(targets, portable)
 		}
@@ -160,12 +260,16 @@ func saveSettings(s appSettings) error {
 		}
 	}
 	var firstErr error
+	wrote := false
 	for _, path := range targets {
-		if err := writeSettingsFile(path, s); err == nil {
-			return nil
+		if err := writeSettingsFileUnlocked(path, s); err == nil {
+			wrote = true
 		} else if firstErr == nil {
 			firstErr = err
 		}
+	}
+	if wrote {
+		return nil
 	}
 	return firstErr
 }
@@ -174,23 +278,29 @@ func saveSettings(s appSettings) error {
 // 当前进程仍从旧位置运行，只有用户配置会立即进入 settingsCandidates；目标目录的
 // 便携配置则保证重启到新位置后仍能读取。绝不写当前 Downloads 目录。
 func saveSettingsIn(dir string, s appSettings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return saveSettingsInUnlocked(dir, s)
+}
+
+func saveSettingsInUnlocked(dir string, s appSettings) error {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return fmt.Errorf("安装目录为空")
 	}
 	if appBundlePath() != "" {
 		if p := userSettingsPath(); p != "" {
-			return writeSettingsFile(p, s)
+			return writeSettingsFileUnlocked(p, s)
 		}
 	}
 	wrotePortable := false
 	if dirWritable(dir) {
-		if err := writeSettingsFile(filepath.Join(dir, "pwnbox-settings.json"), s); err == nil {
+		if err := writeSettingsFileUnlocked(filepath.Join(dir, "pwnbox-settings.json"), s); err == nil {
 			wrotePortable = true
 		}
 	}
 	if p := userSettingsPath(); p != "" {
-		if err := writeSettingsFile(p, s); err == nil {
+		if err := writeSettingsFileUnlocked(p, s); err == nil {
 			return nil
 		} else if !wrotePortable {
 			return err
@@ -215,14 +325,46 @@ func configuredInstallDir() string {
 }
 
 func writeSettingsFile(path string, s appSettings) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return writeSettingsFileUnlocked(path, s)
+}
+
+func writeSettingsFileUnlocked(path string, s appSettings) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	buf, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf, 0o644)
+	tmp, err := os.CreateTemp(dir, ".pwnbox-settings-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(buf); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// 同目录原子替换正式文件，读者不会看到 truncate 到一半的内容。
+	if err := replaceFileAtomic(tmpName, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 func containsPath(list []string, p string) bool {
@@ -309,6 +451,8 @@ func buildRuntimeEnvFor(home, addr string, s appSettings, exe string, env []stri
 	env = append([]string{}, env...)
 	env = setEnv(env, "PWNBOX_HOME", home)
 	env = setEnv(env, "PWNBOX_ADDR", addr)
+	// 桌面发行版始终启动 amd64 客户机；宿主架构只决定加速器，不能影响 QEMU/启动资产选择。
+	env = setEnv(env, "PWNBOX_GUEST_ARCH", desktopVMArch)
 	if v := strings.TrimSpace(s.RuntimePath); v != "" {
 		env = setEnv(env, "PWNBOX_RUNTIME", v)
 	}

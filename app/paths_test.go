@@ -11,6 +11,32 @@ import (
 )
 
 // 安装向导写配置必须落在「目标安装目录」，不能落在当前 exe 目录（下载目录）。
+func TestInstallSettingsPreserveAdvancedFields(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	installDir := t.TempDir()
+	existing := appSettings{
+		DataDir:     filepath.Join(installDir, "old-data"),
+		InstallDir:  filepath.Join(installDir, "old-install"),
+		RuntimePath: filepath.Join(installDir, "custom-runtime"),
+		QemuDir:     filepath.Join(installDir, "custom-qemu"),
+		QemuBios:    filepath.Join(installDir, "custom-bios"),
+		ProxyBind:   "127.0.0.2:19090",
+		DaemonAddr:  "127.0.0.2:19735",
+		RawAddr:     "127.0.0.2:9222",
+	}
+	if err := writeSettingsFile(filepath.Join(installDir, "pwnbox-settings.json"), existing); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(installDir, "new-data")
+	want := existing
+	want.InstallDir = installDir
+	want.DataDir = dataDir
+	if got := settingsForInstall(installDir, dataDir); got != want {
+		t.Fatalf("install settings changed advanced fields:\n got: %+v\nwant: %+v", got, want)
+	}
+}
+
 func TestSaveSettingsInWritesTargetDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Cleanup(func() { _ = os.Remove(userSettingsPath()) })

@@ -27,15 +27,50 @@ func cacheDir() string {
 	return dir
 }
 
+func validateCacheFilename(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid cache filename %q", name)
+	}
+	if strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid cache filename %q: separators and '..' are not allowed", name)
+	}
+	if filepath.IsAbs(name) || filepath.VolumeName(name) != "" || (len(name) >= 2 && name[1] == ':') {
+		return fmt.Errorf("invalid cache filename %q: absolute and volume paths are not allowed", name)
+	}
+	return nil
+}
+
+func cachePath(name string) (string, error) {
+	if err := validateCacheFilename(name); err != nil {
+		return "", err
+	}
+	root, err := filepath.Abs(cacheDir())
+	if err != nil {
+		return "", fmt.Errorf("resolve cache directory: %w", err)
+	}
+	candidate := filepath.Clean(filepath.Join(root, name))
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("cache path %q escapes %q", name, root)
+	}
+	return candidate, nil
+}
+
 // noCache 全局标志，由 Build() 设置
 var noCache bool
 
 // cachedDownload streams into cache then copies to dest. When pc and label are set, uses the same mpb bars as fetchAndMergeAPKs.
 func cachedDownload(url, filename, dest string, pc *mpb.Progress, label string) error {
 	if noCache {
+		if gbconfig.OfflineMode() {
+			return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): download cache is disabled for %s", filename)
+		}
 		return downloadWithRetry(url, dest, pc, label)
 	}
-	cached := filepath.Join(cacheDir(), filename)
+	cached, err := cachePath(filename)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Stat(cached); err == nil {
 		if pc != nil && label != "" {
 			b := pc.AddBar(1,
@@ -51,6 +86,9 @@ func cachedDownload(url, filename, dest string, pc *mpb.Progress, label string) 
 			return err
 		}
 		return os.WriteFile(dest, data, 0644)
+	}
+	if gbconfig.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): required cache file %s is missing", filename)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(cached), filepath.Base(cached)+".*.tmp")
@@ -115,6 +153,9 @@ func newProgressContainer() *mpb.Progress {
 
 // downloadFile 将 url 流式写入 dest。p 与 label 均非空时使用 mpb 进度条；否则回退为单行 \\r 进度（无 TTY 时仍可能略丑，但无 ANSI 光标上移）。
 func downloadFile(url, dest string, p *mpb.Progress, label string) error {
+	if gbconfig.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): rootfs download required from %s", url)
+	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return err
@@ -218,9 +259,9 @@ type apkPkgSpec struct {
 func fetchAndMergeAPKs(mirror, ver, arch string, pkgs []apkPkgSpec, fs *MemFS, pc *mpb.Progress) []string {
 	n := len(pkgs)
 	type row struct {
-		display  string
-		cacheKey string
-		url      string
+		display   string
+		cachePath string
+		url       string
 	}
 	rows := make([]*row, n)
 	resolveErr := make([]error, n)
@@ -230,11 +271,21 @@ func fetchAndMergeAPKs(mirror, ver, arch string, pkgs []apkPkgSpec, fs *MemFS, p
 		resWg.Add(1)
 		go func(i int, p apkPkgSpec) {
 			defer resWg.Done()
-			apk, err := findAPK(mirror, ver, arch, p.Name, p.Repo)
-			if err != nil {
-				// 索引页取不到（镜像抖动/包换仓库）时回落到本地缓存，避免构建出缺 containerd 的残包。
-				if cached, ok := findCachedAPK(arch, p.Name); ok {
-					apk, err = cached, nil
+			var apk string
+			var err error
+			if gbconfig.OfflineMode() {
+				var ok bool
+				apk, ok = findCachedAPK(arch, p.Name)
+				if !ok {
+					err = fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): APK %s for %s is not cached", p.Name, arch)
+				}
+			} else {
+				apk, err = findAPK(mirror, ver, arch, p.Name, p.Repo)
+				if err != nil {
+					// 索引页取不到（镜像抖动/包换仓库）时回落到本地缓存，避免构建出缺 containerd 的残包。
+					if cached, ok := findCachedAPK(arch, p.Name); ok {
+						apk, err = cached, nil
+					}
 				}
 			}
 			if err != nil {
@@ -242,8 +293,13 @@ func fetchAndMergeAPKs(mirror, ver, arch string, pkgs []apkPkgSpec, fs *MemFS, p
 				return
 			}
 			ck := arch + "-" + apk
+			cachedPath, err := cachePath(ck)
+			if err != nil {
+				resolveErr[i] = fmt.Errorf("APK %s: %w", p.Name, err)
+				return
+			}
 			u := fmt.Sprintf("%s/%s/%s/%s/%s", mirror, ver, p.Repo, arch, apk)
-			rows[i] = &row{display: apk, cacheKey: ck, url: u}
+			rows[i] = &row{display: apk, cachePath: cachedPath, url: u}
 		}(i, p)
 	}
 	resWg.Wait()
@@ -287,7 +343,7 @@ func fetchAndMergeAPKs(mirror, ver, arch string, pkgs []apkPkgSpec, fs *MemFS, p
 			defer func() { <-sem }()
 
 			r := rows[idx]
-			cached := filepath.Join(cacheDir(), r.cacheKey)
+			cached := r.cachePath
 			if !noCache {
 				if _, err := os.Stat(cached); err == nil {
 					b := pc.AddBar(1,
@@ -328,7 +384,7 @@ func fetchAndMergeAPKs(mirror, ver, arch string, pkgs []apkPkgSpec, fs *MemFS, p
 			warns = append(warns, fmt.Sprintf("%s: %v", p.Name, downloadErr[i]))
 			continue
 		}
-		cached := filepath.Join(cacheDir(), rows[i].cacheKey)
+		cached := rows[i].cachePath
 		f, err := os.Open(cached)
 		if err != nil {
 			warns = append(warns, fmt.Sprintf("%s: %v", p.Name, err))
@@ -346,6 +402,9 @@ func fetchAndMergeAPKs(mirror, ver, arch string, pkgs []apkPkgSpec, fs *MemFS, p
 }
 
 func fetchPage(url string) ([]byte, error) {
+	if gbconfig.OfflineMode() {
+		return nil, fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): package index required at %s", url)
+	}
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("User-Agent", "pwnbox-runtime/1.0")
 	resp, err := http.DefaultClient.Do(req)
@@ -354,6 +413,38 @@ func fetchPage(url string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+func findCachedMinirootfs(arch string, versions ...string) (string, error) {
+	entries, err := os.ReadDir(cacheDir())
+	if err != nil {
+		return "", err
+	}
+	version := ""
+	if len(versions) > 0 {
+		version = strings.TrimPrefix(strings.TrimSpace(versions[0]), "v")
+	}
+	prefix := arch + "-alpine-minirootfs-" + version
+	var hits []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".tar.gz") {
+			continue
+		}
+		cachedPath, err := cachePath(name)
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(cachedPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		hits = append(hits, name)
+	}
+	if len(hits) == 0 {
+		return "", fmt.Errorf("no cached alpine-minirootfs %s archive for %s", version, arch)
+	}
+	sort.Strings(hits)
+	return strings.TrimPrefix(hits[len(hits)-1], arch+"-"), nil
 }
 
 func findAlpineMinirootfs(mirror, ver, arch string) (string, error) {
@@ -372,6 +463,16 @@ func findAlpineMinirootfs(mirror, ver, arch string) (string, error) {
 	return matches[len(matches)-1], nil
 }
 
+func validateAPKFilename(name string) error {
+	if err := validateCacheFilename(name); err != nil {
+		return fmt.Errorf("invalid APK filename %q: %w", name, err)
+	}
+	if !strings.HasSuffix(name, ".apk") {
+		return fmt.Errorf("invalid APK filename %q: expected .apk suffix", name)
+	}
+	return nil
+}
+
 func findAPK(mirror, ver, arch, name, repo string) (string, error) {
 	url := fmt.Sprintf("%s/%s/%s/%s/", mirror, ver, repo, arch)
 	body, err := fetchPage(url)
@@ -386,6 +487,9 @@ func findAPK(mirror, ver, arch, name, repo string) (string, error) {
 	var filtered []string
 	for _, m := range submatches {
 		s := m[1]
+		if err := validateAPKFilename(s); err != nil {
+			return "", fmt.Errorf("APK index at %s: %w", url, err)
+		}
 		if !strings.Contains(s, "-doc-") && !strings.Contains(s, "-openrc-") &&
 			!strings.Contains(s, "-bash-") && !strings.Contains(s, "-stress-") {
 			filtered = append(filtered, s)
@@ -429,7 +533,11 @@ func findCachedAPK(arch, name string) (string, bool) {
 	}
 	sort.Strings(hits)
 	cached := hits[len(hits)-1]
-	if info, err := os.Stat(filepath.Join(cacheDir(), cached)); err != nil || info.Size() == 0 {
+	cachedPath, err := cachePath(cached)
+	if err != nil {
+		return "", false
+	}
+	if info, err := os.Stat(cachedPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", false
 	}
 	return strings.TrimPrefix(cached, arch+"-"), true
@@ -532,7 +640,11 @@ func findCachedKernelAPK(arch, modVer string) (string, bool) {
 		if e.IsDir() || !strings.HasPrefix(n, prefix) || !strings.HasSuffix(n, ".apk") {
 			continue
 		}
-		if info, err := os.Stat(filepath.Join(cacheDir(), n)); err != nil || info.Size() == 0 {
+		cachedPath, err := cachePath(n)
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(cachedPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			continue
 		}
 		hits = append(hits, n)
@@ -555,15 +667,26 @@ func mergeKernelModulesIntoFS(mirror, ver, kernelVer, arch string, fs *MemFS, pc
 		}
 	}
 	if apk == "" {
-		found, err := findAPK(mirror, ver, arch, "linux-virt", "main")
-		if err != nil {
-			return err
+		if gbconfig.OfflineMode() {
+			cached, ok := findCachedAPK(arch, "linux-virt")
+			if !ok {
+				return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): linux-virt APK for %s is not cached", arch)
+			}
+			apk = cached
+		} else {
+			found, err := findAPK(mirror, ver, arch, "linux-virt", "main")
+			if err != nil {
+				return err
+			}
+			apk = found
 		}
-		apk = found
 	}
 
 	cacheKey := arch + "-" + apk
-	apkPath := filepath.Join(cacheDir(), cacheKey)
+	apkPath, err := cachePath(cacheKey)
+	if err != nil {
+		return err
+	}
 	if err := cachedDownload(fmt.Sprintf("%s/%s/main/%s/%s", mirror, ver, arch, apk), cacheKey, apkPath, pc, apk); err != nil {
 		return err
 	}

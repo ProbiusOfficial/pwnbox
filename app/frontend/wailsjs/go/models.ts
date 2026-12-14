@@ -154,6 +154,34 @@ export namespace main {
 	        this.size = source["size"];
 	    }
 	}
+	export class ProxySettingsView {
+	    mode: string;
+	    scheme: string;
+	    type: string;
+	    host: string;
+	    port: string;
+	    username: string;
+	    password: string;
+	    effective: string;
+	    effectiveProxy: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ProxySettingsView(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.scheme = source["scheme"];
+	        this.type = source["type"];
+	        this.host = source["host"];
+	        this.port = source["port"];
+	        this.username = source["username"];
+	        this.password = source["password"];
+	        this.effective = source["effective"];
+	        this.effectiveProxy = source["effectiveProxy"];
+	    }
+	}
 	export class UninstallPlan {
 	    installDir: string;
 	    dataDir: string;

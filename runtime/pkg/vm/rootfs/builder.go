@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	gbconfig "pwnbox/runtime/pkg/config"
 	"pwnbox/runtime/pkg/paths"
 	"pwnbox/runtime/pkg/vm/kernel"
 )
@@ -81,7 +82,7 @@ func Build(cfg *BuildConfig) error {
 	if cfg == nil {
 		return fmt.Errorf("rootfs build config is nil")
 	}
-	resolvedArch, err := paths.ResolveArch(cfg.Arch)
+	resolvedArch, err := paths.ResolveGuestArch(cfg.Arch)
 	if err != nil {
 		return fmt.Errorf("resolve rootfs architecture: %w", err)
 	}
@@ -92,9 +93,6 @@ func Build(cfg *BuildConfig) error {
 	if cfg.Mirror == "" {
 		cfg.Mirror = strings.TrimSpace(os.Getenv("PWNBOX_ALPINE_MIRROR"))
 	}
-	if cfg.Mirror == "" {
-		cfg.Mirror = kernel.SelectFastestMirror(context.Background(), kernel.DefaultMirrors).URL
-	}
 	noCache = cfg.NoCache
 	stamp := newInitramfsBuildStamp(cfg)
 	if !cfg.ForceRebuild {
@@ -103,6 +101,13 @@ func Build(cfg *BuildConfig) error {
 			return nil
 		} else if err == nil {
 			fmt.Fprintf(os.Stderr, "Initramfs build version changed, rebuilding: %s\n", cfg.OutputPath)
+		}
+	}
+	if cfg.Mirror == "" {
+		if gbconfig.OfflineMode() {
+			cfg.Mirror = kernel.DefaultMirrors[0].URL
+		} else {
+			cfg.Mirror = kernel.SelectFastestMirror(context.Background(), kernel.DefaultMirrors).URL
 		}
 	}
 
@@ -117,13 +122,24 @@ func Build(cfg *BuildConfig) error {
 	fmt.Fprintf(os.Stderr, "[1/5] guest-agent (linux/%s, %.1fMB)\n", cfg.Arch, float64(len(cfg.GuestAgentBin))/(1024*1024))
 
 	fmt.Fprintf(os.Stderr, "[2/5] Downloading Alpine minirootfs (%s/%s)...\n", rootfsAlpine, arch)
-	tarball, err := findAlpineMinirootfs(cfg.Mirror, rootfsAlpine, arch)
-	if err != nil {
-		return fmt.Errorf("find minirootfs: %w", err)
+	var tarball string
+	if gbconfig.OfflineMode() {
+		tarball, err = findCachedMinirootfs(arch, rootfsAlpine)
+		if err != nil {
+			return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): minirootfs for %s is not cached: %w", arch, err)
+		}
+	} else {
+		tarball, err = findAlpineMinirootfs(cfg.Mirror, rootfsAlpine, arch)
+		if err != nil {
+			return fmt.Errorf("find minirootfs: %w", err)
+		}
 	}
 
 	cacheKey := arch + "-" + tarball
-	tarPath := filepath.Join(cacheDir(), cacheKey)
+	tarPath, err := cachePath(cacheKey)
+	if err != nil {
+		return fmt.Errorf("minirootfs cache path: %w", err)
+	}
 	pMini := newProgressContainer()
 	if err := cachedDownload(fmt.Sprintf("%s/%s/releases/%s/%s", cfg.Mirror, rootfsAlpine, arch, tarball), cacheKey, tarPath, pMini, tarball); err != nil {
 		pMini.Wait()

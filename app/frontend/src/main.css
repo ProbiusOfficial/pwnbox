@@ -164,6 +164,12 @@ button:focus-visible,input:focus-visible { outline:2px solid var(--primary); out
 .editor-bar .pane-tools button:hover { background:var(--surface-2); color:var(--primary); }
 .kv select { background:var(--surface-2); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:2px 8px; font:11px var(--font-mono); outline:0; }
 .kv select:focus { border-color:var(--primary); }
+.proxy-manual-fields { margin-top:2px; padding-top:2px; border-top:1px dashed var(--line); }
+.proxy-manual-fields .kv input { flex:1; min-width:0; padding:3px 8px; border:1px solid var(--line); border-radius:6px; background:var(--surface-2); color:var(--ink); font:11px var(--font-mono); outline:0; }
+.proxy-manual-fields .kv input:focus { border-color:var(--primary); }
+.proxy-status { align-self:center; min-width:0; color:var(--muted); font:10px var(--font-mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.proxy-status[data-kind="ok"] { color:var(--success); }
+.proxy-status[data-kind="error"] { color:var(--danger); }
 .editor-main { flex:1; min-height:0; display:flex; background:var(--term-bg); }
 .editor-gutter { flex:none; width:38px; overflow:hidden; padding:9px 7px 9px 0; text-align:right; color:#544e43; user-select:none; font:11px/1.7 var(--font-mono); }
 .editor-code { flex:1; min-width:0; position:relative; overflow:hidden; }

@@ -10,6 +10,11 @@ import (
 	"time"
 )
 
+const (
+	qmpDialTimeout = 5 * time.Second
+	qmpIOTimeout   = 10 * time.Second
+)
+
 // qmpError QMP 错误响应。
 type qmpError struct {
 	Class string `json:"class"`
@@ -26,17 +31,34 @@ type qmpLine struct {
 
 // qmpClient QEMU QMP 协议极简客户端（仅用于 snapshot 流程）。
 type qmpClient struct {
-	conn   net.Conn
-	reader *bufio.Reader
-	mu     sync.Mutex
-	idSeq  int
+	conn      net.Conn
+	reader    *bufio.Reader
+	mu        sync.Mutex
+	idSeq     int
+	ioTimeout time.Duration
 }
 
 // newQMPClient 连接并协商 QMP 能力。
 func newQMPClient(conn net.Conn) (*qmpClient, error) {
+	return newQMPClientWithTimeout(conn, qmpIOTimeout)
+}
+
+func newQMPClientWithTimeout(conn net.Conn, ioTimeout time.Duration) (*qmpClient, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("QMP connection is nil")
+	}
+	if ioTimeout <= 0 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("invalid QMP I/O timeout %v", ioTimeout)
+	}
 	c := &qmpClient{
-		conn:   conn,
-		reader: bufio.NewReader(conn),
+		conn:      conn,
+		reader:    bufio.NewReader(conn),
+		ioTimeout: ioTimeout,
+	}
+	if err := c.setDeadline(); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("set qmp greeting deadline: %w", err)
 	}
 	line, err := c.reader.ReadBytes('\n')
 	if err != nil {
@@ -59,10 +81,19 @@ func newQMPClient(conn net.Conn) (*qmpClient, error) {
 	return c, nil
 }
 
+func (c *qmpClient) setDeadline() error {
+	return c.conn.SetDeadline(time.Now().Add(c.ioTimeout))
+}
+
 // execute 发送命令并等待返回（忽略期间的异步事件）。
 func (c *qmpClient) execute(cmd string, args map[string]any) (map[string]any, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if err := c.setDeadline(); err != nil {
+		return nil, fmt.Errorf("set qmp command deadline: %w", err)
+	}
+	defer c.conn.SetDeadline(time.Time{})
 
 	c.idSeq++
 	req := map[string]any{

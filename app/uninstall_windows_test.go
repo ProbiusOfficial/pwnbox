@@ -10,6 +10,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -245,5 +247,179 @@ func TestValidatePurgeTarget(t *testing.T) {
 		if err := validatePurgeTarget(ok); err != nil {
 			t.Fatalf("合法目录 %q 被误拦: %v", ok, err)
 		}
+	}
+}
+
+func TestRegisteredSettingsFallbackUsesOnlyValidInstallation(t *testing.T) {
+	install := t.TempDir()
+	data := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(install, appExeName()),
+		filepath.Join(install, runtimeFileName()),
+	} {
+		if err := os.WriteFile(path, []byte("binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(data, "initramfs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	previous := registeredSettingsState
+	registeredSettingsState = func() (string, string, bool) { return install, data, true }
+	t.Cleanup(func() { registeredSettingsState = previous })
+
+	got := applyRegisteredSettingsFallback(appSettings{
+		InstallDir:  filepath.Join(t.TempDir(), "missing-install"),
+		DataDir:     filepath.Join(t.TempDir(), "missing-data"),
+		RuntimePath: "keep-advanced-value",
+	})
+	if !samePath(got.InstallDir, install) || !samePath(got.DataDir, data) {
+		t.Fatalf("registry fallback dirs = (%q, %q), want (%q, %q)", got.InstallDir, got.DataDir, install, data)
+	}
+	if got.RuntimePath != "keep-advanced-value" {
+		t.Fatalf("registry fallback replaced advanced setting: %+v", got)
+	}
+
+	if err := os.Remove(filepath.Join(install, runtimeFileName())); err != nil {
+		t.Fatal(err)
+	}
+	got = applyRegisteredSettingsFallback(appSettings{})
+	if got.InstallDir != "" {
+		t.Fatalf("invalid registered install should not be used: %q", got.InstallDir)
+	}
+	if !samePath(got.DataDir, data) {
+		t.Fatalf("valid data fallback should remain available: %q", got.DataDir)
+	}
+}
+
+func TestWindowsShortcutsUseInstalledAppAndRemoveOnlyOwnedLink(t *testing.T) {
+	install := t.TempDir()
+	target := filepath.Join(install, appExeName())
+	if err := os.WriteFile(target, []byte("slim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	desktopLink := filepath.Join(t.TempDir(), shortcutFileName)
+	programsLink := filepath.Join(t.TempDir(), shortcutFileName)
+	paths := []string{desktopLink, programsLink}
+
+	previousPaths := currentUserShortcutPaths
+	previousRunner := runShortcutPowerShell
+	currentUserShortcutPaths = func() ([]string, error) { return append([]string{}, paths...), nil }
+	targets := map[string]string{}
+	created := 0
+	runShortcutPowerShell = func(script string, values map[string]string) (string, error) {
+		switch script {
+		case createShortcutPowerShell:
+			created++
+			link := values["PWNBOX_SHORTCUT_PATH"]
+			if values["PWNBOX_SHORTCUT_TARGET"] != target ||
+				values["PWNBOX_SHORTCUT_WORKDIR"] != install ||
+				values["PWNBOX_SHORTCUT_ICON"] != target+",0" {
+				t.Errorf("shortcut values = %#v", values)
+			}
+			targets[link] = values["PWNBOX_SHORTCUT_TARGET"]
+			if err := os.WriteFile(link, []byte("lnk"), 0o644); err != nil {
+				return "", err
+			}
+			return "", nil
+		case matchShortcutTargetPowerShell:
+			if samePathFor("windows", targets[values["PWNBOX_SHORTCUT_PATH"]], values["PWNBOX_SHORTCUT_TARGET"]) {
+				return "1", nil
+			}
+			return "0", nil
+		default:
+			t.Fatalf("unexpected PowerShell script: %s", script)
+			return "", nil
+		}
+	}
+	t.Cleanup(func() {
+		currentUserShortcutPaths = previousPaths
+		runShortcutPowerShell = previousRunner
+	})
+
+	if err := createInstallShortcuts(install, paths); err != nil {
+		t.Fatalf("createInstallShortcuts: %v", err)
+	}
+	if created != 2 {
+		t.Fatalf("created shortcuts = %d, want Desktop and Programs", created)
+	}
+	foreignTarget := filepath.Join(t.TempDir(), appExeName())
+	targets[programsLink] = foreignTarget
+	if err := removeInstallShortcuts(install); err != nil {
+		t.Fatalf("removeInstallShortcuts: %v", err)
+	}
+	if _, err := os.Stat(desktopLink); !os.IsNotExist(err) {
+		t.Fatalf("owned Desktop shortcut should be removed: %v", err)
+	}
+	if _, err := os.Stat(programsLink); err != nil {
+		t.Fatalf("foreign Programs shortcut should be retained: %v", err)
+	}
+}
+
+func TestWindowsInstallIntegrationFailureCompensatesRegistrationAndShortcuts(t *testing.T) {
+	previousKey := uninstallRegKey
+	uninstallRegKey = fmt.Sprintf(`Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox-test-%d`, os.Getpid())
+	_ = removeUninstallEntry()
+	t.Cleanup(func() {
+		_ = removeUninstallEntry()
+		uninstallRegKey = previousKey
+	})
+
+	install := t.TempDir()
+	data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(install, appExeName()), []byte("slim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	links := []string{
+		filepath.Join(t.TempDir(), shortcutFileName),
+		filepath.Join(t.TempDir(), shortcutFileName),
+	}
+	for _, link := range links {
+		if err := os.WriteFile(link, []byte("old-link"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	previousPaths := currentUserShortcutPaths
+	previousRunner := runShortcutPowerShell
+	currentUserShortcutPaths = func() ([]string, error) { return append([]string{}, links...), nil }
+	calls := 0
+	runShortcutPowerShell = func(script string, values map[string]string) (string, error) {
+		if script != createShortcutPowerShell {
+			return "", errors.New("unexpected read")
+		}
+		calls++
+		if calls == 2 {
+			return "", errors.New("injected shortcut failure")
+		}
+		return "", os.WriteFile(values["PWNBOX_SHORTCUT_PATH"], []byte("new-link"), 0o644)
+	}
+	t.Cleanup(func() {
+		currentUserShortcutPaths = previousPaths
+		runShortcutPowerShell = previousRunner
+	})
+
+	tx, err := beginInstallIntegration(install, data)
+	if err != nil {
+		t.Fatalf("beginInstallIntegration: %v", err)
+	}
+	if err := tx.apply(); err == nil {
+		t.Fatal("injected shortcut failure should fail integration")
+	}
+	if err := tx.rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if _, _, exists := registeredState(); exists {
+		t.Fatal("first-install rollback left a stale uninstall registration")
+	}
+	for _, link := range links {
+		body, err := os.ReadFile(link)
+		if err != nil || string(body) != "old-link" {
+			t.Fatalf("old shortcut %s was not restored: body=%q err=%v", link, body, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(data, dataDirMarker)); !os.IsNotExist(err) {
+		t.Fatalf("first-install rollback left ownership marker: %v", err)
 	}
 }

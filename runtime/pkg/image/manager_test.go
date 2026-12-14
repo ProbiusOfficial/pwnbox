@@ -2,6 +2,8 @@ package image
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -238,5 +240,47 @@ func TestParseImageReference(t *testing.T) {
 				t.Fatalf("ParseImageReference(%q) = %#v", tt.ref, got)
 			}
 		})
+	}
+}
+
+func TestManager_PullHonorsExplicitGuestArchEnvironment(t *testing.T) {
+	t.Setenv("PWNBOX_GUEST_ARCH", "arm64")
+	mgr, err := NewManagerForTest(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mgr.Pull(context.Background(), "alpine:latest")
+	if err == nil || !strings.Contains(err.Error(), "want linux/arm64") {
+		t.Fatalf("Pull with arm64 guest error = %v", err)
+	}
+}
+
+func TestManager_PullOfflineUsesCompleteLocalImage(t *testing.T) {
+	t.Setenv("PWNBOX_GUEST_ARCH", "amd64")
+	mgr, err := NewManagerForTest(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Pull(context.Background(), "alpine:latest"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	if err := mgr.Pull(context.Background(), "alpine:latest"); err != nil {
+		t.Fatalf("complete local image rejected offline: %v", err)
+	}
+
+	manifest, err := mgr.GetManifest(context.Background(), "alpine:latest")
+	if err != nil || len(manifest.Layers) == 0 {
+		t.Fatalf("GetManifest() = %+v, %v", manifest, err)
+	}
+	if err := os.Remove(mgr.store.getBlobPath(manifest.Layers[0].Digest)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Get(context.Background(), "alpine:latest"); err == nil || !strings.Contains(err.Error(), "layer 1 blob") {
+		t.Fatalf("offline Get incomplete image error = %v", err)
+	}
+	err = mgr.Pull(context.Background(), "alpine:latest")
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") || !strings.Contains(err.Error(), "layer 1 blob") {
+		t.Fatalf("incomplete local image offline error = %v", err)
 	}
 }

@@ -56,13 +56,15 @@ func verifyComponentFilesAt(comp *ManifestComponent, base string) (check compone
 		check.missing = append(check.missing, "组件清单为空")
 		return check
 	}
+	bufp := fileHashBufferPool.Get().(*[]byte)
+	defer fileHashBufferPool.Put(bufp)
 	for _, file := range comp.Files {
 		p := safeJoin(base, file.Path)
 		if p == "" {
 			check.missing = append(check.missing, file.Path)
 			continue
 		}
-		got, err := fileSHASum(p)
+		got, err := fileSHASumWithBuffer(p, *bufp)
 		if err != nil {
 			check.missing = append(check.missing, file.Path)
 			continue

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -371,20 +372,28 @@ func TestStore_SaveBlobStream_ConcurrentSameDigest(t *testing.T) {
 	}
 }
 
-func TestStore_SaveBlobStream_ErrorCleansTemp(t *testing.T) {
-	tmpDir := t.TempDir()
-	store, _ := NewStore(tmpDir)
+func TestStore_SaveBlobStream_ErrorPreservesPartForResume(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
 
-	data := []byte("partial payload")
-	dgst := oci.FromBytes([]byte("complete payload"))
+	prefix := []byte("partial payload ")
+	remainder := []byte("complete")
+	complete := append(append([]byte(nil), prefix...), remainder...)
+	dgst := oci.FromBytes(complete)
 	wantErr := errors.New("reader failed")
 
-	_, err := store.SaveBlobStream(context.Background(), dgst, int64(len(data)), &failingReader{data: data, err: wantErr}, nil)
+	_, err := store.SaveBlobStream(context.Background(), dgst, int64(len(complete)), &failingReader{data: prefix, err: wantErr}, nil)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("got err %v want %v", err, wantErr)
 	}
-	if _, statErr := os.Stat(store.TempBlobPath(dgst)); !os.IsNotExist(statErr) {
-		t.Fatalf("temp blob should be removed after error, stat err=%v", statErr)
+	partPath := store.TempBlobPath(dgst)
+	if got, readErr := os.ReadFile(partPath); readErr != nil || !bytes.Equal(got, prefix) {
+		t.Fatalf("part blob = %q, %v; want %q", got, readErr, prefix)
+	}
+	if _, err := store.SaveBlobStream(context.Background(), dgst, int64(len(complete)), bytes.NewReader(remainder), nil); err != nil {
+		t.Fatalf("resume SaveBlobStream: %v", err)
+	}
+	if _, err := os.Stat(partPath); !os.IsNotExist(err) {
+		t.Fatalf("part remains after successful resume: %v", err)
 	}
 }
 
@@ -511,5 +520,48 @@ func TestStore_CollectGarbage(t *testing.T) {
 		if store.HasBlob(ctx, dgst) {
 			t.Fatalf("blob %s should be removed", dgst)
 		}
+	}
+}
+
+func TestStoreRejectsUnsafePathsAndInvalidDigests(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := oci.FromString("sha256:../../outside")
+	if err := store.SaveBlob(context.Background(), invalid, []byte("x")); err == nil {
+		t.Fatal("SaveBlob accepted invalid digest")
+	}
+	if _, err := store.GetBlob(context.Background(), invalid); err == nil {
+		t.Fatal("GetBlob accepted invalid digest")
+	}
+	if got := store.TempBlobPath(invalid); got != "" {
+		t.Fatalf("TempBlobPath invalid digest = %q, want empty", got)
+	}
+	if err := store.SaveManifest(context.Background(), "../../outside", "latest", &oci.Manifest{}); err == nil {
+		t.Fatal("SaveManifest accepted traversal name")
+	}
+	if err := store.SaveImageInfo(context.Background(), &ImageInfo{Name: "safe", Tag: "../../outside"}); err == nil {
+		t.Fatal("SaveImageInfo accepted traversal tag")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "outside.json")); !os.IsNotExist(err) {
+		t.Fatalf("unsafe store path wrote outside root: %v", err)
+	}
+}
+
+func TestStoreSaveBlobStreamRejectsDescriptorSizeMismatch(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("actual payload")
+	dgst := oci.FromBytes(data)
+	_, err = store.SaveBlobStream(context.Background(), dgst, int64(len(data)-1), bytes.NewReader(data), nil)
+	if err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("SaveBlobStream size mismatch error = %v", err)
+	}
+	if _, statErr := os.Stat(store.TempBlobPath(dgst)); !os.IsNotExist(statErr) {
+		t.Fatalf("size mismatch left temp blob: %v", statErr)
 	}
 }

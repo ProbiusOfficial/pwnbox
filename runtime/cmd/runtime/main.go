@@ -223,12 +223,14 @@ func registryAuthFromFlags(imageRef, username, password string, passwordStdin bo
 
 // ensureImage 确保 Host 端有该镜像，没有则自动 pull
 func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth, platform string) error {
+	platform = effectiveImagePlatform(platform)
 	imgMgr, err := getImageManagerWithAuthAndPlatform(auth, platform)
 	if err != nil {
 		return err
 	}
 
-	if info, err := imgMgr.Get(ctx, imageName); err == nil {
+	info, getErr := imgMgr.Get(ctx, imageName)
+	if getErr == nil {
 		if wantArch, ok := platformArch(platform); ok && strings.TrimSpace(info.Arch) != "" {
 			actualArch, archErr := validateRuntimeArch(info.Arch)
 			if archErr != nil || actualArch != wantArch {
@@ -236,6 +238,9 @@ func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth
 			}
 		}
 		return nil
+	}
+	if config.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): image %s is not available locally: %w", imageName, getErr)
 	}
 
 	fmt.Fprintf(os.Stderr, "Image %s not found locally, pulling...\n", imageName)
@@ -482,9 +487,9 @@ func agentTokenForPort(agentPort int) string {
 	return vmlib.AgentTokenForPort(config.VMDir(), agentPort)
 }
 
-// defaultVMName 返回默认 VM 名称（default-arm64 或 default-amd64）
+// defaultVMName 返回 guest 架构对应的默认 VM 名称（default-arm64 或 default-amd64）。
 func defaultVMName() string {
-	return defaultVMNameForArch(hostRuntimeArch())
+	return defaultVMNameForArch(guestRuntimeArch())
 }
 
 // resolveVM 解析 VM 名称，确保 VM 在线，返回 agent 端口
@@ -509,7 +514,7 @@ func ensureVMRunning(ctx context.Context, name, arch string) error {
 	if daemon.IsRunning(name) {
 		return nil
 	}
-	unlock := vmEnsureLocks.Lock(name)
+	unlock := vmEnsureLocks.Lock(vmlib.VMStateKey(name))
 	defer unlock()
 	if daemon.IsRunning(name) {
 		return nil

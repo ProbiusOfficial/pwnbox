@@ -21,6 +21,7 @@ import (
 	agentv1 "pwnbox/runtime/api/agent/v1"
 	gbconfig "pwnbox/runtime/pkg/config"
 	"pwnbox/runtime/pkg/container"
+	"pwnbox/runtime/pkg/image"
 	"pwnbox/runtime/pkg/portutil"
 	vmlib "pwnbox/runtime/pkg/vm"
 	"pwnbox/runtime/pkg/vm/kernel"
@@ -64,6 +65,7 @@ func startTestDaemonHTTP(t *testing.T, store *container.StateStore) (*http.Serve
 
 func TestDaemonHTTPUnixSocketHealth(t *testing.T) {
 	t.Setenv("PWNBOX_HOME", t.TempDir())
+	t.Setenv("PWNBOX_GUEST_ARCH", "amd64")
 	store, err := container.NewStateStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +90,9 @@ func TestDaemonHTTPUnixSocketHealth(t *testing.T) {
 	}
 	if resp["ready"] != true {
 		t.Fatalf("ready = %v, want true", resp["ready"])
+	}
+	if resp["guest_arch"] != "amd64" {
+		t.Fatalf("guest_arch = %v, want amd64", resp["guest_arch"])
 	}
 	if resp["vm"] == "" {
 		t.Fatalf("vm should be included in health response: %#v", resp)
@@ -1061,5 +1066,40 @@ func TestReconcileContainersAfterVMStart_UpdatesContainerIP(t *testing.T) {
 	}
 	if updated.IP != "172.18.0.99" {
 		t.Errorf("container IP = %q, want 172.18.0.99", updated.IP)
+	}
+}
+
+func TestEnsureImageOfflineMissingFailsImmediately(t *testing.T) {
+	t.Setenv("PWNBOX_HOME", t.TempDir())
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	err := ensureImage(context.Background(), "example/missing:latest", nil, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") || !strings.Contains(err.Error(), "not available locally") {
+		t.Fatalf("ensureImage offline error = %v", err)
+	}
+}
+
+func TestEnsureImageOfflineFastPathValidatesBlobs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+	t.Setenv("PWNBOX_GUEST_ARCH", "amd64")
+	mgr, err := image.NewManagerForTest(filepath.Join(home, "images"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Pull(context.Background(), "example/local:latest"); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := mgr.GetManifest(context.Background(), "example/local:latest")
+	if err != nil || len(manifest.Layers) == 0 {
+		t.Fatalf("GetManifest() = %+v, %v", manifest, err)
+	}
+	blobPath := filepath.Join(home, "images", "blobs", "sha256", manifest.Layers[0].Digest.Hex())
+	if err := os.Remove(blobPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	err = ensureImage(context.Background(), "example/local:latest", nil, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "layer 1 blob") {
+		t.Fatalf("ensureImage offline incomplete error = %v", err)
 	}
 }

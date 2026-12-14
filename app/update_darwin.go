@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+func updateTargetDirForPlatform(current string) string {
+	if configured := configuredInstallDir(); configured != "" {
+		return configured
+	}
+	return current
+}
+
+func replaceExeNative(target, next, expectedSHA256 string) (bool, error) {
+	return false, nil
+}
+
 // darwinSupportsInPlaceUpdate 报告 macOS 是否支持「原地替换主程序」式自更新。
 //
 // 不支持：runtime 与主程序一起封装在已签名的 .app 内，单独替换 Contents/MacOS/pwnbox
@@ -25,6 +36,10 @@ func darwinSupportsInPlaceUpdate() bool { return false }
 // 因此绝不能把 next 的临时路径直接报给用户——等用户看到提示时文件已经被删了。
 // 这里先把已校验的下载产物转存到持久目录，再返回带真实路径的说明。
 func applyUpdateElevated(next, dir string) error {
+	return applyUpdateElevatedWithSHA(next, dir, "")
+}
+
+func applyUpdateElevatedWithSHA(next, dir, expectedSHA256 string) error {
 	var reason string
 	if bundle := appBundlePath(); isAppTranslocatedPath(bundle) {
 		reason = fmt.Sprintf("当前正从 macOS 隔离映像（App Translocation，%s）运行，该位置只读；请先将 pwnbox.app 移入「应用程序」后再试", bundle)

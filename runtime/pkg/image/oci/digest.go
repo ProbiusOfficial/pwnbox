@@ -27,6 +27,11 @@ func Parse(s string) (Digest, error) {
 	return d, nil
 }
 
+// Validate checks that d is a canonical sha256 digest safe for URL and path use.
+func (d Digest) Validate() error {
+	return d.validate()
+}
+
 func (d Digest) validate() error {
 	algo, hexstr, ok := d.split()
 	if !ok || algo != "sha256" || len(hexstr) != 64 {

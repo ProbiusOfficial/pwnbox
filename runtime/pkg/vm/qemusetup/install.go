@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,7 +24,7 @@ import (
 // EnsureQEMU 确保 QEMU 可用，不可用时交互式引导安装
 // 返回 qemu-system 二进制路径
 func EnsureQEMU(targetArch string) (string, error) {
-	arch, err := paths.ResolveArch(targetArch)
+	arch, err := paths.ResolveGuestArch(targetArch)
 	if err != nil {
 		return "", fmt.Errorf("resolve guest architecture: %w", err)
 	}
@@ -32,36 +33,50 @@ func EnsureQEMU(targetArch string) (string, error) {
 	if p, ok := tryFindQEMUBinary(bin); ok {
 		return p, nil
 	}
+	if gbconfig.OfflineMode() {
+		return "", fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): %s is not installed", bin)
+	}
 
 	// 非交互环境（daemon 等）无法提示安装，直接报错，避免 sudo 挂起等待密码
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return "", fmt.Errorf("%s not found, install it and retry", bin)
 	}
 
-	// 3. 交互式安装
+	choices := currentQEMUInstallChoices(bin)
+	if len(choices) == 0 {
+		return "", fmt.Errorf("no supported QEMU installer for %s/%s guest %s", runtime.GOOS, runtime.GOARCH, bin)
+	}
 	fmt.Fprintf(os.Stderr, "QEMU (%s) not found. Choose installation method:\n", bin)
-	fmt.Fprintf(os.Stderr, "  [1] Package manager (%s)\n", packageManagerName())
-	fmt.Fprintf(os.Stderr, "  [2] Download prebuilt binary to ~/.helloctf/bin/\n")
-	fmt.Fprintf(os.Stderr, "  [3] Skip (I'll install it myself)\n")
-	fmt.Fprintf(os.Stderr, "Choice [1/2/3] (default 1): ")
+	for i, choice := range choices {
+		fmt.Fprintf(os.Stderr, "  [%d] %s\n", i+1, choice.label)
+	}
+	fmt.Fprintf(os.Stderr, "  [%d] Skip (I'll install it myself)\n", len(choices)+1)
+	fmt.Fprintf(os.Stderr, "Choice [1-%d] (default 1): ", len(choices)+1)
 
 	reader := bufio.NewReader(os.Stdin)
-	choice, _ := reader.ReadString('\n')
-	choice = strings.TrimSpace(choice)
-
-	switch choice {
-	case "", "1":
-		return installViaPackageManager(bin)
-	case "2":
-		return downloadPrebuilt(bin)
-	case "3":
+	answer, _ := reader.ReadString('\n')
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		answer = "1"
+	}
+	selection, err := strconv.Atoi(answer)
+	if err != nil || selection < 1 || selection > len(choices)+1 {
+		return "", fmt.Errorf("invalid choice: %s", answer)
+	}
+	if selection == len(choices)+1 {
 		return "", fmt.Errorf("QEMU not installed, install it and retry")
+	}
+	switch choices[selection-1].method {
+	case qemuInstallPackageManager:
+		return installViaPackageManager(bin)
+	case qemuInstallPrebuilt:
+		return downloadPrebuilt(bin)
 	default:
-		return "", fmt.Errorf("invalid choice: %s", choice)
+		return "", fmt.Errorf("unsupported installer choice: %s", choices[selection-1].method)
 	}
 }
 
-// tryFindQEMUBinary 在 bundled QEMU、~/.helloctf/bin、PATH、Windows 默认安装目录中查找 QEMU（不触发安装）。
+// tryFindQEMUBinary 在 bundled/home QEMU、旧版 ~/.helloctf/bin、PATH、Windows 默认安装目录中查找 QEMU（不触发安装）。
 func tryFindQEMUBinary(bin string) (string, bool) {
 	if strings.TrimSpace(bin) == "" {
 		return "", false
@@ -71,7 +86,7 @@ func tryFindQEMUBinary(bin string) (string, bool) {
 			return p, true
 		}
 	}
-	// downloadPrebuilt 落在 <PWNBOX_HOME>/bin：优先于系统 PATH，避免下次启动悄悄换用另一份 QEMU。
+	// 兼容旧版 downloadPrebuilt 落在 <PWNBOX_HOME>/bin 的布局，并优先于系统 PATH。
 	if p := executableInDir(localBinDir(), bin); p != "" {
 		return p, true
 	}
@@ -194,7 +209,69 @@ func executableInDir(dir, bin string) string {
 }
 
 func qemuBinaryName(targetArch string) string {
-	return paths.QEMUBinaryName(targetArch, runtime.GOARCH)
+	arch, err := paths.ResolveGuestArch(targetArch)
+	if err != nil {
+		return ""
+	}
+	return paths.QEMUBinaryName(arch, runtime.GOARCH)
+}
+
+type qemuInstallMethod string
+
+const (
+	qemuInstallPackageManager qemuInstallMethod = "package-manager"
+	qemuInstallPrebuilt       qemuInstallMethod = "prebuilt"
+)
+
+type qemuInstallChoice struct {
+	method qemuInstallMethod
+	label  string
+}
+
+func packageManagerCapabilityName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		if findExecutable("brew") != "" {
+			return "brew install qemu"
+		}
+	case "linux":
+		if findExecutable("apt") != "" {
+			return "apt install qemu-system"
+		}
+		if findExecutable("dnf") != "" {
+			return "dnf install qemu-system"
+		}
+		if findExecutable("pacman") != "" {
+			return "pacman -S qemu-full"
+		}
+	case "windows":
+		if findExecutable("choco") != "" {
+			return "choco install qemu"
+		}
+		if findExecutable("winget") != "" {
+			return "winget install SoftwareFreedomConservancy.QEMU"
+		}
+	}
+	return ""
+}
+
+func qemuInstallChoicesFor(packageManager string, prebuiltAvailable, offline bool) []qemuInstallChoice {
+	if offline {
+		return nil
+	}
+	var choices []qemuInstallChoice
+	if packageManager != "" {
+		choices = append(choices, qemuInstallChoice{method: qemuInstallPackageManager, label: "Package manager (" + packageManager + ")"})
+	}
+	if prebuiltAvailable {
+		choices = append(choices, qemuInstallChoice{method: qemuInstallPrebuilt, label: "Download prebuilt component to ~/.helloctf/qemu/"})
+	}
+	return choices
+}
+
+func currentQEMUInstallChoices(bin string) []qemuInstallChoice {
+	_, prebuiltErr := currentPrebuiltComponent(bin)
+	return qemuInstallChoicesFor(packageManagerCapabilityName(), prebuiltErr == nil, gbconfig.OfflineMode())
 }
 
 func packageManagerName() string {
@@ -223,9 +300,9 @@ func localBinDir() string {
 	return filepath.Join(gbconfig.BaseDir(), "bin")
 }
 
-// ResolveQEMUPath 在 bundled QEMU、PATH、平台默认目录、~/.helloctf/bin 中查找 QEMU，不触发安装。
+// ResolveQEMUPath 在 bundled/home QEMU、旧版 ~/.helloctf/bin、PATH 与平台默认目录中查找 QEMU，不触发安装。
 func ResolveQEMUPath(targetArch string) (string, error) {
-	arch, err := paths.ResolveArch(targetArch)
+	arch, err := paths.ResolveGuestArch(targetArch)
 	if err != nil {
 		return "", fmt.Errorf("resolve guest architecture: %w", err)
 	}
@@ -245,6 +322,9 @@ func ResolveQEMUImgPath() (string, error) {
 }
 
 func installViaPackageManager(bin string) (string, error) {
+	if gbconfig.OfflineMode() {
+		return "", fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): package manager was not started")
+	}
 	var cmd *exec.Cmd
 
 	switch runtime.GOOS {
@@ -262,8 +342,11 @@ func installViaPackageManager(bin string) (string, error) {
 		} else if dnf := findExecutable("dnf"); dnf != "" {
 			fmt.Fprintf(os.Stderr, "Running: sudo dnf install -y qemu-system-aarch64 qemu-system-x86\n")
 			cmd = exec.Command(findExecutableOrName("sudo"), dnf, "install", "-y", "qemu-system-aarch64", "qemu-system-x86-core")
+		} else if pacman := findExecutable("pacman"); pacman != "" {
+			fmt.Fprintf(os.Stderr, "Running: sudo pacman -S --noconfirm qemu-full\n")
+			cmd = exec.Command(findExecutableOrName("sudo"), pacman, "-S", "--noconfirm", "qemu-full")
 		} else {
-			return "", fmt.Errorf("no supported package manager found (apt/dnf)")
+			return "", fmt.Errorf("no supported package manager found (apt/dnf/pacman)")
 		}
 	case "windows":
 		if choco := findExecutable("choco"); choco != "" {
@@ -302,94 +385,7 @@ func findExecutableOrName(name string) string {
 }
 
 func downloadPrebuilt(bin string) (string, error) {
-	url := bottleURL()
-	if url == "" {
-		return "", fmt.Errorf("no prebuilt binary available for %s/%s", runtime.GOOS, runtime.GOARCH)
-	}
-
-	fmt.Fprintf(os.Stderr, "Downloading QEMU from %s...\n", url)
-
-	binDir := localBinDir()
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		return "", fmt.Errorf("create bin dir: %w", err)
-	}
-
-	// 下载 bottle tar.gz
-	tmp, err := os.CreateTemp(binDir, ".qemu-bottle-*.tar.gz")
-	if err != nil {
-		return "", fmt.Errorf("create temp archive: %w", err)
-	}
-	tmpFile := tmp.Name()
-	_ = tmp.Close()
-	defer os.Remove(tmpFile)
-	if err := downloadFile(url, tmpFile); err != nil {
-		return "", fmt.Errorf("download failed: %w", err)
-	}
-
-	// 完整性校验：bottle sha256 来自 Homebrew 官方 formula/manifest（见 bottleSHA256）
-	if want := bottleSHA256(); want != "" {
-		got, err := fileSHA256(tmpFile)
-		if err != nil {
-			return "", fmt.Errorf("checksum failed: %w", err)
-		}
-		if !strings.EqualFold(got, want) {
-			return "", fmt.Errorf("checksum mismatch: got sha256 %s, want %s (refusing to extract)", got, want)
-		}
-		fmt.Fprintf(os.Stderr, "Checksum OK: %s\n", got)
-	}
-
-	// 解压 — bottle 结构是 qemu/{version}/bin/{qemu-system-*,qemu-img}
-	fmt.Fprintf(os.Stderr, "Extracting...\n")
-	extractDir, err := os.MkdirTemp(binDir, ".qemu-extract-*")
-	if err != nil {
-		return "", fmt.Errorf("create extract dir: %w", err)
-	}
-	defer os.RemoveAll(extractDir)
-
-	tarCmd := exec.Command("tar", "xzf", tmpFile, "-C", extractDir)
-	sysprocess.SetHidden(tarCmd)
-	if err := tarCmd.Run(); err != nil {
-		return "", fmt.Errorf("extract failed: %w", err)
-	}
-
-	found := false
-	var copyErr error
-	walkErr := filepath.Walk(extractDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		name := info.Name()
-		if !strings.HasPrefix(name, "qemu-system-") && name != "qemu-img" {
-			return nil
-		}
-		dst := filepath.Join(binDir, name)
-		if err := copyExecutable(path, dst); err != nil {
-			if name == bin || copyErr == nil {
-				copyErr = fmt.Errorf("install %s: %w", name, err)
-			}
-			return nil
-		}
-		if name == bin {
-			found = true
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return "", fmt.Errorf("scan extracted package: %w", walkErr)
-	}
-	if copyErr != nil {
-		return "", copyErr
-	}
-	if !found {
-		return "", fmt.Errorf("%s not found in downloaded package", bin)
-	}
-
-	result := filepath.Join(binDir, bin)
-	fmt.Fprintf(os.Stderr, "Installed: %s\n", result)
-	return result, nil
+	return downloadPrebuiltComponent(bin)
 }
 
 func copyExecutable(src, dst string) error {
@@ -413,46 +409,22 @@ func copyExecutable(src, dst string) error {
 	return os.Chmod(dst, 0o755)
 }
 
-// bottleURL 返回当前平台的预编译 QEMU 下载 URL
+// bottleURL retains the historical helper name while resolving the locked component asset.
 func bottleURL() string {
-	brewBase := "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles"
-	brewVer := "10.2.2"
-
-	switch {
-	case runtime.GOOS == "darwin" && runtime.GOARCH == "arm64":
-		return fmt.Sprintf("%s/qemu-%s.arm64_sonoma.bottle.tar.gz", brewBase, brewVer)
-	case runtime.GOOS == "darwin" && runtime.GOARCH == "amd64":
-		return fmt.Sprintf("%s/qemu-%s.sonoma.bottle.tar.gz", brewBase, brewVer)
-	case runtime.GOOS == "linux" && runtime.GOARCH == "arm64":
-		return fmt.Sprintf("%s/qemu-%s.arm64_linux.bottle.tar.gz", brewBase, brewVer)
-	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
-		return fmt.Sprintf("%s/qemu-%s.x86_64_linux.bottle.tar.gz", brewBase, brewVer)
-	case runtime.GOOS == "windows":
-		// Windows 官方安装包是 NSIS .exe，downloadPrebuilt 一律按 tar.gz 解压，无法处理，
-		// 禁用该下载选项（返回空串，调用方提示无预编译包，走包管理器安装）。
-		return ""
-	default:
+	component, err := currentPrebuiltComponent(qemuBinaryName(""))
+	if err != nil {
 		return ""
 	}
+	return prebuiltComponentURL(component)
 }
 
-// bottleSHA256 返回 bottleURL 对应文件的官方 sha256。
-// 数值与 Homebrew 官方 qemu 10.2.2 bottle 一致（homebrew-core formula qemu.rb @
-// bottle 提交 e73b1ef1ab12，并经 ghcr.io homebrew/core/qemu:10.2.2 manifest 的
-// sh.brew.bottle.digest 逐项复核）。
+// bottleSHA256 returns the checksum from the embedded component lock.
 func bottleSHA256() string {
-	switch {
-	case runtime.GOOS == "darwin" && runtime.GOARCH == "arm64":
-		return "2836694e064b7cc91791fda8d308e0c3ddf4b4b9f3f203ae6c09244e42785dce"
-	case runtime.GOOS == "darwin" && runtime.GOARCH == "amd64":
-		return "af1bfa5c635c5b301abc5e20052e011cd6cb5cc314316be825c4332e273d9cd3"
-	case runtime.GOOS == "linux" && runtime.GOARCH == "arm64":
-		return "3809de28901911abb6c0aa1acb4b90d29d7a86c70a414ee47d6a682502713d7b"
-	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
-		return "04919790dfaae36a079f7efd839ab99fd45fd71479f246756b52dd7b0b656a66"
-	default:
+	component, err := currentPrebuiltComponent(qemuBinaryName(""))
+	if err != nil {
 		return ""
 	}
+	return component.Archive.SHA256
 }
 
 func fileSHA256(path string) (string, error) {
@@ -469,6 +441,9 @@ func fileSHA256(path string) (string, error) {
 }
 
 func downloadFile(url, dest string) error {
+	if gbconfig.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): QEMU download required from %s", url)
+	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return err

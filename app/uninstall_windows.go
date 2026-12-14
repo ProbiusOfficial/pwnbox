@@ -38,7 +38,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-const uninstallRegKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox`
+var uninstallRegKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\pwnbox`
 
 const (
 	// regValueDataDir 是卸载项里的自定义值：记录「当前」数据目录。
@@ -180,11 +180,11 @@ func registeredState() (installDir, dataDir string, exists bool) {
 		return "", "", false
 	}
 	defer k.Close()
-	if v, _, err := k.GetStringValue("InstallLocation"); err == nil {
-		installDir = filepath.Clean(v)
+	if v, _, err := k.GetStringValue("InstallLocation"); err == nil && strings.TrimSpace(v) != "" {
+		installDir = filepath.Clean(strings.TrimSpace(v))
 	}
-	if v, _, err := k.GetStringValue(regValueDataDir); err == nil {
-		dataDir = filepath.Clean(v)
+	if v, _, err := k.GetStringValue(regValueDataDir); err == nil && strings.TrimSpace(v) != "" {
+		dataDir = filepath.Clean(strings.TrimSpace(v))
 	}
 	return installDir, dataDir, true
 }
@@ -582,6 +582,9 @@ func runPurge(args []string) int {
 		problems = append(problems, fmt.Sprintf("程序目录未删干净：%s\n  %v\n  （如果 pwnbox 还开着，请退出后再运行卸载）", dir, installErr))
 	} else {
 		deleted = append(deleted, dir)
+		if err := removeInstallShortcuts(dir); err != nil {
+			problems = append(problems, fmt.Sprintf("快捷方式未能完全清理：%v", err))
+		}
 	}
 
 	// 程序目录删掉了，才轮到数据目录（数据在程序目录里面或已不存在时这里已经是空操作）。

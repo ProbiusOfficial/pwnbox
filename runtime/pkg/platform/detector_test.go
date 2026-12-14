@@ -4,6 +4,8 @@ import (
 	"context"
 	"runtime"
 	"testing"
+
+	"pwnbox/runtime/pkg/paths"
 )
 
 func TestDetector_CheckAll(t *testing.T) {
@@ -46,9 +48,17 @@ func TestDetector_GetPlatformInfo(t *testing.T) {
 	if info.Arch != runtime.GOARCH {
 		t.Errorf("expected Arch %s, got %s", runtime.GOARCH, info.Arch)
 	}
+	wantGuest, err := paths.ResolveGuestArch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.GuestArch != wantGuest {
+		t.Errorf("expected GuestArch %s, got %s", wantGuest, info.GuestArch)
+	}
 }
 
 func TestDetector_GetQEMUBinary(t *testing.T) {
+	t.Setenv(paths.GuestArchEnv, "")
 	d := NewDetector()
 	binary := d.GetQEMUBinary()
 
@@ -61,5 +71,13 @@ func TestDetector_GetQEMUBinary(t *testing.T) {
 		if binary != "qemu-system-aarch64" {
 			t.Errorf("expected qemu-system-aarch64, got %s", binary)
 		}
+	}
+}
+
+func TestDetector_QEMUUsesConfiguredGuestArch(t *testing.T) {
+	t.Setenv(paths.GuestArchEnv, paths.ArchAMD64)
+	d := NewDetector()
+	if got := d.GetQEMUBinary(); got != "qemu-system-x86_64" {
+		t.Fatalf("GetQEMUBinary() = %q, want qemu-system-x86_64", got)
 	}
 }

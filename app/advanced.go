@@ -71,8 +71,6 @@ func (a *App) AdvancedSettings() AdvancedSettingsView {
 func (a *App) SaveAdvancedSettings(in AdvancedSettingsView) error {
 	sandboxLifecycleMu.Lock()
 	defer sandboxLifecycleMu.Unlock()
-	next := loadSettings()
-	prev := next
 
 	qemuDir := strings.TrimSpace(in.QemuDir)
 	qemuBios := strings.TrimSpace(in.QemuBios)
@@ -92,11 +90,15 @@ func (a *App) SaveAdvancedSettings(in AdvancedSettingsView) error {
 		return err
 	}
 
-	next.QemuDir = qemuDir
-	next.QemuBios = qemuBios
-	next.ProxyBind = proxyBind
-	next.DaemonAddr = daemonAddr
-	if err := saveSettings(next); err != nil {
+	var prev appSettings
+	if err := updateSettings(func(next *appSettings) error {
+		prev = *next
+		next.QemuDir = qemuDir
+		next.QemuBios = qemuBios
+		next.ProxyBind = proxyBind
+		next.DaemonAddr = daemonAddr
+		return nil
+	}); err != nil {
 		return fmt.Errorf("写入设置失败：%w", err)
 	}
 
@@ -117,7 +119,13 @@ func (a *App) SaveAdvancedSettings(in AdvancedSettingsView) error {
 	}
 	a.resetDaemonCache()
 	if err := a.ensureDaemonLocked(); err != nil {
-		_ = saveSettings(prev)
+		_ = updateSettings(func(next *appSettings) error {
+			next.QemuDir = prev.QemuDir
+			next.QemuBios = prev.QemuBios
+			next.ProxyBind = prev.ProxyBind
+			next.DaemonAddr = prev.DaemonAddr
+			return nil
+		})
 		a.resetDaemonCache()
 		_ = a.ensureDaemonLocked()
 		return fmt.Errorf("新地址 %s 启动失败，已回滚到原来的设置：%w", daemonAddress(), err)

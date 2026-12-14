@@ -21,7 +21,38 @@ type Store struct {
 	blobLocks keyedmutex.Mutex[oci.Digest]
 }
 
+func safeStorePath(root string, elements ...string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", fmt.Errorf("store root is empty")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve store root: %w", err)
+	}
+	candidate := filepath.Clean(filepath.Join(append([]string{rootAbs}, elements...)...))
+	rel, err := filepath.Rel(rootAbs, candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve store path: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("store path escapes root: %q", candidate)
+	}
+	return candidate, nil
+}
+
 // NewStore 创建镜像存储
+func blobFileMatches(path string, expected oci.Digest, expectedSize int64) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != expectedSize {
+		return false
+	}
+	verifier := expected.Verifier()
+	if err := primeVerifierFromReader(verifier, path); err != nil {
+		return false
+	}
+	return verifier.Verified()
+}
+
 func NewStore(root string) (*Store, error) {
 	if root == "" {
 		root = filepath.Join(gbconfig.BaseDir(), "images")
@@ -60,10 +91,21 @@ type ImageInfo struct {
 
 // SaveBlob 保存 blob
 func (s *Store) SaveBlob(ctx context.Context, dgst oci.Digest, data []byte) error {
-	blobPath := s.getBlobPath(dgst)
+	blobPath, err := s.blobPath(dgst)
+	if err != nil {
+		return fmt.Errorf("invalid blob digest: %w", err)
+	}
+	if actual := oci.FromBytes(data); actual != dgst {
+		return fmt.Errorf("digest mismatch: data is %s, expected %s", actual, dgst)
+	}
 
+	if blobFileMatches(blobPath, dgst, int64(len(data))) {
+		return nil
+	}
 	if _, err := os.Stat(blobPath); err == nil {
-		return nil // 已存在，跳过
+		if err := os.Remove(blobPath); err != nil {
+			return fmt.Errorf("remove invalid existing blob: %w", err)
+		}
 	}
 
 	tmpPath := blobPath + ".tmp"
@@ -81,20 +123,35 @@ func (s *Store) SaveBlob(ctx context.Context, dgst oci.Digest, data []byte) erro
 
 // TempBlobPath returns the path to the in-progress download file for a blob.
 func (s *Store) TempBlobPath(dgst oci.Digest) string {
-	return s.getBlobPath(dgst) + ".tmp"
+	path, err := s.blobPath(dgst)
+	if err != nil {
+		return ""
+	}
+	return path + ".part"
 }
 
 // SaveBlobStream writes a blob from r, verifies expected digest, and renames into place.
-// If expectedTotal > 0 and a .tmp file exists with size in (0, expectedTotal), the existing
+// If expectedTotal > 0 and a .part file exists with size in (0, expectedTotal), the existing
 // bytes are hashed first and r must yield only the remainder (caller uses HTTP Range).
 // Progress callbacks receive cumulative logical offset in the blob (including any resumed prefix).
 func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expectedTotal int64, r io.Reader, onProgress func(written int64)) (written int64, err error) {
+	if expectedTotal < 0 {
+		return 0, fmt.Errorf("invalid blob size %d for %s", expectedTotal, expected)
+	}
+	blobPath, pathErr := s.blobPath(expected)
+	if pathErr != nil {
+		return 0, fmt.Errorf("invalid blob digest: %w", pathErr)
+	}
 	unlock := s.lockBlob(expected)
 	defer unlock()
 
-	blobPath := s.getBlobPath(expected)
-	if _, err := os.Stat(blobPath); err == nil {
-		return 0, nil
+	if blobFileMatches(blobPath, expected, expectedTotal) {
+		return expectedTotal, nil
+	}
+	if _, statErr := os.Stat(blobPath); statErr == nil {
+		if err := os.Remove(blobPath); err != nil {
+			return 0, fmt.Errorf("remove invalid existing blob: %w", err)
+		}
 	}
 
 	tmpPath := s.TempBlobPath(expected)
@@ -103,6 +160,7 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 	var f *os.File
 	var resumePrefix int64
 	fileClosed := false
+	discardPart := false
 
 	if st, errSt := os.Stat(tmpPath); errSt == nil && st.Size() > 0 {
 		if expectedTotal > 0 && st.Size() > expectedTotal {
@@ -129,7 +187,7 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 				f, err = os.OpenFile(tmpPath, os.O_APPEND|os.O_WRONLY, 0644)
 				if err != nil {
 					os.Remove(tmpPath)
-					return 0, fmt.Errorf("open temp blob append: %w", err)
+					return 0, fmt.Errorf("open blob part append: %w", err)
 				}
 			}
 		} else if expectedTotal == 0 {
@@ -141,7 +199,7 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 		f, err = os.Create(tmpPath)
 		if err != nil {
 			os.Remove(tmpPath)
-			return 0, fmt.Errorf("create temp blob: %w", err)
+			return 0, fmt.Errorf("create blob part: %w", err)
 		}
 		resumePrefix = 0
 		v = expected.Verifier()
@@ -153,7 +211,9 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 				_ = f.Close()
 				fileClosed = true
 			}
-			os.Remove(tmpPath)
+			if discardPart {
+				_ = os.Remove(tmpPath)
+			}
 		}
 	}()
 
@@ -163,12 +223,17 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 	if onProgress != nil && resumePrefix > 0 {
 		onProgress(written)
 	}
+	remaining := expectedTotal - resumePrefix
+	if remaining < 0 {
+		remaining = 0
+	}
+	reader := io.LimitReader(r, remaining+1)
 	for {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 			return written, err
 		}
-		n, rerr := r.Read(buf)
+		n, rerr := reader.Read(buf)
 		if n > 0 {
 			_, werr := mw.Write(buf[:n])
 			if werr != nil {
@@ -193,7 +258,13 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 		return written, err
 	}
 	fileClosed = true
+	if written != expectedTotal {
+		discardPart = true
+		err = fmt.Errorf("size mismatch for %s: got %d bytes, expected %d", expected, written, expectedTotal)
+		return written, err
+	}
 	if !v.Verified() {
+		discardPart = true
 		err = fmt.Errorf("digest mismatch for %s", expected)
 		return written, err
 	}
@@ -232,7 +303,10 @@ func primeVerifierFromReader(v oci.Verifier, path string) error {
 
 // GetBlob 获取 blob
 func (s *Store) GetBlob(ctx context.Context, dgst oci.Digest) ([]byte, error) {
-	blobPath := s.getBlobPath(dgst)
+	blobPath, err := s.blobPath(dgst)
+	if err != nil {
+		return nil, fmt.Errorf("invalid blob digest: %w", err)
+	}
 
 	data, err := os.ReadFile(blobPath)
 	if err != nil {
@@ -247,14 +321,20 @@ func (s *Store) GetBlob(ctx context.Context, dgst oci.Digest) ([]byte, error) {
 
 // HasBlob 检查 blob 是否存在
 func (s *Store) HasBlob(ctx context.Context, dgst oci.Digest) bool {
-	blobPath := s.getBlobPath(dgst)
-	_, err := os.Stat(blobPath)
+	blobPath, err := s.blobPath(dgst)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(blobPath)
 	return err == nil
 }
 
 // SaveManifest 保存 manifest
 func (s *Store) SaveManifest(ctx context.Context, name, tag string, manifest *oci.Manifest) error {
-	manifestPath := s.getManifestPath(name, tag)
+	manifestPath, err := s.manifestPath(name, tag)
+	if err != nil {
+		return fmt.Errorf("invalid manifest path: %w", err)
+	}
 
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0755); err != nil {
 		return fmt.Errorf("failed to create manifest directory: %w", err)
@@ -280,7 +360,10 @@ func (s *Store) SaveManifest(ctx context.Context, name, tag string, manifest *oc
 
 // GetManifest 获取 manifest
 func (s *Store) GetManifest(ctx context.Context, name, tag string) (*oci.Manifest, error) {
-	manifestPath := s.getManifestPath(name, tag)
+	manifestPath, err := s.manifestPath(name, tag)
+	if err != nil {
+		return nil, fmt.Errorf("invalid manifest path: %w", err)
+	}
 
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -300,7 +383,13 @@ func (s *Store) GetManifest(ctx context.Context, name, tag string) (*oci.Manifes
 
 // SaveImageInfo 保存镜像信息
 func (s *Store) SaveImageInfo(ctx context.Context, info *ImageInfo) error {
-	indexPath := s.getImageInfoPath(info.Name, info.Tag)
+	if info == nil {
+		return fmt.Errorf("image info is nil")
+	}
+	indexPath, err := s.imageInfoPath(info.Name, info.Tag)
+	if err != nil {
+		return fmt.Errorf("invalid image index path: %w", err)
+	}
 
 	if err := os.MkdirAll(filepath.Dir(indexPath), 0755); err != nil {
 		return fmt.Errorf("failed to create index directory: %w", err)
@@ -320,7 +409,10 @@ func (s *Store) SaveImageInfo(ctx context.Context, info *ImageInfo) error {
 
 // GetImageInfo 获取镜像信息
 func (s *Store) GetImageInfo(ctx context.Context, name, tag string) (*ImageInfo, error) {
-	indexPath := s.getImageInfoPath(name, tag)
+	indexPath, err := s.imageInfoPath(name, tag)
+	if err != nil {
+		return nil, fmt.Errorf("invalid image index path: %w", err)
+	}
 
 	data, err := os.ReadFile(indexPath)
 	if err != nil {
@@ -376,12 +468,18 @@ func (s *Store) ListImages(ctx context.Context) ([]*ImageInfo, error) {
 
 // DeleteImage 删除镜像
 func (s *Store) DeleteImage(ctx context.Context, name, tag string) error {
-	manifestPath := s.getManifestPath(name, tag)
+	manifestPath, err := s.manifestPath(name, tag)
+	if err != nil {
+		return fmt.Errorf("invalid manifest path: %w", err)
+	}
 	if err := os.Remove(manifestPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to delete manifest: %w", err)
 	}
 
-	indexPath := s.getImageInfoPath(name, tag)
+	indexPath, err := s.imageInfoPath(name, tag)
+	if err != nil {
+		return fmt.Errorf("invalid image index path: %w", err)
+	}
 	if err := os.Remove(indexPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to delete image info: %w", err)
 	}
@@ -392,21 +490,50 @@ func (s *Store) DeleteImage(ctx context.Context, name, tag string) error {
 	return nil
 }
 
-// getBlobPath 获取 blob 路径
+func (s *Store) blobPath(dgst oci.Digest) (string, error) {
+	if err := dgst.Validate(); err != nil {
+		return "", err
+	}
+	return safeStorePath(s.root, "blobs", dgst.Algorithm().String(), dgst.Hex())
+}
+
+func (s *Store) manifestPath(name, tag string) (string, error) {
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(tag) == "" {
+		return "", fmt.Errorf("manifest name and tag are required")
+	}
+	base, err := safeStorePath(s.root, "manifests")
+	if err != nil {
+		return "", err
+	}
+	return safeStorePath(base, filepath.FromSlash(name), tag+".json")
+}
+
+func (s *Store) imageInfoPath(name, tag string) (string, error) {
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(tag) == "" {
+		return "", fmt.Errorf("image name and tag are required")
+	}
+	base, err := safeStorePath(s.root, "index")
+	if err != nil {
+		return "", err
+	}
+	return safeStorePath(base, filepath.FromSlash(name), tag+".json")
+}
+
+// getBlobPath keeps internal call sites concise; public operations use blobPath
+// directly so invalid input is returned as an error.
 func (s *Store) getBlobPath(dgst oci.Digest) string {
-	algo := dgst.Algorithm().String()
-	hash := dgst.Hex()
-	return filepath.Join(s.root, "blobs", algo, hash)
+	path, _ := s.blobPath(dgst)
+	return path
 }
 
-// getManifestPath 获取 manifest 路径
 func (s *Store) getManifestPath(name, tag string) string {
-	return filepath.Join(s.root, "manifests", name, tag+".json")
+	path, _ := s.manifestPath(name, tag)
+	return path
 }
 
-// getImageInfoPath 获取镜像信息路径
 func (s *Store) getImageInfoPath(name, tag string) string {
-	return filepath.Join(s.root, "index", name, tag+".json")
+	path, _ := s.imageInfoPath(name, tag)
+	return path
 }
 
 // GetRoot 获取存储根目录
@@ -445,7 +572,7 @@ func (s *Store) gcBlobs(ctx context.Context) {
 			continue
 		}
 		// 跳过 SaveBlobStream 正在追加的下载中临时文件
-		if strings.HasSuffix(entry.Name(), ".tmp") {
+		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".part") {
 			continue
 		}
 		fullDigest := "sha256:" + entry.Name()
@@ -494,7 +621,7 @@ func (s *Store) CollectGarbage(ctx context.Context, keepRefs map[string]bool, mi
 		return removedImages, removedBlobs, nil
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || referenced["sha256:"+entry.Name()] {
+		if entry.IsDir() || referenced["sha256:"+entry.Name()] || strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".part") {
 			continue
 		}
 		info, statErr := entry.Info()

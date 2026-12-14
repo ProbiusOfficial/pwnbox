@@ -878,6 +878,7 @@ func (s *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"version":      version,
 			"socket":       pwnboxSockPath(),
 			"home":         gbconfig.BaseDir(),
+			"guest_arch":   guestRuntimeArch(),
 			"error":        err.Error(),
 			"dependencies": dependencies,
 		}
@@ -886,10 +887,11 @@ func (s *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{
-		"ready":   true,
-		"version": version,
-		"socket":  pwnboxSockPath(),
-		"address": pwnboxTCPAddr(),
+		"ready":      true,
+		"version":    version,
+		"socket":     pwnboxSockPath(),
+		"address":    pwnboxTCPAddr(),
+		"guest_arch": guestRuntimeArch(),
 		// home 随 health 明文返回（该端点本就免鉴权，只暴露目录名），
 		// 桌面端据此判断「这个端口上应答的是不是我那个数据目录的实例」。
 		"home":         gbconfig.BaseDir(),
@@ -2832,7 +2834,7 @@ func (s *daemonServer) handleVMEnsure(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if resp.Arch == "" {
-		resp.Arch = hostRuntimeArch()
+		resp.Arch = guestRuntimeArch()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

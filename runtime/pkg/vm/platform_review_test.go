@@ -104,3 +104,12 @@ func TestOpenPrivateLogFileTightensPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestQEMUMachineForBinaryUsesGuestArchitecture(t *testing.T) {
+	if got := qemuMachineForBinary("/payload/qemu/bin/qemu-system-x86_64"); got != "q35" {
+		t.Fatalf("x86_64 guest machine = %q, want q35", got)
+	}
+	if got := qemuMachineForBinary("/payload/qemu/bin/qemu-system-aarch64"); got != "virt" {
+		t.Fatalf("arm64 guest machine = %q, want virt", got)
+	}
+}

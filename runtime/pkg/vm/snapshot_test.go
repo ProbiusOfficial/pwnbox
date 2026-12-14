@@ -1,31 +1,200 @@
 package vm
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	sysprocess "pwnbox/runtime/pkg/sys/process"
 	"pwnbox/runtime/pkg/vm/qemusetup"
 )
 
-func TestExecURICommandQuotesArgs(t *testing.T) {
+func TestExecURICommandUnixQuotesShellMetacharacters(t *testing.T) {
 	cases := []struct {
 		args []string
 		want string
 	}{
-		{[]string{"/bin/sh", "-c", "echo hello"}, `/bin/sh -c "echo hello"`},
-		{[]string{`C:\Program Files\runtime.exe`, `__snapshot-pipe-out`, `C:\Users\a b\state.zst`},
-			`"C:\\Program Files\\runtime.exe" __snapshot-pipe-out "C:\\Users\\a b\\state.zst"`},
-		{[]string{`/a/b"c`, `arg`}, `"/a/b\"c" arg`},
+		{[]string{"/bin/sh", "-c", "echo hello"}, `/bin/sh -c 'echo hello'`},
+		{[]string{`/a path/runtime`, `__snapshot-pipe-out`, `/tmp/state file.zst`},
+			`'/a path/runtime' __snapshot-pipe-out '/tmp/state file.zst'`},
+		{[]string{`/a/b'c`, `arg`}, `'/a/b'"'"'c' arg`},
 	}
 	for _, c := range cases {
-		got := execURICommand(c.args...)
-		if got != c.want {
-			t.Fatalf("execURICommand(%v) = %q, want %q", c.args, got, c.want)
+		if got := execURICommandForOS("linux", c.args...); got != c.want {
+			t.Fatalf("execURICommandForOS(%v) = %q, want %q", c.args, got, c.want)
 		}
+	}
+}
+
+func TestExecURICommandUnixShellRoundTrip(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	marker := t.TempDir() + "/injected"
+	for _, arg := range []string{
+		"semicolon; touch " + marker,
+		"$(touch " + marker + ")",
+		"`touch " + marker + "`",
+		"# comment",
+		"with spaces",
+		"single'quote",
+		`double"quote`,
+	} {
+		command := execURICommandForOS("linux", "printf", "%s", arg)
+		out, err := exec.Command("/bin/sh", "-c", command).CombinedOutput()
+		if err != nil {
+			t.Fatalf("shell command %q: %v: %s", command, err, out)
+		}
+		if string(out) != arg {
+			t.Fatalf("shell round trip = %q, want %q (command %q)", out, arg, command)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("shell metacharacters executed command; marker exists for %q", arg)
+		}
+	}
+}
+
+func TestExecURICommandWindowsEscapesCmdAndArgv(t *testing.T) {
+	got := execURICommandForOS("windows",
+		`C:\Program Files\runtime.exe`,
+		`__snapshot-pipe-out`,
+		`C:\Users\a b\state.zst`,
+		`a;b&whoami`,
+		"%PATH%!x^",
+		"`tick` #hash $(sub)",
+		`a"b`,
+	)
+	want := "C:\\Program^ Files\\runtime.exe " +
+		`^"__snapshot-pipe-out^" ` +
+		`^"C:\Users\a^ b\state.zst^" ` +
+		`^"a^;b^&whoami^" ` +
+		`^"^%PATH^%^!x^^^" ` +
+		"^\"^`tick^`^ #hash^ $^(sub^)^\" " +
+		`^"a\^"b^"`
+	if got != want {
+		t.Fatalf("windows command:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+type fakeSnapshotQMP struct {
+	commands      []string
+	executeErrors map[string]error
+	migrateErr    error
+}
+
+func (f *fakeSnapshotQMP) execute(cmd string, _ map[string]any) (map[string]any, error) {
+	f.commands = append(f.commands, cmd)
+	if err := f.executeErrors[cmd]; err != nil {
+		return nil, err
+	}
+	return map[string]any{}, nil
+}
+
+func (f *fakeSnapshotQMP) waitForMigrate(time.Duration) error {
+	return f.migrateErr
+}
+
+func TestMigrateSnapshotStateResumesAfterStopOnEveryFailure(t *testing.T) {
+	boom := errors.New("boom")
+	tests := []struct {
+		name      string
+		qmp       *fakeSnapshotQMP
+		waitErr   error
+		wantError string
+		wantCmds  string
+	}{
+		{
+			name:      "migrate command",
+			qmp:       &fakeSnapshotQMP{executeErrors: map[string]error{"migrate": boom}},
+			wantError: "qmp migrate",
+			wantCmds:  "stop,migrate-set-capabilities,migrate,cont",
+		},
+		{
+			name:      "migration wait",
+			qmp:       &fakeSnapshotQMP{migrateErr: boom},
+			wantError: "migrate wait",
+			wantCmds:  "stop,migrate-set-capabilities,migrate,cont",
+		},
+		{
+			name:      "quit command",
+			qmp:       &fakeSnapshotQMP{executeErrors: map[string]error{"quit": boom}},
+			wantError: "qmp quit",
+			wantCmds:  "stop,migrate-set-capabilities,migrate,quit,cont",
+		},
+		{
+			name:      "process exit",
+			qmp:       &fakeSnapshotQMP{},
+			waitErr:   boom,
+			wantError: "wait for QEMU exit",
+			wantCmds:  "stop,migrate-set-capabilities,migrate,quit,cont",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := migrateSnapshotState(tt.qmp, "exec:test", func() error { return tt.waitErr })
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %v, want substring %q", err, tt.wantError)
+			}
+			if got := strings.Join(tt.qmp.commands, ","); got != tt.wantCmds {
+				t.Fatalf("commands = %q, want %q", got, tt.wantCmds)
+			}
+		})
+	}
+}
+
+func TestMigrateSnapshotStateDoesNotResumeWhenStopFails(t *testing.T) {
+	qmp := &fakeSnapshotQMP{executeErrors: map[string]error{"stop": errors.New("stop failed")}}
+	err := migrateSnapshotState(qmp, "exec:test", func() error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "qmp stop") {
+		t.Fatalf("error = %v", err)
+	}
+	if got := strings.Join(qmp.commands, ","); got != "stop" {
+		t.Fatalf("commands = %q, want stop", got)
+	}
+}
+
+func TestMigrateSnapshotStateWaitsForExitBeforeSucceeding(t *testing.T) {
+	qmp := &fakeSnapshotQMP{}
+	waited := false
+	if err := migrateSnapshotState(qmp, "exec:test", func() error {
+		waited = true
+		return nil
+	}); err != nil {
+		t.Fatalf("migrateSnapshotState: %v", err)
+	}
+	if !waited {
+		t.Fatal("process exit was not checked")
+	}
+	if got, want := strings.Join(qmp.commands, ","), "stop,migrate-set-capabilities,migrate,quit"; got != want {
+		t.Fatalf("commands = %q, want %q", got, want)
+	}
+}
+
+func TestMigrateSnapshotStateReportsContinueFailure(t *testing.T) {
+	qmp := &fakeSnapshotQMP{executeErrors: map[string]error{
+		"migrate": errors.New("migrate failed"),
+		"cont":    errors.New("cont failed"),
+	}}
+	err := migrateSnapshotState(qmp, "exec:test", func() error { return nil })
+	for _, want := range []string{"qmp migrate", "qmp cont", "cont failed"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want substring %q", err, want)
+		}
+	}
+}
+
+func TestWaitForExitTimesOutWhileProcessIsAlive(t *testing.T) {
+	start := time.Now()
+	err := waitForExit(25*time.Millisecond, time.Millisecond, func() bool { return true })
+	if err == nil {
+		t.Fatal("waitForExit succeeded while process was alive")
+	}
+	if time.Since(start) < 20*time.Millisecond {
+		t.Fatalf("waitForExit returned too early: %v", time.Since(start))
 	}
 }
 
@@ -112,6 +281,9 @@ func TestBuildQEMUBootArgsContainsDiskAndMonitor(t *testing.T) {
 func TestBuildIncomingURIUsesHelper(t *testing.T) {
 	uri := buildIncomingURI("/helper", "/state.zst")
 	want := "exec:/helper __snapshot-pipe-in /state.zst"
+	if runtime.GOOS == "windows" {
+		want = `exec:/helper ^"__snapshot-pipe-in^" ^"/state.zst^"`
+	}
 	if uri != want {
 		t.Fatalf("buildIncomingURI = %q, want %q", uri, want)
 	}
@@ -180,5 +352,105 @@ func TestSnapshotHelperPathOverride(t *testing.T) {
 	uri := buildIncomingURI("/fake/helper", "/state.zst")
 	if !strings.Contains(uri, "/fake/helper") {
 		t.Fatalf("incoming uri missing helper: %q", uri)
+	}
+}
+
+func TestSnapshotGenerationManifestNeverMixesArtifacts(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	name := "generation-test"
+	oldGeneration := strings.Repeat("a", 64)
+	newGeneration := strings.Repeat("b", 64)
+	oldState, oldDisk, err := d.snapshotGenerationPaths(name, oldGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newState, newDisk, err := d.snapshotGenerationPaths(name, newGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		oldState: "old-ram",
+		oldDisk:  "old-disk",
+		newState: "new-ram",
+		newDisk:  "new-disk",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldManifest := &SnapshotManifest{
+		Name: name, Generation: oldGeneration, SnapshotState: oldState, SnapshotDisk: oldDisk,
+	}
+	if err := d.writeSnapshotManifest(name, oldManifest); err != nil {
+		t.Fatal(err)
+	}
+
+	// 新一代 artifacts 已完整落盘，但 manifest 尚未提交；恢复仍必须只引用旧一代。
+	loaded, err := d.loadSnapshotManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotState, gotDisk, err := d.snapshotArtifactPaths(name, loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != oldState || gotDisk != oldDisk {
+		t.Fatalf("artifacts before commit = (%q, %q), want old pair", gotState, gotDisk)
+	}
+
+	newManifest := &SnapshotManifest{
+		Name: name, Generation: newGeneration, SnapshotState: newState, SnapshotDisk: newDisk,
+	}
+	if err := d.writeSnapshotManifest(name, newManifest); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = d.loadSnapshotManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotState, gotDisk, err = d.snapshotArtifactPaths(name, loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != newState || gotDisk != newDisk {
+		t.Fatalf("artifacts after commit = (%q, %q), want new pair", gotState, gotDisk)
+	}
+}
+
+func TestSnapshotManifestRenameFailurePreservesPreviousGeneration(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	name := "manifest-atomic"
+	oldGeneration := strings.Repeat("c", 64)
+	oldState, oldDisk, err := d.snapshotGenerationPaths(name, oldGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldManifest := &SnapshotManifest{
+		Name: name, Generation: oldGeneration, SnapshotState: oldState, SnapshotDisk: oldDisk,
+	}
+	if err := d.writeSnapshotManifest(name, oldManifest); err != nil {
+		t.Fatal(err)
+	}
+
+	originalRename := snapshotManifestRename
+	snapshotManifestRename = func(string, string) error { return errors.New("rename failed") }
+	t.Cleanup(func() { snapshotManifestRename = originalRename })
+	newGeneration := strings.Repeat("d", 64)
+	newState, newDisk, err := d.snapshotGenerationPaths(name, newGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.writeSnapshotManifest(name, &SnapshotManifest{
+		Name: name, Generation: newGeneration, SnapshotState: newState, SnapshotDisk: newDisk,
+	})
+	if err == nil || !strings.Contains(err.Error(), "rename failed") {
+		t.Fatalf("writeSnapshotManifest error = %v", err)
+	}
+	loaded, err := d.loadSnapshotManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Generation != oldGeneration {
+		t.Fatalf("manifest generation = %q, want previous %q", loaded.Generation, oldGeneration)
 	}
 }

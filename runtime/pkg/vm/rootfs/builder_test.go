@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -205,4 +206,101 @@ func TestDownloadFileChecksStatusAndWriteErrors(t *testing.T) {
 
 func writeTestFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0644)
+}
+
+func TestBuildOfflineMissingCacheFailsBeforeNetwork(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	home := t.TempDir()
+	t.Setenv("PWNBOX_HOME", home)
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	t.Setenv("PWNBOX_GUEST_ARCH", "amd64")
+	err := Build(&BuildConfig{
+		Arch:          "amd64",
+		KernelVersion: "6.12-lts",
+		GuestAgentBin: []byte("agent"),
+		OutputPath:    filepath.Join(home, "initramfs", "missing.img"),
+		Mirror:        srv.URL,
+	})
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") || !strings.Contains(err.Error(), "minirootfs") {
+		t.Fatalf("offline Build error = %v", err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("offline Build made %d network requests", got)
+	}
+}
+
+func TestValidateAPKFilenameRejectsPathSyntax(t *testing.T) {
+	for _, name := range []string{
+		"containerd-1/apk",
+		`containerd-1\\apk`,
+		"containerd-1..2-r0.apk",
+		"C:containerd-1-r0.apk",
+		"/containerd-1-r0.apk",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateAPKFilename(name); err == nil {
+				t.Fatalf("validateAPKFilename(%q) accepted unsafe name", name)
+			}
+		})
+	}
+	if err := validateAPKFilename("containerd-1.2.3-r0.apk"); err != nil {
+		t.Fatalf("valid APK filename rejected: %v", err)
+	}
+}
+
+func TestFindAPKRejectsUnsafeIndexFilename(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<a href="containerd-1../../outside.apk">package</a>`))
+	}))
+	defer srv.Close()
+	_, err := findAPK(srv.URL, "v3.22", "x86_64", "containerd", "community")
+	if err == nil || !strings.Contains(err.Error(), "invalid APK filename") {
+		t.Fatalf("findAPK unsafe index error = %v", err)
+	}
+}
+
+func TestCachePathSafeJoin(t *testing.T) {
+	t.Setenv("PWNBOX_HOME", t.TempDir())
+	for _, name := range []string{"../outside", `..\\outside`, "C:outside", "nested/file"} {
+		if _, err := cachePath(name); err == nil {
+			t.Fatalf("cachePath(%q) accepted unsafe name", name)
+		}
+	}
+	got, err := cachePath("x86_64-containerd-1.2.3-r0.apk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRoot := filepath.Join(os.Getenv("PWNBOX_HOME"), "cache")
+	if !strings.HasPrefix(got, wantRoot+string(os.PathSeparator)) {
+		t.Fatalf("cachePath() = %q, want under %q", got, wantRoot)
+	}
+}
+
+func TestFindCachedMinirootfsMatchesRequestedAlpineVersion(t *testing.T) {
+	t.Setenv("PWNBOX_HOME", t.TempDir())
+	for _, name := range []string{
+		"x86_64-alpine-minirootfs-3.21.9-x86_64.tar.gz",
+		"x86_64-alpine-minirootfs-3.22.4-x86_64.tar.gz",
+	} {
+		path, err := cachePath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("cache"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := findCachedMinirootfs("x86_64", "v3.22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "alpine-minirootfs-3.22.4-x86_64.tar.gz" {
+		t.Fatalf("findCachedMinirootfs() = %q", got)
+	}
 }

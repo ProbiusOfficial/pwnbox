@@ -87,10 +87,11 @@ type App struct {
 }
 
 type termSession struct {
-	id   string
-	cwd  string
-	conn net.Conn
-	done chan struct{}
+	id    string
+	cwd   string
+	nonce string
+	conn  net.Conn
+	done  chan struct{}
 }
 
 type FileEntry struct {
@@ -784,9 +785,23 @@ func (a *App) DestroySandbox() error {
 }
 
 // AttachTerminal 建立一条真实 PTY 长连接，输出通过 Wails 事件推给前端。
+// 保留旧签名供旧前端/调用方使用；新前端使用 AttachTerminalWithNonce 关联事件。
 func (a *App) AttachTerminal(id, cwd string) error {
+	return a.attachTerminal(id, cwd, "")
+}
+
+// AttachTerminalWithNonce 与 AttachTerminal 相同，但会把 nonce 原样带入终端事件。
+func (a *App) AttachTerminalWithNonce(id, cwd, nonce string) error {
+	return a.attachTerminal(id, cwd, nonce)
+}
+
+func (a *App) attachTerminal(id, cwd, nonce string) error {
 	if id == "" {
 		return fmt.Errorf("session id required")
+	}
+	nonce = strings.TrimSpace(nonce)
+	if len(nonce) > 128 {
+		return fmt.Errorf("session nonce too long")
 	}
 	if err := a.ensureSandbox(false); err != nil {
 		return err
@@ -852,7 +867,7 @@ func (a *App) AttachTerminal(id, cwd string) error {
 		return err
 	}
 
-	sess := &termSession{id: id, cwd: cwd, conn: conn, done: make(chan struct{})}
+	sess := &termSession{id: id, cwd: cwd, nonce: nonce, conn: conn, done: make(chan struct{})}
 	a.mu.Lock()
 	a.sessions[id] = sess
 	a.mu.Unlock()
@@ -1418,13 +1433,15 @@ func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
 		}
 		a.mu.Unlock()
 		close(sess.done)
-		runtime.EventsEmit(a.ctx, "pwnbox:terminal-closed", map[string]string{"session": sess.id})
+		runtime.EventsEmit(a.ctx, "pwnbox:terminal-closed", map[string]string{
+			"session": sess.id, "nonce": sess.nonce,
+		})
 	}()
 	for {
 		frameType, payload, err := readFrame(r)
 		if err != nil {
 			runtime.EventsEmit(a.ctx, "pwnbox:terminal-error", map[string]string{
-				"session": sess.id, "data": err.Error(),
+				"session": sess.id, "nonce": sess.nonce, "data": err.Error(),
 			})
 			return
 		}
@@ -1435,7 +1452,7 @@ func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
 			continue
 		}
 		runtime.EventsEmit(a.ctx, "pwnbox:terminal", map[string]string{
-			"session": sess.id, "type": kind, "data": string(payload),
+			"session": sess.id, "nonce": sess.nonce, "type": kind, "data": string(payload),
 		})
 		if frameType == frameExit || frameType == frameError {
 			return
@@ -1733,7 +1750,7 @@ func legacyDataDir() string {
 
 // currentDataDir 决定 runtime 的 PWNBOX_HOME：
 //
-//	显式配置 > exe 同级 data\（便携包已铺好）> <默认安装位置>\data（即 ~/.helloctf\pwnbox\data）
+//	显式配置 / Windows 注册表 fallback > exe 同级 data\（便携包已铺好）> <默认安装位置>\data
 func currentDataDir() string {
 	if s := loadSettings(); strings.TrimSpace(s.DataDir) != "" {
 		return filepath.Clean(s.DataDir)
@@ -1797,14 +1814,12 @@ func (a *App) EnvStatus() EnvStatus {
 	exe, _ := os.Executable()
 	payloadDir := bundledPayloadRootFor(goruntime.GOOS, exe)
 	if exe != "" {
-		exeDir := filepath.Dir(exe)
 		st.PayloadDir = payloadDir
-		// 默认安装位置是 ~/.helloctf\pwnbox；已经装在这里时显示真实路径。
-		// 单文件安装包会把自己解到 %TEMP%\pwnbox-payload 再从那里运行，
-		// 所以绝不能把「当前 exe 目录」当成默认安装位置。
+		// 默认安装位置是 ~/.helloctf\pwnbox；settings 或 Windows 注册表已经
+		// 解析出有效安装位置时显示该环境，即使当前运行的是别处的瘦 exe。
 		st.InstallDir = defaultInstallDir()
-		if s := loadSettings(); strings.TrimSpace(s.InstallDir) != "" && samePath(s.InstallDir, exeDir) {
-			st.InstallDir = exeDir
+		if s := loadSettings(); strings.TrimSpace(s.InstallDir) != "" {
+			st.InstallDir = filepath.Clean(s.InstallDir)
 		}
 	}
 
@@ -1951,6 +1966,34 @@ func startInstalledApp(bundle, destSelf, launchExe, installDir string, pid int) 
 	return cmd.Start()
 }
 
+func installerAppSourceFor(goos, bundle, currentExe, srcDir string) (string, error) {
+	if strings.TrimSpace(bundle) != "" {
+		return filepath.Clean(bundle), nil
+	}
+	if normalizeGOOS(goos) == "windows" {
+		source := filepath.Join(srcDir, appExeNameFor(goos))
+		if !isExecutableFileFor(goos, source) {
+			return "", fmt.Errorf("安装包内缺少瘦 %s", appExeNameFor(goos))
+		}
+		return source, nil
+	}
+	return filepath.Clean(currentExe), nil
+}
+
+func installerNeedsRestart(goos, currentExe, destSelf, source string) bool {
+	if normalizeGOOS(goos) == "windows" && samePathFor(goos, currentExe, destSelf) && hasEmbeddedPayloadMarkerAt(destSelf) {
+		return true
+	}
+	return !samePathFor(goos, source, destSelf)
+}
+
+func installerDocumentNamesFor(goos string) []string {
+	if normalizeGOOS(goos) == "windows" {
+		return []string{"LICENSE", "NOTICE"}
+	}
+	return nil
+}
+
 // InstallTo 把完整分发包中的运行文件与启动资产释放到目标目录，
 // 并在目标 daemon 就绪后校验、导入包内 OCI 镜像（旧 payload 没有镜像时跳过）。
 func (a *App) InstallTo(installDir, dataDir string) (err error) {
@@ -2019,7 +2062,10 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		return fmt.Errorf("安装包里缺少启动资产（assets 目录下没有 initramfs/vmlinuz）")
 	}
 	bundle := appBundlePath()
-	selfSrc := exe
+	selfSrc, err := installerAppSourceFor(goruntime.GOOS, bundle, exe, srcDir)
+	if err != nil {
+		return err
+	}
 	destSelf := filepath.Join(installDir, appExeName())
 	launchExe := destSelf
 	runtimeSrc := filepath.Join(srcDir, runtimeFileName())
@@ -2031,7 +2077,6 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 	copyRuntime := !samePath(runtimeSrc, runtimeDst)
 	copyQemu := !samePath(qemuSrc, qemuDst)
 	if bundle != "" {
-		selfSrc = bundle
 		destSelf = filepath.Join(installDir, filepath.Base(bundle))
 		launchExe = filepath.Join(destSelf, "Contents", "MacOS", appExeName())
 		runtimeDst = filepath.Join(destSelf, "Contents", "MacOS", runtimeFileName())
@@ -2040,7 +2085,17 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		copyRuntime = false
 		copyQemu = false
 	}
-	needRestart := !samePath(selfSrc, destSelf)
+	needRestart := installerNeedsRestart(goruntime.GOOS, exe, destSelf, selfSrc)
+	documents := make([]string, 0, 2)
+	for _, name := range installerDocumentNamesFor(goruntime.GOOS) {
+		source := filepath.Join(srcDir, name)
+		if fileSize(source) <= 0 {
+			return fmt.Errorf("安装包内缺少 %s", name)
+		}
+		if !samePath(source, filepath.Join(installDir, name)) {
+			documents = append(documents, source)
+		}
+	}
 	total := int64(0)
 	if copyRuntime {
 		total += fileSize(runtimeSrc)
@@ -2051,11 +2106,14 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 	for _, f := range setupAssets {
 		total += fileSize(filepath.Join(assetsSrc, f))
 	}
+	for _, document := range documents {
+		total += fileSize(document)
+	}
 	if needRestart {
 		if bundle != "" {
 			total += dirSize(bundle)
 		} else {
-			total += fileSize(exe)
+			total += fileSize(selfSrc)
 		}
 	}
 	if total <= 0 {
@@ -2204,23 +2262,16 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		}
 	}
 
-	// 5) 记住数据目录：只写目标安装目录（或用户配置目录）。
-	//    以前这里调 saveSettings()，会把 pwnbox-settings.json 写到「当前 exe 所在目录」——
-	//    也就是用户从下载目录双击运行时的下载目录，装完还留一个脏文件在别人文件夹里。
-	settingsBackupSeen := map[string]bool{}
-	for _, settingsPath := range []string{filepath.Join(installDir, "pwnbox-settings.json"), userSettingsPath()} {
-		if strings.TrimSpace(settingsPath) == "" || settingsBackupSeen[filepath.Clean(settingsPath)] {
-			continue
-		}
-		settingsBackupSeen[filepath.Clean(settingsPath)] = true
-		if err := installTx.backupPath(settingsPath); err != nil {
-			return fmt.Errorf("备份设置失败: %w", err)
-		}
-	}
-	if err := saveSettingsIn(installDir, appSettings{DataDir: dataDir, InstallDir: installDir}); err != nil {
+	// 5) 记住数据目录：只更新目标安装目录的两个字段。读取、备份、写入
+	//    都在同一把 settingsMu 下完成，保留代理/高级设置并支持事务回滚。
+	if err := updateSettingsInWithBackup(installDir, installTx, func(next *appSettings) error {
+		next.InstallDir = filepath.Clean(installDir)
+		next.DataDir = filepath.Clean(dataDir)
+		return nil
+	}); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
-	// 6) 若安装到别处，复制裸程序或完整 .app，下次从新位置启动。
+	// 6) 若安装到别处，复制 payload 内的瘦程序或完整 .app，下次从新位置启动。
 	if needRestart {
 		if err := installTx.backupPath(destSelf); err != nil {
 			return fmt.Errorf("备份目标程序失败: %w", err)
@@ -2229,14 +2280,24 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 			if err := copyTreeProgress(bundle, destSelf, "exe", &done, emit); err != nil {
 				return fmt.Errorf("释放 %s 失败: %w", filepath.Base(bundle), err)
 			}
-		} else if err := copyFileProgress(exe, destSelf, "exe", &done, emit); err != nil {
+		} else if err := copyFileProgress(selfSrc, destSelf, "exe", &done, emit); err != nil {
 			return fmt.Errorf("释放 %s 失败: %w", appExeName(), err)
 		}
 	}
 	emit("exe", done)
 
-	// 7) 卸载脚本与 Windows 卸载项（失败不阻断安装，只是少了入口）
-	_ = registerInstall(installDir, dataDir)
+	// 7) Windows full payload 中的发布许可文件随程序一起保留。
+	for _, source := range documents {
+		destination := filepath.Join(installDir, filepath.Base(source))
+		if err := installTx.backupPath(destination); err != nil {
+			return fmt.Errorf("备份 %s 失败: %w", filepath.Base(source), err)
+		}
+		if err := copyFileProgress(source, destination, "documents", &done, emit); err != nil {
+			return fmt.Errorf("释放 %s 失败: %w", filepath.Base(source), err)
+		}
+	}
+	emit("documents", done)
+
 	// 启动服务这段可能等几十秒；有包内镜像时 emit 会把进度限制在 90%，
 	// 为后续 pwnbox:import 的 90→100 尾段留出空间。
 	emit("daemon", total)
@@ -2339,6 +2400,29 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		}
 	}
 
+	// 10) daemon 与镜像都成功后才写注册表和当前用户快捷方式。新实例启动失败时
+	// 恢复旧登记/链接；首次安装则删除刚创建的登记，避免留下指向回滚文件的过期入口。
+	integration, err := beginInstallIntegration(installDir, dataDir)
+	if err != nil {
+		return err
+	}
+	integrationCommitted := false
+	defer func() {
+		if integrationCommitted {
+			return
+		}
+		if rollbackErr := integration.rollback(); rollbackErr != nil {
+			if err == nil {
+				err = fmt.Errorf("Windows 安装集成回滚失败：%w", rollbackErr)
+			} else {
+				err = fmt.Errorf("%v；Windows 安装集成回滚失败：%w", err, rollbackErr)
+			}
+		}
+	}()
+	if err := integration.apply(); err != nil {
+		return err
+	}
+
 	if needRestart {
 		// 带上旧进程 PID：新实例会先等这里退出再初始化（单实例锁才不会把自己挡掉），
 		// 同时避开「旧 daemon 还没释放端口，新实例已开始探测」的竞态。
@@ -2347,7 +2431,9 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		}
 	}
 
-	// daemon、镜像、偏好和新实例启动都成功后，才丢弃旧文件备份。
+	// daemon、镜像、偏好、Windows 集成和新实例启动都成功后，才丢弃旧文件备份。
+	integration.commit()
+	integrationCommitted = true
 	installTx.commit()
 	installCommitted = true
 	if control != nil {
@@ -2443,9 +2529,10 @@ func (a *App) switchDataDir(dir string) error {
 
 	old := currentDataDir()
 	if samePath(old, dir) {
-		s := loadSettings()
-		s.DataDir = dir
-		return saveSettings(s)
+		return updateSettings(func(s *appSettings) error {
+			s.DataDir = dir
+			return nil
+		})
 	}
 	if dataDirPathsOverlap(old, dir) {
 		return fmt.Errorf("新旧数据目录不能互相包含：%s ↔ %s", old, dir)
@@ -2502,9 +2589,10 @@ func (a *App) switchDataDir(dir string) error {
 		}
 	}
 
-	s := loadSettings()
-	s.DataDir = dir
-	if err := saveSettings(s); err != nil {
+	if err := updateSettings(func(s *appSettings) error {
+		s.DataDir = dir
+		return nil
+	}); err != nil {
 		return err
 	}
 	// 新目录没有自己的 daemon.addr，清掉内存里的健康缓存重新探测

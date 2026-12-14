@@ -3,6 +3,8 @@ package image
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"pwnbox/runtime/pkg/image/oci"
 )
@@ -25,6 +28,7 @@ func TestStreamBlobToStore_RangeResumeHTTP(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") == "bytes=40-" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 40-%d/%d", len(payload)-1, len(payload)))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(payload[40:])
 			return
@@ -321,4 +325,295 @@ func newPullTestServer(t *testing.T, manifest oci.Manifest, payload []byte, need
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func TestRegistryOfflinePullMakesNoRequests(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ref, err := ParseImageReference("example/image:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	reg := NewRegistry(WithMirrors([]RegistryMirror{{Name: "test", Host: srv.URL}}))
+	_, err = reg.PullReference(context.Background(), ref, store, nil)
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") {
+		t.Fatalf("offline PullReference error = %v", err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("offline PullReference made %d requests", got)
+	}
+}
+
+func TestRegistryRejectsManifestDescriptorsBeforeBlobRequest(t *testing.T) {
+	validConfig := oci.Descriptor{Digest: oci.FromBytes([]byte("config")), Size: 6}
+	validLayer := oci.Descriptor{Digest: oci.FromBytes([]byte("layer")), Size: 5}
+	tests := []struct {
+		name     string
+		manifest oci.Manifest
+		want     string
+	}{
+		{
+			name: "config digest traversal",
+			manifest: oci.Manifest{Config: oci.Descriptor{
+				Digest: oci.FromString("sha256:../../outside"), Size: 1,
+			}},
+			want: "config descriptor digest",
+		},
+		{
+			name: "layer digest traversal",
+			manifest: oci.Manifest{Config: validConfig, Layers: []oci.Descriptor{
+				{Digest: oci.FromString("sha256:..\\outside"), Size: 1},
+			}},
+			want: "layer 1 descriptor digest",
+		},
+		{
+			name: "negative size",
+			manifest: oci.Manifest{Config: oci.Descriptor{
+				Digest: validConfig.Digest, Size: -1,
+			}},
+			want: "size is negative",
+		},
+		{
+			name: "unreasonable layer size",
+			manifest: oci.Manifest{Config: validConfig, Layers: []oci.Descriptor{
+				{Digest: validLayer.Digest, Size: maxRegistryLayerBytes + 1},
+			}},
+			want: "exceeds limit",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var blobRequests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.Contains(r.URL.Path, "/manifests/"):
+					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+					_ = json.NewEncoder(w).Encode(tc.manifest)
+				case strings.Contains(r.URL.Path, "/blobs/"):
+					blobRequests.Add(1)
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			store, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := NewRegistry()
+			_, err = reg.pullFromIntoStoreWithAuth(context.Background(), RegistryMirror{Name: "test", Host: srv.URL}, "test/image", "latest", store, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("manifest validation error = %v, want containing %q", err, tc.want)
+			}
+			if got := blobRequests.Load(); got != 0 {
+				t.Fatalf("invalid manifest caused %d blob requests", got)
+			}
+		})
+	}
+}
+
+func TestRegistryAttemptDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry(WithRegistryTimeouts(40*time.Millisecond, time.Second))
+	start := time.Now()
+	_, err := reg.fetchManifestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", "latest", "", nil)
+	if err == nil {
+		t.Fatal("expected attempt deadline error")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("attempt deadline took %s", elapsed)
+	}
+}
+
+func TestRegistryBodyIdleDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		_, _ = w.Write([]byte(`{"schemaVersion":2,`))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry(WithRegistryTimeouts(time.Second, 40*time.Millisecond))
+	start := time.Now()
+	_, err := reg.fetchManifestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", "latest", "", nil)
+	if err == nil || (!strings.Contains(err.Error(), "idle timeout") && !strings.Contains(err.Error(), "closed response body")) {
+		t.Fatalf("body idle error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("body idle deadline took %s", elapsed)
+	}
+}
+
+func TestRegistryBackoffStopsOnCancellation(t *testing.T) {
+	requestSeen := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requestSeen <- struct{}{}:
+		default:
+		}
+		http.Error(w, "retry", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	payload := []byte("blob")
+	dgst := oci.FromBytes(payload)
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- reg.streamBlobToStoreWithRetryWithClientAuth(ctx, reg.client, srv.URL, "test/image", dgst, "", nil, store, nil, int64(len(payload)))
+	}()
+	<-requestSeen
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retry cancellation error = %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("retry cancellation took %s", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retry backoff did not exit after cancellation")
+	}
+}
+
+func TestRegistryTransientFailurePreservesPartAndResumes(t *testing.T) {
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	dgst := oci.FromBytes(payload)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Range") == "" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+			_, _ = w.Write(payload[:12])
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}
+		if got, want := r.Header.Get("Range"), "bytes=12-"; got != want {
+			t.Errorf("Range = %q, want %q", got, want)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 12-%d/%d", len(payload)-1, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[12:])
+	}))
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry()
+	if err := reg.streamBlobToStoreWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", dgst, "", nil, store, nil, int64(len(payload))); err == nil {
+		t.Fatal("first interrupted request succeeded")
+	}
+	part, err := os.ReadFile(store.TempBlobPath(dgst))
+	if err != nil || string(part) != string(payload[:12]) {
+		t.Fatalf("preserved part = %q, %v", part, err)
+	}
+	if err := reg.streamBlobToStoreWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", dgst, "", nil, store, nil, int64(len(payload))); err != nil {
+		t.Fatalf("resumed request: %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("requests = %d, want 2", got)
+	}
+}
+
+func TestRegistryBlobAttemptDeadlineOnlyBoundsHeaders(t *testing.T) {
+	payload := []byte("slow but continuously flowing body")
+	dgst := oci.FromBytes(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		for _, b := range payload {
+			_, _ = w.Write([]byte{b})
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(WithRegistryTimeouts(30*time.Millisecond, 100*time.Millisecond))
+	start := time.Now()
+	if err := reg.streamBlobToStoreWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", dgst, "", nil, store, nil, int64(len(payload))); err != nil {
+		t.Fatalf("slow streaming body failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed <= 30*time.Millisecond {
+		t.Fatalf("test body completed too quickly: %s", elapsed)
+	}
+}
+
+func TestRegistryDigestManifestVerifiesBodySizeAndSHA(t *testing.T) {
+	configData := []byte(`{"architecture":"amd64","os":"linux"}`)
+	configDigest := oci.FromBytes(configData)
+	manifest := oci.Manifest{Config: oci.Descriptor{
+		MediaType: "application/vnd.oci.image.config.v1+json",
+		Digest:    configDigest,
+		Size:      int64(len(configData)),
+	}}
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := oci.FromBytes(body)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry()
+	if _, err := reg.fetchManifestByDigestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", digest, "", nil, int64(len(body))); err != nil {
+		t.Fatalf("valid digest manifest rejected: %v", err)
+	}
+	if _, err := reg.fetchManifestByDigestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", digest, "", nil, int64(len(body)+1)); err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("size mismatch error = %v", err)
+	}
+	wrongDigest := oci.FromBytes(append(append([]byte(nil), body...), '\n'))
+	if _, err := reg.fetchManifestByDigestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", wrongDigest, "", nil, int64(len(body))); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("digest mismatch error = %v", err)
+	}
+}
+
+func TestParseRegistryContentRange(t *testing.T) {
+	start, end, total, err := parseRegistryContentRange("bytes 40-99/128")
+	if err != nil || start != 40 || end != 99 || total != 128 {
+		t.Fatalf("parseRegistryContentRange = %d, %d, %d, %v", start, end, total, err)
+	}
+	for _, value := range []string{"", "items 0-1/2", "bytes 9-2/10", "bytes 0-10/10", "bytes 0-1/*"} {
+		if _, _, _, err := parseRegistryContentRange(value); err == nil {
+			t.Errorf("parseRegistryContentRange(%q) succeeded", value)
+		}
+	}
 }

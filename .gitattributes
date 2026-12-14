@@ -6,6 +6,9 @@
 *.cmd  text eol=crlf
 *.ps1  text eol=crlf
 
+# Wails 生成文件保留生成器输出的空白与权限语义
+app/frontend/wailsjs/** whitespace=-blank-at-eol
+
 # 二进制资源不做换行转换
 *.png   binary
 *.jpg   binary

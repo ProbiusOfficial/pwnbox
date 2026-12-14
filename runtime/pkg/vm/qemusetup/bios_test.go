@@ -52,7 +52,7 @@ func TestBIOSDirArgsARM64UEFIAndEnvOverride(t *testing.T) {
 	if got := BIOSDirArgs(filepath.Join(binDir, "qemu-system-aarch64")); len(got) != 2 || got[1] != fwDir {
 		t.Fatalf("无固件的覆盖目录应忽略并回落: %v", got)
 	}
-	if err := os.WriteFile(filepath.Join(override, "bios-256k.bin"), []byte("bios"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(override, "edk2-aarch64-code.fd"), []byte("uefi"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if got := BIOSDirArgs(filepath.Join(binDir, "qemu-system-aarch64")); len(got) != 2 || got[1] != override {

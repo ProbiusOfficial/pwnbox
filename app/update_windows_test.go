@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,34 @@ import (
 	"testing"
 	"unsafe"
 )
+
+func TestUpdateTargetDirPrefersInstalledAndPreservesPortable(t *testing.T) {
+	root := t.TempDir()
+	current := filepath.Join(root, "downloads")
+	installed := filepath.Join(root, "installed")
+	registered := filepath.Join(root, "registered")
+	for _, dir := range []string{current, installed, registered} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(installed, appExeName()), []byte("installed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(registered, appExeName()), []byte("registered"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := appSettings{InstallDir: installed}
+	if got := selectUpdateTargetDir(current, settings, registered, false); got != installed {
+		t.Fatalf("有效设置安装目录 = %q, want %q", got, installed)
+	}
+	if got := selectUpdateTargetDir(current, appSettings{}, registered, false); got != registered {
+		t.Fatalf("有效注册安装目录 = %q, want %q", got, registered)
+	}
+	if got := selectUpdateTargetDir(current, settings, registered, true); got != current {
+		t.Fatalf("便携上下文 = %q, want current %q", got, current)
+	}
+}
 
 func TestShellExecuteInfoLayout(t *testing.T) {
 	got := unsafe.Sizeof(shellExecuteInfoW{})
@@ -83,6 +112,92 @@ func TestParseUpdateApplyRequest(t *testing.T) {
 		if got := parseUpdateApplyRequest([]string{"--apply-update-wait=" + bad}).waitPID; got != 0 {
 			t.Fatalf("非法 waitPID %q 应归零，实际 %d", bad, got)
 		}
+	}
+}
+
+func TestApplyUpdateElevatedUsesInstalledHelper(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "install")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(target, appExeName())
+	if err := os.WriteFile(helper, []byte("trusted-old-helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staging := filepath.Join(root, "pwnbox-update-123")
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(staging, appExeName())
+	if err := os.WriteFile(next, []byte("staged-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	old := shellExecuteRunAsHook
+	var gotFile, gotParams, gotDir string
+	shellExecuteRunAsHook = func(file, params, workDir string) error {
+		gotFile, gotParams, gotDir = file, params, workDir
+		return nil
+	}
+	t.Cleanup(func() { shellExecuteRunAsHook = old })
+
+	if err := applyUpdateElevatedWithSHA(next, target, sum([]byte("staged-data"))); err != nil {
+		t.Fatalf("applyUpdateElevated: %v", err)
+	}
+	if gotFile != helper {
+		t.Fatalf("runas helper = %q, want installed helper %q", gotFile, helper)
+	}
+	if gotFile == next {
+		t.Fatal("TEMP staged next 不能直接作为 runas helper")
+	}
+	if gotDir != target {
+		t.Fatalf("runas 工作目录 = %q, want %q", gotDir, target)
+	}
+	if !strings.Contains(gotParams, "--apply-update-from=") || !strings.Contains(gotParams, quoteArg(next)) {
+		t.Fatalf("runas 参数未携带 staged next: %s", gotParams)
+	}
+	if !strings.Contains(gotParams, "--apply-update-sha256=") {
+		t.Fatalf("runas 参数缺少数据校验值: %s", gotParams)
+	}
+
+	if err := os.WriteFile(next, []byte("tampered-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotFile = ""
+	if err := applyUpdateElevatedWithSHA(next, target, sum([]byte("staged-data"))); err == nil {
+		t.Fatal("staged next 被篡改后应按 manifest SHA 拒绝")
+	}
+	if gotFile != "" {
+		t.Fatal("校验失败时不应请求 UAC")
+	}
+}
+
+func TestReplaceExeFallsBackWhenReplaceFileWUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, appExeName())
+	next := filepath.Join(dir, "next.exe")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := replaceFileWHook
+	called := false
+	replaceFileWHook = func(string, string, string) error {
+		called = true
+		return errors.New("ReplaceFileW unavailable")
+	}
+	t.Cleanup(func() { replaceFileWHook = old })
+	if err := replaceExe(target, next); err != nil {
+		t.Fatalf("replaceExe fallback: %v", err)
+	}
+	if !called {
+		t.Fatal("测试未进入 ReplaceFileW 路径")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "new" {
+		t.Fatalf("fallback 替换结果 = %q, err=%v", got, err)
 	}
 }
 
