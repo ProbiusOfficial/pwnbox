@@ -7,7 +7,7 @@
           "files": [
             {
               "path": "runtime_windows_amd64.exe",
-              "sha256": "b1a4c549afe133bbf10e25a28097c946fdd17dc51de4af37f758e6c7d6777fd9",
+              "sha256": "d3ddce57779082bb99038ebdcb07575b45a137f0f0493949418c6caf896bd063",
               "size": 28692480
             }
           ],
@@ -17,8 +17,8 @@
             "windows-amd64"
           ],
           "required": true,
-          "sha256": "130955f7481225b2925efbd0a2f351de1e284f6d0586000608196c3d57a4921b",
-          "size": 18153208,
+          "sha256": "46af90dc518b48fc6d22002ef70258b4f62703b583a6f1d9e09421729712a7ed",
+          "size": 18152462,
           "target": "install",
           "tier": 1,
           "version": "1.0.5"
@@ -1130,7 +1130,7 @@
       "files": [
         {
           "path": "runtime_windows_amd64.exe",
-          "sha256": "b1a4c549afe133bbf10e25a28097c946fdd17dc51de4af37f758e6c7d6777fd9",
+          "sha256": "d3ddce57779082bb99038ebdcb07575b45a137f0f0493949418c6caf896bd063",
           "size": 28692480
         }
       ],
@@ -1140,8 +1140,8 @@
         "windows-amd64"
       ],
       "required": true,
-      "sha256": "130955f7481225b2925efbd0a2f351de1e284f6d0586000608196c3d57a4921b",
-      "size": 18153208,
+      "sha256": "46af90dc518b48fc6d22002ef70258b4f62703b583a6f1d9e09421729712a7ed",
+      "size": 18152462,
       "target": "install",
       "tier": 1,
       "version": "1.0.5"
