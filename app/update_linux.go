@@ -14,6 +14,10 @@ import (
 // 与 macOS 一致，直接说明原因和可操作的替代方案；next 会随 staging 一起被清理，
 // 不要把它当成保留给用户的安装包路径。
 func applyUpdateElevated(next, dir string) error {
+	return applyUpdateElevatedWithSHA(next, dir, "")
+}
+
+func applyUpdateElevatedWithSHA(next, dir, expectedSHA256 string) error {
 	return errors.New("Linux 下不自动提权替换；请将程序移到用户可写目录（如 ~/.local/bin 或 ~/.helloctf/pwnbox）后重试，或从 Release 下载新版本手动覆盖")
 }
 

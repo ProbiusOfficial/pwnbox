@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -713,6 +714,68 @@ func manifestCachePath() string {
 	return filepath.Join(dataRoot, "run", "manifest.json")
 }
 
+const manifestMemoryTTL = 3 * time.Second
+
+type manifestMemoryEntry struct {
+	manifest *ManifestV3
+	expires  time.Time
+}
+
+type manifestLoadCall struct {
+	done     chan struct{}
+	manifest *ManifestV3
+	err      error
+}
+
+var manifestMemory = struct {
+	sync.Mutex
+	entries  map[string]manifestMemoryEntry
+	inflight map[string]*manifestLoadCall
+}{
+	entries:  make(map[string]manifestMemoryEntry),
+	inflight: make(map[string]*manifestLoadCall),
+}
+
+// manifestLoadKey 把网络地址、磁盘缓存位置和离线开关都纳入缓存身份。
+// 测试和多数据目录运行不会共享一份可能过期的内存结果。
+func manifestLoadKey() string {
+	_, dataRoot := componentRoots()
+	return strings.Join([]string{
+		updateManifestURL(),
+		filepath.Join(dataRoot, "run", "manifest.json"),
+		strconv.FormatBool(offlineMode()),
+	}, "\x00")
+}
+
+func cloneManifest(m *ManifestV3) *ManifestV3 {
+	if m == nil {
+		return nil
+	}
+	clone := *m
+	clone.App.Patches = append([]ManifestPatch(nil), m.App.Patches...)
+	clone.Components = make([]ManifestComponent, len(m.Components))
+	for i := range m.Components {
+		clone.Components[i] = m.Components[i]
+		clone.Components[i].Platforms = append([]string(nil), m.Components[i].Platforms...)
+		clone.Components[i].Files = append([]ManifestFile(nil), m.Components[i].Files...)
+	}
+	if m.Channels != nil {
+		clone.Channels = make(map[string]json.RawMessage, len(m.Channels))
+		for key, raw := range m.Channels {
+			clone.Channels[key] = append(json.RawMessage(nil), raw...)
+		}
+	}
+	clone.rawJSON = append([]byte(nil), m.rawJSON...)
+	return &clone
+}
+
+// resetManifestMemoryCache 只用于测试和切换数据源后的显式失效。
+func resetManifestMemoryCache() {
+	manifestMemory.Lock()
+	manifestMemory.entries = make(map[string]manifestMemoryEntry)
+	manifestMemory.Unlock()
+}
+
 // lastManifestErr 记录最近一次清单加载失败的原因。
 // 以前非法清单 / 缓存损坏只会得到「空列表」，界面上就一句「没有可用清单」，
 // 既误导（内置快照其实能用）又没法定位，所以这里把每一级的失败原因留给人看。
@@ -738,14 +801,68 @@ func (a *App) ComponentsError() string {
 // 保证断网、没网、企业代理全都挡不住组件列表。schema 3 的空组件清单
 // 视为失败；schema 4 缺少当前 channel 时保留该清单，让调用方明确处理
 // “当前平台未发布”，不再回落到其它平台。
+//
+// 同一数据源在短 TTL 内只保留一份内存结果；并发调用共享同一个加载调用，
+// 避免 CheckUpdate、组件页和后台自检同时打出多个 manifest 请求。
 func loadManifest() (*ManifestV3, error) {
+	key := manifestLoadKey()
+	now := time.Now()
+
+	manifestMemory.Lock()
+	for cachedKey, entry := range manifestMemory.entries {
+		if !now.Before(entry.expires) {
+			delete(manifestMemory.entries, cachedKey)
+		}
+	}
+	if entry, ok := manifestMemory.entries[key]; ok {
+		if now.Before(entry.expires) {
+			m := cloneManifest(entry.manifest)
+			manifestMemory.Unlock()
+			setManifestErr("")
+			return m, nil
+		}
+		delete(manifestMemory.entries, key)
+	}
+	if call, ok := manifestMemory.inflight[key]; ok {
+		manifestMemory.Unlock()
+		<-call.done
+		if call.err == nil {
+			setManifestErr("")
+		}
+		return cloneManifest(call.manifest), call.err
+	}
+	call := &manifestLoadCall{done: make(chan struct{})}
+	manifestMemory.inflight[key] = call
+	manifestMemory.Unlock()
+
+	m, err := loadManifestUncached()
+
+	manifestMemory.Lock()
+	call.manifest = cloneManifest(m)
+	call.err = err
+	if err == nil && m != nil {
+		manifestMemory.entries[key] = manifestMemoryEntry{
+			manifest: cloneManifest(m),
+			expires:  time.Now().Add(manifestMemoryTTL),
+		}
+	}
+	delete(manifestMemory.inflight, key)
+	close(call.done)
+	manifestMemory.Unlock()
+
+	return cloneManifest(m), err
+}
+
+func loadManifestUncached() (*ManifestV3, error) {
 	var reasons []string
 
 	if !offlineMode() {
 		if m, err := downloadManifest(); err == nil {
 			if raw, jerr := manifestCacheBytes(*m); jerr == nil {
-				_ = os.MkdirAll(filepath.Dir(manifestCachePath()), 0o755)
-				_ = os.WriteFile(manifestCachePath(), raw, 0o644)
+				if err := writeManifestCacheAtomic(manifestCachePath(), raw); err != nil {
+					// 缓存失败不应掩盖已经验证过的网络清单；下次启动仍可再次尝试。
+					logAppError("清单缓存写入失败: " + err.Error())
+				}
 			}
 			setManifestErr("")
 			return m, nil
@@ -770,6 +887,41 @@ func loadManifest() (*ManifestV3, error) {
 	setManifestErr(msg)
 	logAppError("清单加载失败: " + msg)
 	return nil, errors.New(msg)
+}
+
+// writeManifestCacheAtomic 先写同目录临时文件并同步，再 rename 替换正式缓存。
+// 这样进程在写入中途退出时，读者只会看到完整旧文件或完整新文件。
+func writeManifestCacheAtomic(path string, raw []byte) error {
+	path = filepath.Clean(path)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".manifest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 // logAppError 把失败原因追加到 <数据目录>\run\app.log，事后能查。
@@ -903,6 +1055,83 @@ func componentSingleFileBaseDir(comp *ManifestComponent) string {
 		return ""
 	}
 	return componentBaseDir(comp.Target)
+}
+
+func imageRefInDataDir(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return containerImg
+	}
+	if raw, err := os.ReadFile(filepath.Join(dataDir, "pwnbox-image")); err == nil {
+		if ref := strings.TrimSpace(string(raw)); ref != "" {
+			return ref
+		}
+	}
+	return containerImg
+}
+
+func imageNamePathOK(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsRune(name, '\x00') || strings.Contains(name, "\\") {
+		return false
+	}
+	parts := strings.Split(name, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		if !strings.Contains(part, ":") {
+			continue
+		}
+		// registry host:port 只允许出现在第一段，且端口必须是数字；
+		// 其它段的冒号在 Windows 上可能是 ADS，拒绝。
+		if i != 0 || strings.Count(part, ":") != 1 {
+			return false
+		}
+		hostPort := strings.SplitN(part, ":", 2)
+		if hostPort[0] == "" || hostPort[1] == "" {
+			return false
+		}
+		for _, r := range hostPort[1] {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// imageManifestPathForRef 只认 runtime 为当前 ref 写入的那一份 manifest。
+// 例如 pwnbox/pwn:ubuntu24 对应 images/manifests/pwnbox/pwn/ubuntu24.json；
+// 不能用 images/manifests 下的任意 JSON 代替当前 ref。
+func imageManifestPathForRef(dataDir, ref string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.Contains(ref, "://") || strings.ContainsRune(ref, '\x00') || strings.Contains(ref, "\\") {
+		return ""
+	}
+	lastSlash := strings.LastIndexByte(ref, '/')
+	lastColon := strings.LastIndexByte(ref, ':')
+	name, tag := ref, "latest"
+	if lastColon > lastSlash {
+		name, tag = ref[:lastColon], ref[lastColon+1:]
+	}
+	if !imageNamePathOK(name) || !manifestRelativePathOK(tag) {
+		return ""
+	}
+	root := filepath.Join(dataDir, "images", "manifests")
+	candidate := filepath.Join(root, filepath.FromSlash(name), tag+".json")
+	rootAbs, err1 := filepath.Abs(root)
+	candidateAbs, err2 := filepath.Abs(candidate)
+	if err1 != nil || err2 != nil || !isInside(rootAbs, candidateAbs) {
+		return ""
+	}
+	st, err := os.Lstat(candidate)
+	if err != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	return candidate
 }
 
 // isWindowsOnlyAsset 只用于 schema 3 旧清单的包内容兜底。
@@ -1121,12 +1350,12 @@ func checkComponentFiles(comp *ManifestComponent) (present, diff bool, why strin
 		if !componentMatchesCurrentPlatform(comp) && !componentIsLegacyShared(comp) {
 			return false, false, componentPlatformError(comp).Error()
 		}
-		// 不再写死 pwnbox/pwn/ubuntu24.json：镜像 tag 升版本时那一行会让「已导入」变成「缺失」，
-		// 用户每次启动都被要求重新导入 545MB。
-		if p := imageManifestPathIn(base); p != "" {
+		_, dataRoot := componentRoots()
+		ref := imageRefInDataDir(dataRoot)
+		if p := imageManifestPathForRef(dataRoot, ref); p != "" {
 			return true, false, ""
 		}
-		return false, false, "镜像未导入"
+		return false, false, fmt.Sprintf("镜像 %s 未导入", ref)
 	}
 	if comp.Kind == "file" {
 		base = componentSingleFileBaseDir(comp)
@@ -1231,8 +1460,21 @@ func (a *App) ComponentsStatus() []ComponentStatus {
 	if err != nil {
 		return nil
 	}
+	return a.componentsStatusFromManifest(m)
+}
+
+// componentsStatusFromManifest 计算组件状态时不再加载清单。
+// CheckUpdate 把已经选中的同一份 manifest 传进来，避免一次检查触发第二次联网，
+// 也避免状态计算期间远端清单换版造成组件与应用版本漂移。
+func (a *App) componentsStatusFromManifest(m *ManifestV3) []ComponentStatus {
+	if m == nil {
+		return nil
+	}
+	// 选择平台时会给组件写入 manifestSchema；先复制一份，调用方持有的
+	// 已加载 manifest 保持只读，便于并发状态计算和事务复用。
+	m = cloneManifest(m)
 	// 更新检查用的清单可以只有 app 节点；但“列组件”没有组件就等于失败，
-	// 这时改用手上的内置快照（而不是把空列表丢给界面）。
+	// 这时改用手上的内置快照（而不是把空列表丢给界面）。这是本地解析，不会联网。
 	if len(m.Components) == 0 && m.Schema < 4 {
 		emb, eerr := parseEmbeddedManifest()
 		if eerr != nil {
@@ -2062,13 +2304,15 @@ func (a *App) ImportComponent(id, path string) (result string, err error) {
 // verifyComponentFiles 逐文件比对，返回缺失与不一致两组（都不为空说明包能用但版本存疑）。
 func verifyComponentFiles(comp *ManifestComponent) (missing, mismatched []string) {
 	base := componentBaseDir(comp.Target)
+	bufp := fileHashBufferPool.Get().(*[]byte)
+	defer fileHashBufferPool.Put(bufp)
 	for _, f := range comp.Files {
 		p := safeJoin(base, f.Path)
 		if p == "" {
 			missing = append(missing, f.Path)
 			continue
 		}
-		got, err := fileSHASum(p)
+		got, err := fileSHASumWithBuffer(p, *bufp)
 		if err != nil {
 			missing = append(missing, f.Path)
 			continue

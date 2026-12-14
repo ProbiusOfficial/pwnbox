@@ -17,6 +17,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -31,6 +32,16 @@ const (
 	updateModeManual      = "manual"
 	updateModeUnsupported = "unsupported"
 )
+
+var manifestHTTPRequests atomic.Int64
+
+func manifestRequestCount() int64 {
+	return manifestHTTPRequests.Load()
+}
+
+func resetManifestRequestCount() {
+	manifestHTTPRequests.Store(0)
+}
 
 func updateManifestURL() string {
 	if v := strings.TrimSpace(os.Getenv("PWNBOX_UPDATE_URL")); v != "" {
@@ -420,9 +431,10 @@ func downloadManifest() (*ManifestV3, error) {
 	}
 	req.Header.Set("User-Agent", fetchUA())
 	req.Header.Set("Accept", "application/json")
-	// 清单和资产共用同一套代理与重定向策略，避免清单能下、资产却在 302 后失效。
+	// 清单和资产共用同一套动态代理与重定向策略，避免清单能下、资产却在 302 后失效。
 	client := newFetchClient()
 	client.Timeout = 20 * time.Second
+	manifestHTTPRequests.Add(1)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("无法连接更新服务器：%s", redactProxyText(err.Error()))
@@ -550,10 +562,26 @@ func (a *App) CheckUpdate() UpdateStatus {
 }
 
 func (a *App) checkUpdateIn(dir string) UpdateStatus {
+	st, _ := a.checkUpdateInWithManifest(dir)
+	return st
+}
+
+// checkUpdateInWithManifest 返回状态计算实际使用的 manifest。调用方若要进行更新，
+// 必须继续传递这个指针，不能为了“再确认一次”重新 loadManifest。
+func (a *App) checkUpdateInWithManifest(dir string) (UpdateStatus, *ManifestV3) {
 	st := UpdateStatus{Current: appVersion, UpdateMode: updateModeUnsupported}
 	m, err := loadManifest()
 	if err != nil {
 		st.Note = err.Error()
+		return st, nil
+	}
+	return a.updateStatusFromManifest(dir, m), m
+}
+
+func (a *App) updateStatusFromManifest(dir string, m *ManifestV3) UpdateStatus {
+	st := UpdateStatus{Current: appVersion, UpdateMode: updateModeUnsupported}
+	if m == nil {
+		st.Note = "清单为空"
 		return st
 	}
 	if m.Schema >= 4 && m.channelKey == "" {
@@ -613,8 +641,8 @@ func (a *App) checkUpdateIn(dir string) UpdateStatus {
 		st.Note = "安装目录不可写；更新时会按当前平台能力请求授权或提示手动替换"
 	}
 
-	// 顺带提示组件落后情况，不阻塞应用更新。
-	if comps := a.ComponentsStatus(); comps != nil {
+	// 顺带提示组件落后情况，不阻塞应用更新；复用当前 manifest，不再联网。
+	if comps := a.componentsStatusFromManifest(m); comps != nil {
 		for _, c := range comps {
 			if c.State == "outdated" || c.State == "missing" {
 				st.Components++
@@ -656,20 +684,21 @@ func (a *App) ApplyUpdate() error {
 }
 
 func (a *App) applyUpdateTo(dir string, restart bool) error {
-	st := a.checkUpdateIn(dir)
+	st, m := a.checkUpdateInWithManifest(dir)
 	if !st.HasUpdate {
 		if st.Note != "" {
 			return errors.New(st.Note)
 		}
 		return errors.New("已是最新版本")
 	}
-	m, err := loadManifest()
-	if err != nil {
-		return err
+	if m == nil {
+		return errors.New("清单为空")
 	}
 	if dir == "" {
 		return errors.New("无法定位安装目录")
 	}
+	// m 是本次检查已经选中的 channel；后续下载、补丁选择、校验和替换
+	// 都以它为准，不再次读取远端清单。
 	if !updateManifestAppMatches(m, goruntime.GOOS, goruntime.GOARCH) {
 		return fmt.Errorf("更新资产 %s 不适用于当前平台 %s/%s", m.App.Asset, goruntime.GOOS, goruntime.GOARCH)
 	}
@@ -677,35 +706,42 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 	if mode == updateModeUnsupported {
 		return errors.New("当前平台暂不支持应用内更新，请从 Release 手动安装")
 	}
+	selectedApp := m.App
 
 	// 归档包和显式 manual 通道只保存发布物，不进入裸 binary replace。
 	writable := mode == updateModeInPlace && dirWritable(dir)
 	staging := filepath.Join(dir, ".update")
 	if !writable {
-		staging = filepath.Join(os.TempDir(), fmt.Sprintf("pwnbox-update-%d", os.Getpid()))
-	}
-	_ = os.RemoveAll(staging)
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		return err
+		// TEMP 是用户可写的，使用随机私有子目录，避免可预测路径被预先占位。
+		var err error
+		staging, err = os.MkdirTemp(os.TempDir(), "pwnbox-update-")
+		if err != nil {
+			return err
+		}
+	} else {
+		_ = os.RemoveAll(staging)
+		if err := os.MkdirAll(staging, 0o755); err != nil {
+			return err
+		}
 	}
 	defer os.RemoveAll(staging)
 
 	target := updateExecutablePathForDir(dir)
 	nextName := filepath.Base(target)
-	if updateAppIsArchive(m.App) {
-		nextName = filepath.Base(updateAssetBase(m.App.Asset))
-		if ext := updateAppArtifactExtension(m.App); ext != "" && filepath.Ext(nextName) == "" {
+	if updateAppIsArchive(selectedApp) {
+		nextName = filepath.Base(updateAssetBase(selectedApp.Asset))
+		if ext := updateAppArtifactExtension(selectedApp); ext != "" && filepath.Ext(nextName) == "" {
 			nextName += ext
 		}
 	}
 	next := filepath.Join(staging, nextName)
 
 	prepared := false
-	if st.PatchAsset != "" && mode == updateModeInPlace && !updateAppIsArchive(m.App) {
+	if st.PatchAsset != "" && mode == updateModeInPlace && !updateAppIsArchive(selectedApp) {
 		a.emitUpdate("download", 0, "下载差分补丁")
 		patchPath := filepath.Join(staging, "delta.bsdiff")
 		sum := ""
-		for _, p := range m.App.Patches {
+		for _, p := range selectedApp.Patches {
 			if p.Asset == st.PatchAsset && updatePatchMatchesManifest(m, p, goruntime.GOOS, goruntime.GOARCH) {
 				sum = p.Sha256
 				break
@@ -726,7 +762,7 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 
 	if !prepared {
 		a.emitUpdate("download", 0, "下载完整程序")
-		if err := fetchAsset(m.App.Asset, next, m.App.Sha256, m.App.Size, func(pct int, _, _ int64) {
+		if err := fetchAsset(selectedApp.Asset, next, selectedApp.Sha256, selectedApp.Size, func(pct int, _, _ int64) {
 			a.emitUpdate("download", pct, "下载完整程序")
 		}); err != nil {
 			return err
@@ -735,14 +771,14 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 
 	a.emitUpdate("verify", 80, "校验新版本")
 	got, err := fileSHASum(next)
-	if err != nil || !strings.EqualFold(got, m.App.Sha256) {
+	if err != nil || !strings.EqualFold(got, selectedApp.Sha256) {
 		return errors.New("新版本校验失败，已中止")
 	}
 
-	if mode == updateModeManual || updateAppIsArchive(m.App) {
+	if mode == updateModeManual || updateAppIsArchive(selectedApp) {
 		a.emitUpdate("install", 90, "保存完整更新包")
-		assetForSave := m.App.Asset
-		if ext := updateAppArtifactExtension(m.App); ext != "" && updateArtifactExtension(assetForSave) == "" {
+		assetForSave := selectedApp.Asset
+		if ext := updateAppArtifactExtension(selectedApp); ext != "" && updateArtifactExtension(assetForSave) == "" {
 			assetForSave += ext
 		}
 		savedTo, saveErr := preserveUpdateArtifact(next, assetForSave)
@@ -757,14 +793,14 @@ func (a *App) applyUpdateTo(dir string, restart bool) error {
 	a.emitUpdate("install", 90, "替换主程序")
 	if !writable {
 		// 目标目录只读：仅裸 binary 走平台提权助手。
-		if err := applyUpdateElevated(next, dir); err != nil {
+		if err := applyUpdateElevatedWithSHA(next, dir, selectedApp.Sha256); err != nil {
 			return fmt.Errorf("当前安装目录不可写（%s），自动更新未完成：%w", dir, err)
 		}
 		a.emitUpdate("install", 95, "已请求管理员授权，请在系统弹窗中确认")
 		// 立即退出，让提权助手能在旧进程释放文件句柄后完成替换。
 		os.Exit(0)
 	}
-	if err := replaceExe(target, next); err != nil {
+	if err := replaceExeWithSHA(target, next, selectedApp.Sha256); err != nil {
 		return err
 	}
 
@@ -800,45 +836,110 @@ func applyPatchTo(current, patchPath, out string) error {
 // 落盘走「临时文件 + rename」，不在目标路径上直接 truncate：
 // 中途断电/被杀时，目标要么是旧版要么是新版，不会是半个可执行文件。
 func replaceExe(target, next string) error {
+	return replaceExeWithSHA(target, next, "")
+}
+
+func replaceExeWithSHA(target, next, expectedSHA256 string) error {
+	if strings.TrimSpace(expectedSHA256) != "" {
+		got, err := fileSHASum(next)
+		if err != nil {
+			return fmt.Errorf("读取待替换程序失败：%w", err)
+		}
+		if !strings.EqualFold(got, strings.TrimSpace(expectedSHA256)) {
+			return errors.New("待替换程序 SHA256 与当前更新事务不符")
+		}
+	}
+	target = filepath.Clean(target)
 	backup := target + ".old"
 	tmp := filepath.Join(filepath.Dir(target), filepath.Base(target)+".new")
-	_ = os.MkdirAll(filepath.Dir(target), 0o755)
-	_ = os.Remove(tmp)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理更新临时文件失败：%w", err)
+	}
 
 	hadTarget := false
-	if _, err := os.Stat(target); err == nil {
+	_, targetErr := os.Lstat(target)
+	switch {
+	case targetErr == nil:
 		hadTarget = true
-		// 上一轮的 .old 只在目标还在时才可丢；目标缺失说明上次更新中断，
-		// 这个 .old 是唯一的旧版本，必须留着当回滚源。
-		_ = os.Remove(backup)
+		// 目标存在时，上一轮的精确备份才可以丢弃；其它 .old 文件不动。
+		if err := os.Remove(backup); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理旧版本备份失败：%w", err)
+		}
 		if err := renameWithRetry(target, backup); err != nil {
 			return fmt.Errorf("无法替换运行中的程序（%w）", err)
 		}
-	} else if _, err := os.Stat(backup); err == nil {
-		// 目标已经不见了但旧备份还在：先恢复，保证这台机器至少能启动
-		if err := renameWithRetry(backup, target); err != nil {
-			return fmt.Errorf("安装目录缺少主程序且无法恢复（%w）", err)
+	case os.IsNotExist(targetErr):
+		if _, backupErr := os.Lstat(backup); backupErr == nil {
+			// 上次更新可能在 target -> backup 后中断。先恢复，再重新建立
+			// 本轮事务的备份，保证后续失败时仍有可启动的旧版本。
+			if err := renameWithRetry(backup, target); err != nil {
+				return fmt.Errorf("安装目录缺少主程序且无法恢复（%w）", err)
+			}
+			hadTarget = true
+			if err := renameWithRetry(target, backup); err != nil {
+				return fmt.Errorf("恢复旧版本后无法重新建立备份（%w）", err)
+			}
+		} else if !os.IsNotExist(backupErr) {
+			return fmt.Errorf("检查旧版本备份失败：%w", backupErr)
 		}
-		hadTarget = true
-		if err := renameWithRetry(target, backup); err != nil {
-			return err
+	default:
+		return fmt.Errorf("检查当前程序失败：%w", targetErr)
+	}
+	rollback := func(primary error) error {
+		if !hadTarget {
+			return primary
 		}
+		if err := restoreExeBackup(target, backup); err != nil {
+			return fmt.Errorf("%w；回滚旧版本失败：%w", primary, err)
+		}
+		return primary
 	}
 
 	if err := copyFile(next, tmp, 0o755); err != nil {
 		_ = os.Remove(tmp)
-		if hadTarget {
-			_ = os.Rename(backup, target)
-		}
-		return err
+		return rollback(err)
 	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
-		if hadTarget {
-			_ = os.Rename(backup, target)
-			return fmt.Errorf("落盘失败，已还原旧版本（%w）", err)
+		return rollback(fmt.Errorf("落盘失败：%w", err))
+	}
+	return nil
+}
+
+func restoreExeBackup(target, backup string) error {
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := renameWithRetry(backup, target); err != nil {
+		return err
+	}
+	return nil
+}
+
+// restoreInterruptedUpdate 在启动清理前恢复 target -> .old 中断事务。
+// 目标存在时保留现状；目标缺失且备份存在时，备份是唯一可启动版本，必须先恢复。
+func restoreInterruptedUpdate(dir string) error {
+	target := updateExecutablePathForDir(dir)
+	if strings.TrimSpace(target) == "" {
+		return errors.New("无法定位主程序")
+	}
+	backup := target + ".old"
+	if _, err := os.Lstat(target); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Lstat(backup); err != nil {
+		if os.IsNotExist(err) {
+			return nil
 		}
 		return err
+	}
+	if err := renameWithRetry(backup, target); err != nil {
+		return fmt.Errorf("恢复中断更新失败：%w", err)
 	}
 	return nil
 }
@@ -910,35 +1011,47 @@ func cleanupUpdateLeftovers() {
 			dirs = append(dirs, executableDir)
 		}
 	}
+	canCleanBackup := make(map[string]bool, len(dirs))
 	for _, current := range dirs {
+		// 先恢复再清理：如果进程在 target -> .old 后中断，.old 是唯一可启动文件。
+		if err := restoreInterruptedUpdate(current); err != nil {
+			logAppError("启动时恢复中断更新失败: " + err.Error())
+			canCleanBackup[current] = false
+		} else {
+			canCleanBackup[current] = true
+		}
 		_ = os.RemoveAll(filepath.Join(current, ".update"))
 		_ = os.RemoveAll(filepath.Join(current, filepath.Base(updateExecutablePathForDir(current))+".new"))
+	}
+	cleanBackups := func() {
+		for _, current := range dirs {
+			if canCleanBackup[current] {
+				removeOldBackups(current)
+			}
+		}
 	}
 	if time.Since(processStart) < 20*time.Second {
 		go func() {
 			time.Sleep(20 * time.Second)
-			for _, current := range dirs {
-				removeOldBackups(current)
-			}
+			cleanBackups()
 		}()
 		return
 	}
-	for _, current := range dirs {
-		removeOldBackups(current)
-	}
+	cleanBackups()
 }
 
 func removeOldBackups(dir string) {
-	matches, err := filepath.Glob(filepath.Join(dir, "*.old"))
-	if err != nil {
+	target := updateExecutablePathForDir(dir)
+	if strings.TrimSpace(target) == "" {
 		return
 	}
-	for _, m := range matches {
-		for i := 0; i < 10; i++ {
-			if err := os.Remove(m); err == nil {
-				break
-			}
-			time.Sleep(120 * time.Millisecond)
+	// 只清理当前 pwnbox 主程序对应的精确备份；不能再用 *.old 误删
+	// 同目录下属于其它工具或用户的备份文件。
+	backup := target + ".old"
+	for i := 0; i < 10; i++ {
+		if err := os.Remove(backup); err == nil || os.IsNotExist(err) {
+			return
 		}
+		time.Sleep(120 * time.Millisecond)
 	}
 }

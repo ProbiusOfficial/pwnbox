@@ -6,9 +6,9 @@ package main
 //
 // 装在 Program Files（或任何当前用户没有写权限的目录）时，applyUpdateTo 里的
 // 「在 installDir 建 .update 再替换 exe」必然失败 —— 这不是网络问题，用户只会看到
-// 莫名其妙的报错。这里的做法是：把已校验的新 exe 当提权助手，
+// 莫名其妙的报错。这里的做法是：把安装目录中现有的 pwnbox.exe 当受信提权助手，
 // 通过 ShellExecuteEx("runas") 请求一次管理员授权，由它以管理员身份等旧进程退出、
-// 校验暂存文件哈希、完成替换，再以普通用户权限拉起新版本。
+// 校验 TEMP 中暂存数据、完成替换，再以普通用户权限拉起新版本。
 
 import (
 	"encoding/hex"
@@ -62,6 +62,8 @@ var (
 	applierErrorDialog = true
 	// launchUpdatedApp 抽成变量：单测替换暂存 exe 后不能真的拉起 Explorer/无效二进制。
 	launchUpdatedApp = defaultLaunchUpdatedApp
+	// shellExecuteRunAsHook 让测试捕获 runas 的 file 参数，确认提权助手来自安装目录。
+	shellExecuteRunAsHook = shellExecuteRunAs
 )
 
 // shellExecuteRunAs 以管理员身份启动一个程序；用户点「否」时返回 errElevationDenied。
@@ -121,22 +123,82 @@ func utf16PtrOrNil(s string) (*uint16, error) {
 	return syscall.UTF16PtrFromString(s)
 }
 
-// applyUpdateElevated 用提权助手完成替换：调用成功后当前进程应当立即退出。
+func trustedUpdateHelper(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" || !filepath.IsAbs(dir) {
+		return "", errors.New("安装目录不是绝对路径")
+	}
+	helper := filepath.Join(filepath.Clean(dir), appExeName())
+	if helper == "" || !samePath(filepath.Dir(helper), dir) || !samePath(filepath.Base(helper), appExeName()) {
+		return "", errors.New("无法定位安装目录中的受信 pwnbox.exe")
+	}
+	st, err := os.Lstat(helper)
+	if err != nil {
+		return "", fmt.Errorf("读取安装目录中的受信 pwnbox.exe 失败: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("安装目录中的 pwnbox.exe 不是普通文件")
+	}
+	if reparse, err := windowsPathIsReparse(helper); err != nil {
+		return "", fmt.Errorf("检查受信 pwnbox.exe 属性失败: %w", err)
+	} else if reparse {
+		return "", errors.New("安装目录中的 pwnbox.exe 不能是 reparse point")
+	}
+	return helper, nil
+}
+
+func windowsPathIsReparse(path string) (bool, error) {
+	ptr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	attrs, err := windows.GetFileAttributes(ptr)
+	if err != nil {
+		return false, err
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
+// applyUpdateElevated 用安装目录中的旧 pwnbox.exe 作为提权助手完成替换。
 func applyUpdateElevated(next, dir string) error {
+	return applyUpdateElevatedWithSHA(next, dir, "")
+}
+
+// applyUpdateElevatedWithSHA 的 expectedSHA256 来自本次事务冻结的 manifest。
+// TEMP 中的 next 仅作为数据传入，并由助手复核。
+func applyUpdateElevatedWithSHA(next, dir, expectedSHA256 string) error {
 	if strings.TrimSpace(next) == "" || strings.TrimSpace(dir) == "" {
 		return errors.New("更新参数不完整")
 	}
-	// 在请求 UAC 前记录暂存文件哈希；提权助手在授权完成后、替换之前重新校验，
-	// 防止 %TEMP% 中的暂存 exe 在 UAC 等待期间被同用户低权限进程篡改（TOCTOU）。
-	sum, err := fileSHASum(next)
+	helper, err := trustedUpdateHelper(dir)
+	if err != nil {
+		return err
+	}
+	// 在请求 UAC 前按事务中的 manifest 哈希复核暂存数据；提权助手在授权完成后、
+	// 替换之前再次校验，防止 %TEMP% 中的数据在 UAC 等待期间被低权限进程篡改。
+	st, err := os.Lstat(next)
 	if err != nil {
 		return fmt.Errorf("读取待更新程序失败: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
+		return errors.New("待更新程序不是普通文件")
+	}
+	sum := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if sum != "" && !isHexSHA256(sum) {
+		return errors.New("manifest 提供的更新 SHA256 无效")
+	}
+	if sum == "" {
+		sum, err = fileSHASum(next)
+		if err != nil {
+			return fmt.Errorf("读取待更新程序失败: %w", err)
+		}
+	} else if err := verifyUpdateSource(next, sum); err != nil {
+		return fmt.Errorf("待更新程序校验失败: %w", err)
 	}
 	params := fmt.Sprintf(
 		`--apply-update-from=%s --apply-update-target=%s --apply-update-wait=%d --apply-update-sha256=%s`,
 		quoteArg(next), quoteArg(dir), os.Getpid(), sum,
 	)
-	if err := shellExecuteRunAs(next, params, filepath.Dir(next)); err != nil {
+	if err := shellExecuteRunAsHook(helper, params, dir); err != nil {
 		if errors.Is(err, errElevationDenied) {
 			return fmt.Errorf("安装目录不可写，需要管理员权限完成更新，但授权已被取消")
 		}
@@ -287,7 +349,7 @@ func runUpdateApplierWithHash(from, target string, waitPID uint32, expectedSHA25
 
 	var lastErr error
 	for i := 0; i < 150; i++ { // 最多 30 秒，等旧进程把文件句柄彻底放掉
-		if lastErr = replaceExe(exePath, verified); lastErr == nil {
+		if lastErr = replaceExeWithSHA(exePath, verified, expectedSHA256); lastErr == nil {
 			launchUpdatedApp(exePath, target)
 			return 0
 		}
@@ -309,8 +371,13 @@ func verifyUpdateSource(from, expectedSHA256 string) error {
 	if err != nil {
 		return err
 	}
-	if st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("更新源不是普通文件: %s", from)
+	}
+	if reparse, err := windowsPathIsReparse(from); err != nil {
+		return fmt.Errorf("检查更新源属性失败: %w", err)
+	} else if reparse {
+		return fmt.Errorf("更新源不能是 reparse point: %s", from)
 	}
 	got, err := fileSHASum(from)
 	if err != nil {

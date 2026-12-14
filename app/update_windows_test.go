@@ -86,6 +86,64 @@ func TestParseUpdateApplyRequest(t *testing.T) {
 	}
 }
 
+func TestApplyUpdateElevatedUsesInstalledHelper(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "install")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(target, appExeName())
+	if err := os.WriteFile(helper, []byte("trusted-old-helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staging := filepath.Join(root, "pwnbox-update-123")
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(staging, appExeName())
+	if err := os.WriteFile(next, []byte("staged-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	old := shellExecuteRunAsHook
+	var gotFile, gotParams, gotDir string
+	shellExecuteRunAsHook = func(file, params, workDir string) error {
+		gotFile, gotParams, gotDir = file, params, workDir
+		return nil
+	}
+	t.Cleanup(func() { shellExecuteRunAsHook = old })
+
+	if err := applyUpdateElevatedWithSHA(next, target, sum([]byte("staged-data"))); err != nil {
+		t.Fatalf("applyUpdateElevated: %v", err)
+	}
+	if gotFile != helper {
+		t.Fatalf("runas helper = %q, want installed helper %q", gotFile, helper)
+	}
+	if gotFile == next {
+		t.Fatal("TEMP staged next 不能直接作为 runas helper")
+	}
+	if gotDir != target {
+		t.Fatalf("runas 工作目录 = %q, want %q", gotDir, target)
+	}
+	if !strings.Contains(gotParams, "--apply-update-from=") || !strings.Contains(gotParams, quoteArg(next)) {
+		t.Fatalf("runas 参数未携带 staged next: %s", gotParams)
+	}
+	if !strings.Contains(gotParams, "--apply-update-sha256=") {
+		t.Fatalf("runas 参数缺少数据校验值: %s", gotParams)
+	}
+
+	if err := os.WriteFile(next, []byte("tampered-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotFile = ""
+	if err := applyUpdateElevatedWithSHA(next, target, sum([]byte("staged-data"))); err == nil {
+		t.Fatal("staged next 被篡改后应按 manifest SHA 拒绝")
+	}
+	if gotFile != "" {
+		t.Fatal("校验失败时不应请求 UAC")
+	}
+}
+
 func TestCleanupUpdateStagingGuards(t *testing.T) {
 	tempRoot := t.TempDir()
 	t.Setenv("TEMP", tempRoot)

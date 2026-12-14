@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,7 +27,18 @@ const (
 	fetchBuffer    = 4 << 20 // 4MB 读写块
 	fetchTries     = 3
 	fetchIdleLimit = 2 * time.Minute // 连续这么久没有新字节就放弃连接
+
+	// 文件校验通常只处理组件清单中的小文件；复用 128 KiB 缓冲即可，
+	// 不再为每个文件单独分配 4 MiB。
+	fileHashBufferSize = 128 << 10
 )
+
+var fileHashBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, fileHashBufferSize)
+		return &buf
+	},
+}
 
 // newFetchClient 每次下载现构一个：代理要能跟着设置变，不能钉死在包初始化时。
 func newFetchClient() *http.Client {
@@ -79,13 +91,23 @@ func assetURLs(asset string) []string {
 }
 
 func fileSHASum(path string) (string, error) {
+	bufp := fileHashBufferPool.Get().(*[]byte)
+	defer fileHashBufferPool.Put(bufp)
+	return fileSHASumWithBuffer(path, *bufp)
+}
+
+func fileSHASumWithBuffer(path string, buf []byte) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	if len(buf) == 0 {
+		return "", errors.New("SHA256 缓冲为空")
+	}
 	h := sha256.New()
-	if _, err := io.CopyBuffer(h, f, make([]byte, fetchBuffer)); err != nil {
+	// 隐藏 *os.File 的 WriterTo，让 CopyBuffer 确实使用 pool 中的小缓冲。
+	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
