@@ -411,6 +411,9 @@ func TestRuntimeBundledQEMUPrefersCanonicalDataRoot(t *testing.T) {
 	if got := values["PWNBOX_QEMU_BIOS"]; got != want.BIOSDir {
 		t.Fatalf("runtime PWNBOX_QEMU_BIOS = %s, want %s", got, want.BIOSDir)
 	}
+	if got := values["PWNBOX_GUEST_ARCH"]; got != desktopVMArch {
+		t.Fatalf("runtime PWNBOX_GUEST_ARCH = %s, want %s", got, desktopVMArch)
+	}
 	if err := os.Remove(want.Image); err != nil {
 		t.Fatal(err)
 	}

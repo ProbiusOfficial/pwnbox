@@ -451,6 +451,8 @@ func buildRuntimeEnvFor(home, addr string, s appSettings, exe string, env []stri
 	env = append([]string{}, env...)
 	env = setEnv(env, "PWNBOX_HOME", home)
 	env = setEnv(env, "PWNBOX_ADDR", addr)
+	// 桌面发行版始终启动 amd64 客户机；宿主架构只决定加速器，不能影响 QEMU/启动资产选择。
+	env = setEnv(env, "PWNBOX_GUEST_ARCH", desktopVMArch)
 	if v := strings.TrimSpace(s.RuntimePath); v != "" {
 		env = setEnv(env, "PWNBOX_RUNTIME", v)
 	}
