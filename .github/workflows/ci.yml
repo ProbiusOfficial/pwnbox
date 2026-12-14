@@ -19,8 +19,8 @@ permissions:
 
 concurrency:
   # PR 推新提交即取消旧运行；main 按提交排队跑完，不留下 cancelled；
-  # 被 release 调用时按 run_id 隔离，不与 main/PR 互相取消。
-  group: ci-${{ github.event_name == 'workflow_call' && github.run_id || github.event.pull_request.number || github.ref }}
+  # release 调用按 preflight 选定的 target SHA 标识，不复用 run_id 身份。
+  group: ci-${{ inputs.target_sha && format('release-{0}', inputs.target_sha) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -78,38 +78,21 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      # module cache 按 go.sum 所属 module 分 key；build cache 按目标恢复，
-      # 但只有 main push 保存新的 SHA key，避免 PR/tag 为每个 SHA 留下缓存。
+      # 每个 job 的物理 GOMODCACHE 只绑定一个 cache key。Native 会加载
+      # app/runtime，并在 Linux 加载 guest-agent，因此使用三模块 manifests 组合键。
       - name: Resolve Go cache directories
         id: go_cache
         run: |
           printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore app Go module cache
+      - name: Restore combined native Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-app-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.sum') }}
+          key: go-mod-native-combined-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('app/go.mod', 'app/go.sum', 'runtime/go.mod', 'runtime/go.sum', 'runtime/guest-agent/go.mod', 'runtime/guest-agent/go.sum') }}
           restore-keys: |
-            go-mod-app-${{ runner.os }}-${{ env.GO_VERSION }}-
-
-      - name: Restore runtime Go module cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.sum') }}
-          restore-keys: |
-            go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-
-
-      - name: Restore guest-agent Go module cache
-        if: ${{ matrix.goos == 'linux' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/guest-agent/go.sum') }}
-          restore-keys: |
-            go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-
+            go-mod-native-combined-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Restore Go build cache (${{ matrix.cache_scope }})
         id: restore_go_build_cache
@@ -279,13 +262,13 @@ jobs:
           printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore runtime Go module cache
+      - name: Restore runtime-only Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.sum') }}
+          key: go-mod-runtime-only-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.mod', 'runtime/go.sum') }}
           restore-keys: |
-            go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-
+            go-mod-runtime-only-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Restore Go build cache (runtime ${{ matrix.target_os }}/${{ matrix.target_arch }})
         id: restore_go_build_cache
@@ -349,19 +332,11 @@ jobs:
           printf 'gomodcache=%s\n' "$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore runtime Go module cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.sum') }}
-          restore-keys: |
-            go-mod-runtime-${{ runner.os }}-${{ env.GO_VERSION }}-
-
       - name: Restore guest-agent Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go_cache.outputs.gomodcache }}
-          key: go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/guest-agent/go.sum') }}
+          key: go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('runtime/go.mod', 'runtime/go.sum', 'runtime/guest-agent/go.mod', 'runtime/guest-agent/go.sum') }}
           restore-keys: |
             go-mod-guest-agent-${{ runner.os }}-${{ env.GO_VERSION }}-
 
@@ -413,6 +388,11 @@ jobs:
         with:
           ref: ${{ inputs.target_sha || github.sha }}
           persist-credentials: false
+
+      - name: Verify QEMU component locks are byte-identical
+        run: |
+          cmp scripts/qemu-components.lock.json \
+            runtime/pkg/vm/qemusetup/qemu-components.lock.json
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
