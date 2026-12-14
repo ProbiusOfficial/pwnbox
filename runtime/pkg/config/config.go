@@ -35,7 +35,7 @@ type VMDef struct {
 	CPUs     int    `json:"cpus"`
 	Port     int    `json:"port"`
 	DiskSize string `json:"disk_size,omitempty"` // qcow2 磁盘大小，如 "8G"、"16G"，默认 "8G"
-	Arch     string `json:"arch,omitempty"`      // "amd64" or "arm64", default: host arch
+	Arch     string `json:"arch,omitempty"`      // "amd64" or "arm64", default: PWNBOX_GUEST_ARCH or host arch
 }
 
 // VMPreset 预设的 VM 资源规格
@@ -107,6 +107,16 @@ func ApplicablePresets() []VMPreset {
 		return VMPresets()[:1]
 	}
 	return result
+}
+
+// OfflineMode reports whether runtime network downloads are disabled.
+func OfflineMode() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PWNBOX_OFFLINE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // BaseDir 返回基础目录 ~/.helloctf/

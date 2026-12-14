@@ -177,7 +177,7 @@ func newVMStartCommand() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", defaultVMName(), "VM name")
 	cmd.Flags().Int64VarP(&memory, "memory", "m", 1024, "Memory in MB")
 	cmd.Flags().IntVarP(&cpus, "cpus", "c", 2, "Number of CPUs")
-	cmd.Flags().StringVar(&arch, "arch", "", "Architecture: amd64 or arm64 (default: host)")
+	cmd.Flags().StringVar(&arch, "arch", "", "Architecture: amd64 or arm64 (default: PWNBOX_GUEST_ARCH or host)")
 	cmd.Flags().StringVar(&initrdPath, "initrd", "", "Path to initramfs image")
 	cmd.Flags().StringVar(&diskSize, "disk", "8G", "Virtual disk size for containerd storage (e.g. 8G, 16G, 32G)")
 
@@ -452,7 +452,7 @@ func newVMBuildCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&arch, "arch", "", "Target architecture (default: host)")
+	cmd.Flags().StringVar(&arch, "arch", "", "Target architecture (default: PWNBOX_GUEST_ARCH or host)")
 	cmd.Flags().BoolVar(&forceRebuild, "force-rebuild", false, "Force rebuild even if initramfs exists")
 	cmd.Flags().BoolVar(&noCacheBuild, "no-cache", false, "Don't use download cache")
 	return cmd

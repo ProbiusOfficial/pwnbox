@@ -3,6 +3,7 @@ package image
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"pwnbox/runtime/pkg/image/oci"
 )
@@ -321,4 +323,180 @@ func newPullTestServer(t *testing.T, manifest oci.Manifest, payload []byte, need
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func TestRegistryOfflinePullMakesNoRequests(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ref, err := ParseImageReference("example/image:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	reg := NewRegistry(WithMirrors([]RegistryMirror{{Name: "test", Host: srv.URL}}))
+	_, err = reg.PullReference(context.Background(), ref, store, nil)
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") {
+		t.Fatalf("offline PullReference error = %v", err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("offline PullReference made %d requests", got)
+	}
+}
+
+func TestRegistryRejectsManifestDescriptorsBeforeBlobRequest(t *testing.T) {
+	validConfig := oci.Descriptor{Digest: oci.FromBytes([]byte("config")), Size: 6}
+	validLayer := oci.Descriptor{Digest: oci.FromBytes([]byte("layer")), Size: 5}
+	tests := []struct {
+		name     string
+		manifest oci.Manifest
+		want     string
+	}{
+		{
+			name: "config digest traversal",
+			manifest: oci.Manifest{Config: oci.Descriptor{
+				Digest: oci.FromString("sha256:../../outside"), Size: 1,
+			}},
+			want: "config descriptor digest",
+		},
+		{
+			name: "layer digest traversal",
+			manifest: oci.Manifest{Config: validConfig, Layers: []oci.Descriptor{
+				{Digest: oci.FromString("sha256:..\\outside"), Size: 1},
+			}},
+			want: "layer 1 descriptor digest",
+		},
+		{
+			name: "negative size",
+			manifest: oci.Manifest{Config: oci.Descriptor{
+				Digest: validConfig.Digest, Size: -1,
+			}},
+			want: "size is negative",
+		},
+		{
+			name: "unreasonable layer size",
+			manifest: oci.Manifest{Config: validConfig, Layers: []oci.Descriptor{
+				{Digest: validLayer.Digest, Size: maxRegistryLayerBytes + 1},
+			}},
+			want: "exceeds limit",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var blobRequests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.Contains(r.URL.Path, "/manifests/"):
+					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+					_ = json.NewEncoder(w).Encode(tc.manifest)
+				case strings.Contains(r.URL.Path, "/blobs/"):
+					blobRequests.Add(1)
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			store, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := NewRegistry()
+			_, err = reg.pullFromIntoStoreWithAuth(context.Background(), RegistryMirror{Name: "test", Host: srv.URL}, "test/image", "latest", store, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("manifest validation error = %v, want containing %q", err, tc.want)
+			}
+			if got := blobRequests.Load(); got != 0 {
+				t.Fatalf("invalid manifest caused %d blob requests", got)
+			}
+		})
+	}
+}
+
+func TestRegistryAttemptDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry(WithRegistryTimeouts(40*time.Millisecond, time.Second))
+	start := time.Now()
+	_, err := reg.fetchManifestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", "latest", "", nil)
+	if err == nil {
+		t.Fatal("expected attempt deadline error")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("attempt deadline took %s", elapsed)
+	}
+}
+
+func TestRegistryBodyIdleDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		_, _ = w.Write([]byte(`{"schemaVersion":2,`))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry(WithRegistryTimeouts(time.Second, 40*time.Millisecond))
+	start := time.Now()
+	_, err := reg.fetchManifestWithClientAuth(context.Background(), reg.client, srv.URL, "test/image", "latest", "", nil)
+	if err == nil || (!strings.Contains(err.Error(), "idle timeout") && !strings.Contains(err.Error(), "closed response body")) {
+		t.Fatalf("body idle error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("body idle deadline took %s", elapsed)
+	}
+}
+
+func TestRegistryBackoffStopsOnCancellation(t *testing.T) {
+	requestSeen := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requestSeen <- struct{}{}:
+		default:
+		}
+		http.Error(w, "retry", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	payload := []byte("blob")
+	dgst := oci.FromBytes(payload)
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- reg.streamBlobToStoreWithRetryWithClientAuth(ctx, reg.client, srv.URL, "test/image", dgst, "", nil, store, nil, int64(len(payload)))
+	}()
+	<-requestSeen
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retry cancellation error = %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("retry cancellation took %s", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retry backoff did not exit after cancellation")
+	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 
 	"pwnbox/runtime/pkg/paths"
@@ -16,7 +17,7 @@ func validateRuntimeArch(value string) (string, error) {
 }
 
 func resolveRuntimeArch(value string) (string, error) {
-	return paths.ResolveArch(value)
+	return paths.ResolveGuestArch(value)
 }
 
 func platformForArch(arch string) string {
@@ -25,6 +26,16 @@ func platformForArch(arch string) string {
 		return ""
 	}
 	return "linux/" + arch
+}
+
+func effectiveImagePlatform(platform string) string {
+	if strings.TrimSpace(platform) != "" {
+		return strings.TrimSpace(platform)
+	}
+	if paths.GuestArchExplicit() {
+		return platformForArch(guestRuntimeArch())
+	}
+	return ""
 }
 
 func platformArch(platform string) (string, bool) {
@@ -36,8 +47,16 @@ func platformArch(platform string) (string, bool) {
 	return arch, err == nil && arch != ""
 }
 
+func guestRuntimeArch() string {
+	arch, err := paths.ResolveGuestArch()
+	if err != nil {
+		return ""
+	}
+	return arch
+}
+
 func hostRuntimeArch() string {
-	arch, err := resolveRuntimeArch("")
+	arch, err := paths.ParseArch(runtime.GOARCH)
 	if err != nil {
 		return ""
 	}

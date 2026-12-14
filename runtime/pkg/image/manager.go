@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	gbconfig "pwnbox/runtime/pkg/config"
 	"pwnbox/runtime/pkg/image/oci"
 	"pwnbox/runtime/pkg/paths"
 )
@@ -76,11 +77,49 @@ func (m *Manager) WithTransientAuth(auth *RegistryAuth) *Manager {
 	return m
 }
 
+func (m *Manager) localImageAvailable(ctx context.Context, name, tag string, expectedPlatform *loadPlatform) error {
+	info, err := m.store.GetImageInfo(ctx, name, tag)
+	if err != nil {
+		return err
+	}
+	manifest, err := m.store.GetManifest(ctx, name, tag)
+	if err != nil {
+		return err
+	}
+	if err := manifest.Config.Digest.Validate(); err != nil {
+		return fmt.Errorf("invalid config digest: %w", err)
+	}
+	configPath, err := m.store.blobPath(manifest.Config.Digest)
+	if err != nil || !blobFileMatches(configPath, manifest.Config.Digest, manifest.Config.Size) {
+		return fmt.Errorf("config blob %s is missing or corrupt", manifest.Config.Digest)
+	}
+	configData, err := m.store.GetBlob(ctx, manifest.Config.Digest)
+	if err != nil {
+		return fmt.Errorf("config blob: %w", err)
+	}
+	if _, err := validateImageConfigPlatform(configData, expectedPlatform); err != nil {
+		return err
+	}
+	for i, layer := range manifest.Layers {
+		if err := layer.Digest.Validate(); err != nil {
+			return fmt.Errorf("layer %d digest: %w", i+1, err)
+		}
+		layerPath, err := m.store.blobPath(layer.Digest)
+		if err != nil || !blobFileMatches(layerPath, layer.Digest, layer.Size) {
+			return fmt.Errorf("layer %d blob %s is missing or corrupt", i+1, layer.Digest)
+		}
+	}
+	if info.Digest != "" && info.Digest != manifest.Config.Digest.String() {
+		return fmt.Errorf("image index config digest %s does not match manifest %s", info.Digest, manifest.Config.Digest)
+	}
+	return nil
+}
+
 // Pull 拉取镜像。tag 已存在时比对远端 manifest config digest 与本地 ImageInfo.Digest：
 // 相同则跳过（幂等），不同则覆盖重拉，保证同 tag 迭代的镜像能刷新。
 func (m *Manager) Pull(ctx context.Context, ref string) error {
 	var expectedPlatform *loadPlatform
-	if strings.TrimSpace(m.registry.platform) != "" {
+	if strings.TrimSpace(m.registry.platform) != "" || paths.GuestArchExplicit() {
 		platform, _, err := parseLoadPlatform(m.registry.platform)
 		if err != nil {
 			return err
@@ -93,6 +132,12 @@ func (m *Manager) Pull(ctx context.Context, ref string) error {
 		return fmt.Errorf("failed to parse image ref: %w", err)
 	}
 	name, tag := parsed.StoreName, parsed.Tag
+	if gbconfig.OfflineMode() {
+		if err := m.localImageAvailable(ctx, name, tag, expectedPlatform); err != nil {
+			return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): local image %s:%s is unavailable: %w", name, tag, err)
+		}
+		return nil
+	}
 
 	manifest, err := m.registry.PullReference(ctx, parsed, m.store, m.auths)
 	if err != nil {

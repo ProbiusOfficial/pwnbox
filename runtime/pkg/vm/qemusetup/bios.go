@@ -17,13 +17,17 @@ func BIOSDirArgs(qemuBin string) []string {
 	if strings.TrimSpace(qemuBin) == "" {
 		return nil
 	}
+	guestArch := paths.ArchAMD64
+	if strings.Contains(strings.ToLower(filepath.Base(qemuBin)), "aarch64") {
+		guestArch = paths.ArchARM64
+	}
 	withAbs := func(dir string) []string {
 		if abs, err := filepath.Abs(dir); err == nil {
 			return []string{"-L", abs}
 		}
 		return []string{"-L", dir}
 	}
-	if v := strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")); paths.HasFirmware(v) {
+	if v := strings.TrimSpace(os.Getenv("PWNBOX_QEMU_BIOS")); paths.HasFirmwareForArch(v, guestArch) {
 		return withAbs(v)
 	}
 	binDir := filepath.Dir(qemuBin)
@@ -32,7 +36,7 @@ func BIOSDirArgs(qemuBin string) []string {
 		filepath.Join(binDir, "..", "share"),
 		filepath.Join(binDir, "share"),
 	} {
-		if paths.HasFirmware(cand) {
+		if paths.HasFirmwareForArch(cand, guestArch) {
 			return withAbs(cand)
 		}
 	}

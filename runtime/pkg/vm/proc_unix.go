@@ -112,10 +112,7 @@ func detectAccel(qemuBin string) string {
 
 // probeAccelUnix 快速探测加速器是否可用（启动 QEMU 1 秒内不退出则可用）
 func probeAccelUnix(qemuBin, accel string) bool {
-	machine := "q35"
-	if runtime.GOARCH == "arm64" {
-		machine = "virt"
-	}
+	machine := qemuMachineForBinary(qemuBin)
 	args := []string{"-accel", accel, "-machine", machine, "-display", "none", "-S"}
 	args = append(args, qemuBiosDirArgs(qemuBin)...)
 	cmd := exec.Command(qemuBin, args...)

@@ -2,14 +2,18 @@ package kernel
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 func TestManager_GetKernelPath(t *testing.T) {
+	t.Setenv("PWNBOX_GUEST_ARCH", "")
 	m, _ := NewManager(t.TempDir())
 	version := "6.6-lts"
 
@@ -118,4 +122,55 @@ func TestManager_RealDownload(t *testing.T) {
 	}
 
 	t.Logf("Downloaded kernel: %s (%.1f MB)", path, float64(info.Size())/(1024*1024))
+}
+
+func TestManager_GetKernelPathUsesGuestArchEnvironment(t *testing.T) {
+	t.Setenv("PWNBOX_GUEST_ARCH", "amd64")
+	m, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := m.getKernelPath("test-amd64")
+	if err := os.WriteFile(want, []byte("kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.GetKernelPath("test")
+	if err != nil || got != want {
+		t.Fatalf("GetKernelPath() = %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestManager_DownloadOfflineMissingFailsBeforeNetwork(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	t.Setenv("PWNBOX_GUEST_ARCH", "amd64")
+	m, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mirror = srv.URL
+	err = m.Download(context.Background(), "6.12-lts")
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") || !strings.Contains(err.Error(), "amd64") {
+		t.Fatalf("offline Download error = %v", err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("offline Download made %d network requests", got)
+	}
+}
+
+func TestValidAPKFilenameRejectsTraversalAndVolume(t *testing.T) {
+	for _, name := range []string{"linux-virt-6.12/apk", `linux-virt-6.12\\apk`, "linux-virt-6.12..1.apk", "C:linux-virt.apk"} {
+		if err := validAPKFilename(name); err == nil {
+			t.Fatalf("validAPKFilename(%q) accepted unsafe name", name)
+		}
+	}
+	if err := validAPKFilename("linux-virt-6.12.1-r0.apk"); err != nil {
+		t.Fatalf("valid kernel APK filename rejected: %v", err)
+	}
 }

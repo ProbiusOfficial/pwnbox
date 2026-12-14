@@ -70,7 +70,7 @@ func TestDarwinFullPayloadQEMUResolution(t *testing.T) {
 	qemuDir := filepath.Join(payloadDir, "bin")
 	qemuPath := filepath.Join(qemuDir, "qemu-system-aarch64")
 	qemuImgPath := filepath.Join(qemuDir, "qemu-img")
-	biosPath := filepath.Join(payloadDir, "share", "qemu", "bios-256k.bin")
+	biosPath := filepath.Join(payloadDir, "share", "qemu", "edk2-aarch64-code.fd")
 	writeTestFile(t, qemuPath, 0o755)
 	writeTestFile(t, qemuImgPath, 0o755)
 	writeTestFile(t, biosPath, 0o644)
@@ -390,9 +390,9 @@ func TestQEMUBiosAcceptsARM64UEFI(t *testing.T) {
 	writeTestFile(t, filepath.Join(home, "qemu", "share", "qemu", "edk2-aarch64-code.fd"), 0o644)
 
 	r := NewIn(home, "")
-	res := r.QEMUBios()
+	res := r.QEMUBiosForArch(ArchARM64)
 	if !res.Found || filepath.Base(res.Path) != "qemu" {
-		t.Fatalf("仅含 edk2-aarch64-code.fd 的固件目录应命中: %+v", res)
+		t.Fatalf("仅含 edk2-aarch64-code.fd 的固件目录应命中 arm64 guest: %+v", res)
 	}
 }
 
@@ -448,5 +448,82 @@ func TestLegacyBootAssetsAreNotUsedCrossArchitecture(t *testing.T) {
 	}
 	if kernelRes, initrdRes := r.BootAssetsForArch(hostArch); !kernelRes.Found || !initrdRes.Found {
 		t.Fatalf("host lookup did not use legacy assets: kernel=%+v initrd=%+v", kernelRes, initrdRes)
+	}
+}
+
+func TestResolveGuestArchEnvironmentAndFallback(t *testing.T) {
+	t.Setenv(GuestArchEnv, "")
+	got, err := ResolveGuestArch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := ParseArch(runtime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != host {
+		t.Fatalf("unset guest arch = %q, want host %q", got, host)
+	}
+
+	t.Setenv(GuestArchEnv, " linux/amd64 ")
+	got, err = ResolveGuestArch()
+	if err != nil || got != ArchAMD64 {
+		t.Fatalf("PWNBOX_GUEST_ARCH alias = %q, %v; want amd64", got, err)
+	}
+	got, err = ResolveGuestArch("arm64")
+	if err != nil || got != ArchARM64 {
+		t.Fatalf("explicit guest arch = %q, %v; want arm64", got, err)
+	}
+
+	t.Setenv(GuestArchEnv, "mips")
+	if _, err := ResolveGuestArch(); err == nil || !strings.Contains(err.Error(), GuestArchEnv) {
+		t.Fatalf("invalid PWNBOX_GUEST_ARCH error = %v", err)
+	}
+}
+
+func TestDarwinARM64ResolverUsesAMD64GuestAssets(t *testing.T) {
+	t.Setenv(GuestArchEnv, ArchAMD64)
+	t.Setenv("PWNBOX_QEMU_DIR", "")
+	t.Setenv("PWNBOX_QEMU_BIOS", "")
+	home := t.TempDir()
+	writeTestFile(t, filepath.Join(home, "qemu", "bin", "qemu-system-x86_64"), 0o755)
+	writeTestFile(t, filepath.Join(home, "qemu", "share", "qemu", "bios-256k.bin"), 0o644)
+	writeTestFile(t, filepath.Join(home, "kernels", "current"), 0o644)
+	if err := os.WriteFile(filepath.Join(home, "kernels", "current"), []byte("6.18-lts\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(home, "kernels", "vmlinuz-6.18-lts-amd64"), 0o644)
+	writeTestFile(t, filepath.Join(home, "initramfs", "initramfs-6.18-lts-amd64.img"), 0o644)
+
+	r := &Resolver{Home: home, ExeDir: t.TempDir(), GOOS: "darwin", GOARCH: "arm64"}
+	resolved := r.All()
+	if len(resolved) != 4 {
+		t.Fatalf("All() returned %d resolutions", len(resolved))
+	}
+	for _, resolution := range resolved {
+		if !resolution.Found {
+			t.Fatalf("darwin/arm64 amd64 guest resolution missed: %+v", resolution)
+		}
+		if resolution.Kind == "qemu" && !strings.HasSuffix(resolution.Path, "qemu-system-x86_64") {
+			t.Fatalf("QEMU resolution = %q, want qemu-system-x86_64", resolution.Path)
+		}
+		if (resolution.Kind == "kernel" || resolution.Kind == "initramfs") && !strings.Contains(filepath.Base(resolution.Path), "amd64") {
+			t.Fatalf("%s resolution = %q, want amd64 asset", resolution.Kind, resolution.Path)
+		}
+	}
+}
+
+func TestQEMUBiosForArchRejectsOtherGuestFirmware(t *testing.T) {
+	t.Setenv(GuestArchEnv, ArchAMD64)
+	t.Setenv("PWNBOX_QEMU_BIOS", "")
+	home := t.TempDir()
+	writeTestFile(t, filepath.Join(home, "qemu", "share", "qemu", "edk2-aarch64-code.fd"), 0o644)
+	r := &Resolver{Home: home, GOOS: "darwin", GOARCH: "arm64"}
+	homeFirmware := filepath.Join(home, "qemu", "share", "qemu")
+	if got := r.QEMUBios(); got.Found && filepath.Clean(got.Path) == filepath.Clean(homeFirmware) {
+		t.Fatalf("amd64 guest accepted home directory containing only arm64 firmware: %+v", got)
+	}
+	if got := r.QEMUBiosForArch(ArchARM64); !got.Found || filepath.Clean(got.Path) != filepath.Clean(homeFirmware) {
+		t.Fatalf("arm64 guest did not accept home UEFI firmware: %+v", got)
 	}
 }

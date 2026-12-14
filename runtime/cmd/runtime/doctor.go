@@ -23,11 +23,12 @@ type doctorCheck struct {
 // doctorReport 是 `runtime doctor --json` 的稳定契约，桌面端「环境自检」直接消费它。
 // 除了结论，还带上每条路径的命中来源与完整搜索顺序——出问题时不靠猜。
 type doctorReport struct {
-	Platform string             `json:"platform"`
-	Home     string             `json:"home"`
-	OK       bool               `json:"ok"`
-	Checks   []doctorCheck      `json:"checks"`
-	Paths    []paths.Resolution `json:"paths"`
+	Platform  string             `json:"platform"`
+	GuestArch string             `json:"guest_arch"`
+	Home      string             `json:"home"`
+	OK        bool               `json:"ok"`
+	Checks    []doctorCheck      `json:"checks"`
+	Paths     []paths.Resolution `json:"paths"`
 }
 
 func newDoctorCommand() *cobra.Command {
@@ -58,11 +59,12 @@ func newDoctorCommand() *cobra.Command {
 
 			if jsonOut {
 				report := doctorReport{
-					Platform: fmt.Sprintf("%s/%s", info.OS, info.Arch),
-					Home:     resolver.Home,
-					OK:       allOK,
-					Checks:   checks,
-					Paths:    resolutions,
+					Platform:  fmt.Sprintf("%s/%s", info.OS, info.Arch),
+					GuestArch: info.GuestArch,
+					Home:      resolver.Home,
+					OK:        allOK,
+					Checks:    checks,
+					Paths:     resolutions,
 				}
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
@@ -76,6 +78,7 @@ func newDoctorCommand() *cobra.Command {
 			}
 
 			fmt.Printf("Platform: %s/%s\n", info.OS, info.Arch)
+			fmt.Printf("Guest:    %s\n", info.GuestArch)
 			fmt.Printf("Home:     %s\n\n", resolver.Home)
 
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)

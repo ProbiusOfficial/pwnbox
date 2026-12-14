@@ -109,11 +109,11 @@ func (m *Manager) Load(ctx context.Context, r io.Reader, opts LoadOptions) (*Loa
 
 func parseLoadPlatform(s string) (loadPlatform, bool, error) {
 	if strings.TrimSpace(s) == "" {
-		arch, err := paths.ResolveArch("")
+		arch, err := paths.ResolveGuestArch()
 		if err != nil {
 			return loadPlatform{}, false, err
 		}
-		return loadPlatform{OS: "linux", Arch: arch}, false, nil
+		return loadPlatform{OS: "linux", Arch: arch}, paths.GuestArchExplicit(), nil
 	}
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(s)), "/")
 	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" || (len(parts) == 3 && parts[2] == "") {
@@ -981,7 +981,10 @@ func saveBlobFile(ctx context.Context, store *Store, expected oci.Digest, srcPat
 	unlock := store.lockBlob(expected)
 	defer unlock()
 
-	blobPath := store.getBlobPath(expected)
+	blobPath, err := store.blobPath(expected)
+	if err != nil {
+		return fmt.Errorf("invalid blob digest: %w", err)
+	}
 	if _, err := os.Stat(blobPath); err == nil {
 		return nil
 	}

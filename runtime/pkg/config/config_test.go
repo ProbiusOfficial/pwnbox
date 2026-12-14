@@ -118,3 +118,18 @@ func TestLoadNormalizesNilMapsAndDefaults(t *testing.T) {
 		t.Fatalf("default VM not normalized: %#v", vm)
 	}
 }
+
+func TestOfflineMode(t *testing.T) {
+	for _, value := range []string{"1", "true", "YES", "on"} {
+		t.Setenv("PWNBOX_OFFLINE", value)
+		if !OfflineMode() {
+			t.Fatalf("OfflineMode(%q) = false", value)
+		}
+	}
+	for _, value := range []string{"", "0", "false", "off"} {
+		t.Setenv("PWNBOX_OFFLINE", value)
+		if OfflineMode() {
+			t.Fatalf("OfflineMode(%q) = true", value)
+		}
+	}
+}

@@ -234,6 +234,8 @@ initramfs 的 `build-version` 侧车文件比对，版本不一致时忽略模�
 | 变量 | 说明 |
 |------|------|
 | `PWNBOX_DEBUG=1` | 开启调试日志（gRPC 连接、RPC 调用、TCP 探测） |
+| `PWNBOX_GUEST_ARCH=amd64\|arm64` | 明确 guest 架构；doctor、health、QEMU、kernel/initramfs 与默认镜像平台均使用该值，未设置时跟随宿主架构 |
+| `PWNBOX_OFFLINE=1` | 禁止 runtime 自动联网；优先使用本地镜像与下载缓存，缺件时立即返回明确错误 |
 | `PWNBOX_QEMU_ACCEL=kvm\|hvf\|whpx\|hax\|tcg` | 强制指定 QEMU 加速器（默认自动探测） |
 | `PWNBOX_SOCK=/path/to/pwnbox.sock` | 覆盖 daemon Unix socket 路径 |
 | `PWNBOX_DAEMON_E2E=1` | 开启 daemon 真实容器生命周期 e2e 测试 |

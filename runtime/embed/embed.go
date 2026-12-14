@@ -18,7 +18,7 @@ var GuestAgentAmd64 []byte
 
 // GuestAgent returns the embedded guest-agent for the requested architecture.
 func GuestAgent(arch string) ([]byte, error) {
-	target, err := paths.ResolveArch(arch)
+	target, err := paths.ResolveGuestArch(arch)
 	if err != nil {
 		return nil, fmt.Errorf("resolve guest-agent architecture: %w", err)
 	}

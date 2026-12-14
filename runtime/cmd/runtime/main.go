@@ -223,6 +223,7 @@ func registryAuthFromFlags(imageRef, username, password string, passwordStdin bo
 
 // ensureImage 确保 Host 端有该镜像，没有则自动 pull
 func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth, platform string) error {
+	platform = effectiveImagePlatform(platform)
 	imgMgr, err := getImageManagerWithAuthAndPlatform(auth, platform)
 	if err != nil {
 		return err
@@ -236,6 +237,9 @@ func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth
 			}
 		}
 		return nil
+	}
+	if config.OfflineMode() {
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): image %s is not available locally", imageName)
 	}
 
 	fmt.Fprintf(os.Stderr, "Image %s not found locally, pulling...\n", imageName)
@@ -482,9 +486,9 @@ func agentTokenForPort(agentPort int) string {
 	return vmlib.AgentTokenForPort(config.VMDir(), agentPort)
 }
 
-// defaultVMName 返回默认 VM 名称（default-arm64 或 default-amd64）
+// defaultVMName 返回 guest 架构对应的默认 VM 名称（default-arm64 或 default-amd64）。
 func defaultVMName() string {
-	return defaultVMNameForArch(hostRuntimeArch())
+	return defaultVMNameForArch(guestRuntimeArch())
 }
 
 // resolveVM 解析 VM 名称，确保 VM 在线，返回 agent 端口

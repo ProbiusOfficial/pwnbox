@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +18,7 @@ func TestProbeAccelUnixIncludesBIOSDir(t *testing.T) {
 	if err := os.MkdirAll(fwDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fwDir, "bios-256k.bin"), []byte("bios"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(fwDir, "edk2-aarch64-code.fd"), []byte("uefi"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	argsFile := filepath.Join(t.TempDir(), "args.txt")
@@ -43,11 +42,7 @@ func TestProbeAccelUnixIncludesBIOSDir(t *testing.T) {
 	}
 	got := strings.Split(strings.TrimSpace(string(data)), "\n")
 	joined := strings.Join(got, " ")
-	wantMachine := "q35"
-	if runtime.GOARCH == "arm64" {
-		wantMachine = "virt"
-	}
-	for _, want := range []string{"-accel hvf", "-machine " + wantMachine, "-L " + fwDir} {
+	for _, want := range []string{"-accel hvf", "-machine virt", "-L " + fwDir} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("探针参数 %q 缺少 %q", joined, want)
 		}
