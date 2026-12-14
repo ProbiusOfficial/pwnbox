@@ -164,11 +164,11 @@ export namespace main {
 	    password: string;
 	    effective: string;
 	    effectiveProxy: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ProxySettingsView(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.mode = source["mode"];
