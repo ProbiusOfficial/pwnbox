@@ -202,7 +202,7 @@ func TestManifestCacheWriteIsAtomic(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			raw, err := os.ReadFile(path)
+			raw, err := readFileConsistent(path)
 			if err != nil {
 				errs <- err
 				return

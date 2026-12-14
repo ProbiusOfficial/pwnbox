@@ -946,7 +946,7 @@ func writeManifestCacheAtomic(path string, raw []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := replaceFileAtomic(tmpName, path); err != nil {
 		return err
 	}
 	return nil
@@ -1039,7 +1039,7 @@ func readCachedManifest() (*ManifestV3, error) {
 }
 
 func readCachedManifestAt(path string, offline bool) (*ManifestV3, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileConsistent(path)
 	if err != nil {
 		if offline {
 			return nil, errors.New("离线模式下没有本地清单，请改用「导入离线包」")

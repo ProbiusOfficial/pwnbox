@@ -127,7 +127,7 @@ func loadSettingsFrom(paths []string) appSettings {
 	var bestAt time.Time
 	found := false
 	for _, path := range paths {
-		data, err := os.ReadFile(path)
+		data, err := readFileConsistent(path)
 		if err != nil {
 			continue
 		}
@@ -360,8 +360,8 @@ func writeSettingsFileUnlocked(path string, s appSettings) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	// Rename 替换正式文件，读者不会看到 truncate 到一半的内容。
-	if err := os.Rename(tmpName, path); err != nil {
+	// 同目录原子替换正式文件，读者不会看到 truncate 到一半的内容。
+	if err := replaceFileAtomic(tmpName, path); err != nil {
 		return err
 	}
 	return nil
