@@ -208,6 +208,9 @@ func TestDaemonStartRejectsUnknownArchitectureBeforeQEMU(t *testing.T) {
 
 func TestLegacyVMNamesRemainListableAndStoppable(t *testing.T) {
 	for _, name := range []string{".hidden", "-leading", "with space", "semi;colon", "管道|name"} {
+		if runtime.GOOS == "windows" && strings.ContainsRune(name, '|') {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			d := NewDaemon(t.TempDir())
 			state := &VMState{Name: name, PID: 1<<30 - 1, StartedAt: time.Now()}

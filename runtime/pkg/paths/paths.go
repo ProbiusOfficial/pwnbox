@@ -154,7 +154,12 @@ func isExecutableFile(goos, path string) bool {
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	return goos == "windows" || st.Mode()&0o111 != 0
+	// Windows 文件系统不向 Go FileMode 暴露 Unix 执行位；在 Windows 上模拟
+	// Darwin/Linux 路径解析时只能验证 regular file，真实目标构建仍会按目标平台检查。
+	if goos == "windows" || runtime.GOOS == "windows" {
+		return true
+	}
+	return st.Mode()&0o111 != 0
 }
 
 // HasFirmware 判断目录是否含任一受支持的 QEMU 固件。
