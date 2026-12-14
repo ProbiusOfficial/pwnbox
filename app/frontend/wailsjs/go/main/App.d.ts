@@ -12,6 +12,8 @@ export function ApplyUpdate():Promise<void>;
 
 export function AttachTerminal(arg1:string,arg2:string):Promise<void>;
 
+export function AttachTerminalWithNonce(arg1:string,arg2:string,arg3:string):Promise<void>;
+
 export function CheckUpdate():Promise<main.UpdateStatus>;
 
 export function ClearRawLog():Promise<void>;

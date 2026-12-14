@@ -34,6 +34,9 @@ let rawFeedOpen = false;
 let fsRefreshTimer = null;
 let treeRequestGeneration = 0;
 const pendingOpens = new Map();
+let attachNonceSeq = 0;
+const fileTombstones = new Map();
+let fileMutationSeq = 0;
 let sbWidth = Number(localStorage.getItem('pwnbox.sbWidth') || 196);
 
 const statusEl = $('#stState');
@@ -148,6 +151,7 @@ function syncConnStatus() {
   if (p.type !== 'term') { setStatus('就绪', 'ok', true); return; }
   if (p.conn === 'dead') setStatus('终端已断开 · 可新建终端', 'error');
   else if (p.conn === 'down') setStatus('终端连接中断', 'error');
+  else if (p.conn === 'connecting') setStatus('终端连接中…', 'busy');
   else setStatus('已连接', 'ok', true);
 }
 
@@ -191,6 +195,23 @@ function remapPath(path, oldRoot, newRoot) {
   }
   const suffix = value.slice(oldValue.length);
   return newValue === '/' ? (suffix || '/') : newValue + suffix;
+}
+
+function tombstoneForPath(path) {
+  for (const [root, token] of fileTombstones) {
+    if (pathWithin(path, root)) return { root, token };
+  }
+  return null;
+}
+
+function isPathTombstoned(path) {
+  return Boolean(tombstoneForPath(path));
+}
+
+function clearPathTombstone(path) {
+  for (const root of fileTombstones.keys()) {
+    if (pathWithin(path, root) || pathWithin(root, path)) fileTombstones.delete(root);
+  }
 }
 
 const ICON_MAP = {
@@ -485,32 +506,116 @@ function terminalWrite(p, text) {
   if (p?.term && !p.closing) p.term.write(text);
 }
 
-function queueTerminalAttach(p, cwd, { startup = '', reason = 'initial' } = {}) {
-  if (!p || p.closing) return Promise.resolve({ ok: false, stale: true, generation: p?.attachGeneration || 0 });
-  const generation = (p.attachGeneration || 0) + 1;
-  p.attachGeneration = generation;
-  p.attachQueueDepth = (p.attachQueueDepth || 0) + 1;
+function newAttachNonce(p, generation) {
+  attachNonceSeq += 1;
+  return `${p.id}:${generation}:${Date.now()}:${attachNonceSeq}`;
+}
 
-  // AttachTerminal 在 Go 侧会先关闭同 id 的旧 PTY；给这条预期内的 closed
-  // 事件一个短暂 barrier，避免它又触发一轮自动重连。
-  if (reason !== 'reconnect' && (p.hasAttached || p.conn === 'up')) {
-    p.suppressClosed = true;
-    p.suppressTerminalError = true;
-    clearTimeout(p.suppressClosedTimer);
-    p.suppressClosedTimer = setTimeout(() => {
-      p.suppressClosed = false;
-      p.suppressTerminalError = false;
-    }, 1500);
+function eventNonce(msg) {
+  return String(msg?.nonce || msg?.generation || '');
+}
+
+function terminalEventScope(p, msg) {
+  if (!p) return { stale: true };
+  const nonce = eventNonce(msg);
+  const inFlight = p.attachInFlightAttempt;
+  if (nonce) {
+    if (inFlight && nonce === inFlight.nonce) return { current: true, attempt: inFlight, nonce };
+    if (p.activeNonce && nonce === p.activeNonce) return { current: true, attempt: null, nonce };
+    return { stale: true, nonce };
   }
+  // 旧后端没有 nonce 时，attach 期间的事件无法判定来源，记录到当前
+  // attempt，resolve 时不会再无条件把连接标为 up。
+  const attempt = inFlight || (p.attachQueueDepth ? p.attachAttempt : null);
+  return { current: true, attempt, ambiguous: Boolean(attempt), nonce: '' };
+}
+
+function recordAttachEvent(p, msg, type) {
+  const scope = terminalEventScope(p, msg);
+  if (!scope.current || !scope.attempt) return scope;
+  if (type === 'closed') {
+    scope.attempt.closedDuringAttach = true;
+    scope.attempt.result = 'closed-during-attach';
+    p.closedDuringAttach = true;
+  } else if (type === 'error') {
+    scope.attempt.errorDuringAttach = true;
+    if (!scope.attempt.closedDuringAttach) scope.attempt.result = 'error-during-attach';
+    p.errorDuringAttach = true;
+  }
+  return scope;
+}
+
+async function sendPendingStartup(p, generation, nonce) {
+  const command = p?.pendingStartup;
+  if (!command || !terminalLive(p, generation) || p.activeNonce !== nonce || p.conn !== 'up') return false;
+  try {
+    await api.TerminalInput(p.id, command);
+    // 只有最新 attach 仍是当前 session 时才清除；否则留给下一次 attach。
+    if (p.pendingStartup === command && terminalLive(p, generation) && p.activeNonce === nonce) {
+      p.pendingStartup = '';
+      p.startup = '';
+    }
+    return true;
+  } catch (error) {
+    if (terminalLive(p, generation)) {
+      terminalWrite(p, `\r\n\x1b[31m启动命令发送失败: ${error?.message || error}\x1b[0m\r\n`);
+    }
+    return false;
+  }
+}
+
+function schedulePendingStartup(p, generation, nonce) {
+  clearTimeout(p.startupTimer);
+  p.startupTimer = null;
+  if (!p.pendingStartup) return;
+  p.startupTimer = setTimeout(() => {
+    p.startupTimer = null;
+    sendPendingStartup(p, generation, nonce);
+  }, 350);
+}
+
+function queueTerminalAttach(p, cwd, { startup = '', reason = 'initial' } = {}) {
+  if (!p || p.closing) return Promise.resolve({ ok: false, stale: true, result: 'stale', generation: p?.attachGeneration || 0 });
+  if (startup) p.pendingStartup = startup;
+  clearTimeout(p.startupTimer);
+  p.startupTimer = null;
+
+  const generation = (p.attachGeneration || 0) + 1;
+  const nonce = newAttachNonce(p, generation);
+  const attempt = {
+    generation,
+    nonce,
+    reason,
+    result: 'pending',
+    closedDuringAttach: false,
+    errorDuringAttach: false,
+  };
+  p.attachGeneration = generation;
+  p.conn = 'connecting';
+  p.attachAttempt = attempt;
+  p.closedDuringAttach = false;
+  p.errorDuringAttach = false;
+  p.attachResult = attempt;
+  p.attachQueueDepth = (p.attachQueueDepth || 0) + 1;
 
   const run = (p.attachChain || Promise.resolve()).catch(() => {}).then(async () => {
     try {
-      if (!terminalLive(p, generation)) return { ok: false, stale: true, generation };
+      if (!terminalLive(p, generation)) {
+        attempt.result = 'stale';
+        return { ok: false, stale: true, result: attempt.result, generation, nonce };
+      }
       p.attachInFlight = true;
-      p.attachInFlightGeneration = generation;
+      p.attachInFlightAttempt = attempt;
       try {
-        await api.AttachTerminal(p.id, cwd);
+        if (typeof api.AttachTerminalWithNonce === 'function') {
+          await api.AttachTerminalWithNonce(p.id, cwd, nonce);
+        } else {
+          await api.AttachTerminal(p.id, cwd);
+        }
       } catch (error) {
+        attempt.result = attempt.closedDuringAttach
+          ? 'closed-during-attach'
+          : attempt.errorDuringAttach ? 'error-during-attach' : 'error';
         const current = terminalLive(p, generation);
         if (current) {
           p.conn = 'down';
@@ -518,37 +623,53 @@ function queueTerminalAttach(p, cwd, { startup = '', reason = 'initial' } = {}) 
           if (reason === 'initial') terminalWrite(p, `\r\n\x1b[31m连接失败: ${error?.message || error}\x1b[0m\r\n`);
           else if (reason === 'reconnect') terminalWrite(p, `\x1b[31m[重连失败: ${error?.message || error}]\x1b[0m\r\n`);
         }
-        return { ok: false, stale: !current, error, generation };
+        return {
+          ok: false, stale: !current, result: attempt.result, error, generation, nonce,
+          closedDuringAttach: attempt.closedDuringAttach,
+          errorDuringAttach: attempt.errorDuringAttach,
+        };
       }
 
       if (!terminalLive(p, generation)) {
-        // Attach 成功时 pane 可能已关闭，或已有更新 generation；串行队列
-        // 保证这里关闭的是当前这条晚到 session，不会误关下一代 attach。
+        attempt.result = 'stale';
+        // 串行队列保证这里关闭的是当前这条晚到 session，不会误关下一代 attach。
         await api.TerminalClose(p.id).catch(() => {});
-        return { ok: false, stale: true, generation };
+        if (p.activeNonce === nonce) p.activeNonce = null;
+        return { ok: false, stale: true, result: attempt.result, generation, nonce };
       }
+      if (attempt.closedDuringAttach || attempt.errorDuringAttach) {
+        attempt.result = attempt.closedDuringAttach ? 'closed-during-attach' : 'error-during-attach';
+        p.conn = 'down';
+        p.activeNonce = null;
+        if (p.id === activeId) syncConnStatus();
+        terminalWrite(p, `\x1b[31m[attach 期间连接已${attempt.closedDuringAttach ? '关闭' : '报错'}，未标记为已连接]\x1b[0m\r\n`);
+        await api.TerminalClose(p.id).catch(() => {});
+        return {
+          ok: false, stale: false, result: attempt.result, generation, nonce,
+          closedDuringAttach: attempt.closedDuringAttach,
+          errorDuringAttach: attempt.errorDuringAttach,
+        };
+      }
+
+      attempt.result = 'up';
+      p.activeNonce = nonce;
       p.hasAttached = true;
       p.conn = 'up';
       if (p.id === activeId) syncConnStatus();
-      if (startup) {
-        setTimeout(() => {
-          if (!terminalLive(p, generation) || p.conn !== 'up') return;
-          api.TerminalInput(p.id, startup).catch((error) => {
-            terminalWrite(p, `\r\n\x1b[31m${error?.message || error}\x1b[0m\r\n`);
-          });
-          p.term?.focus();
-        }, 350);
-      }
-      return { ok: true, stale: false, generation };
+      schedulePendingStartup(p, generation, nonce);
+      return { ok: true, stale: false, result: attempt.result, generation, nonce };
     } finally {
-      if (p.attachInFlightGeneration === generation) {
+      if (p.attachInFlightAttempt === attempt) {
         p.attachInFlight = false;
-        p.attachInFlightGeneration = null;
+        p.attachInFlightAttempt = null;
       }
       p.attachQueueDepth = Math.max(0, (p.attachQueueDepth || 1) - 1);
     }
   });
-  p.attachChain = run.catch((error) => ({ ok: false, stale: true, error, generation }));
+  p.attachChain = run.catch((error) => {
+    attempt.result = 'error';
+    return { ok: false, stale: true, result: attempt.result, error, generation, nonce };
+  });
   return p.attachChain;
 }
 
@@ -560,8 +681,11 @@ async function createTerminal(title = 'shell', cwd = currentDir, startup = '', o
     `<span class="pane-path" title="${esc(cwd)}">${esc(cwd)}</span><span class="pane-meta">UTF-8</span><span class="pane-meta">PTY</span>`) +
     '<div class="term-host"></div><div class="drop-overlay"><span>放到当前目录</span></div>';
   const overlay = $('.drop-overlay', el);
-  const p = { id, el, type: 'term', title, cwd, startup, detached: false, floatWin: null, gid: null,
-    pathEl: $('.pane-path', el) };
+  const p = {
+    id, el, type: 'term', title, cwd, startup, pendingStartup: startup || '',
+    startupTimer: null, activeNonce: null, attachAttempt: null, attachInFlightAttempt: null,
+    detached: false, floatWin: null, gid: null, pathEl: $('.pane-path', el),
+  };
   panes.push(p);
   bindPaneTools(p);
   mountPane(p, opts);
@@ -772,35 +896,46 @@ function bindEditor(p) {
   gutter(p);
 }
 
-function enqueueEditorSave(p, request) {
-  // openFile 保证同一路径只有一个 editor；队列挂在 editor 上，rename 后
-  // 旧路径请求与后续新路径请求仍保持同一条串行链。
-  if (!p.saveQueue) p.saveQueue = { running: false, pending: null };
-  const queue = p.saveQueue;
-  return new Promise((resolve) => {
-    if (queue.pending) {
-      // 尚未开始的快照直接合并；所有等待者都拿最新快照的结果。
-      queue.pending = {
-        ...request,
-        waiters: queue.pending.waiters.concat(resolve),
-      };
-    } else {
-      queue.pending = { ...request, waiters: [resolve] };
+function editorOperationQueue(p) {
+  if (!p.saveQueue || !Array.isArray(p.saveQueue.items)) {
+    p.saveQueue = { running: false, items: [], idleWaiters: [] };
+  }
+  return p.saveQueue;
+}
+
+function notifyEditorQueueIdle(p, queue) {
+  if (queue.running || queue.items.length) return;
+  const waiters = queue.idleWaiters.splice(0);
+  for (const resolve of waiters) resolve();
+}
+
+function drainEditorOperationQueue(p, queue) {
+  if (queue.running) return;
+  const item = queue.items.shift();
+  if (!item) { notifyEditorQueueIdle(p, queue); return; }
+  queue.running = true;
+  item.started = true;
+  Promise.resolve().then(() => item.run()).catch((error) => ({ ok: false, error })).then((result) => {
+    if (item.kind === 'save') {
+      for (const resolve of item.waiters) resolve(result);
+    } else if (item.resolve) {
+      item.resolve(result);
     }
-    drainEditorSaveQueue(p, queue);
+    queue.running = false;
+    drainEditorOperationQueue(p, queue);
   });
 }
 
-async function drainEditorSaveQueue(p, queue) {
-  if (queue.running || !queue.pending) return;
-  queue.running = true;
-  const request = queue.pending;
-  queue.pending = null;
-  let result;
+async function performEditorSave(p, item) {
+  const request = item.request;
+  const path = p.path;
+  if (p.tombstone || isPathTombstoned(path) || isPathTombstoned(request.path)) {
+    return { ok: false, tombstoned: true, current: false, path, generation: request.generation };
+  }
   try {
-    await api.WriteTextFile(request.path, request.content);
+    await api.WriteTextFile(path, request.content);
     const current = paneById(p.id) === p && !p.closing
-      && p.path === request.path
+      && p.path === path
       && p.editGeneration === request.generation
       && p.textarea.value === request.content;
     if (current) {
@@ -808,14 +943,54 @@ async function drainEditorSaveQueue(p, queue) {
       $('.state', p.el).textContent = '已保存';
       $('.state', p.el).style.color = 'var(--success)';
     }
-    result = { ok: true, current, ...request };
+    return { ok: true, current, path, generation: request.generation, content: request.content };
   } catch (error) {
-    result = { ok: false, current: false, error, ...request };
+    return { ok: false, current: false, error, path, generation: request.generation, content: request.content };
   }
-  for (const resolve of request.waiters) resolve(result);
-  queue.running = false;
-  if (queue.pending) drainEditorSaveQueue(p, queue);
-  else if (p.saveQueue === queue) p.saveQueue = null;
+}
+
+function enqueueEditorSave(p, request) {
+  // openFile 保证同一路径只有一个 editor；队列挂在 editor 上，rename/delete
+  // barrier 也能和保存共用同一条链。尚未开始的连续 save 合并为最新快照。
+  const queue = editorOperationQueue(p);
+  return new Promise((resolve) => {
+    const last = queue.items[queue.items.length - 1];
+    if (last?.kind === 'save' && !last.started) {
+      last.request = request;
+      last.waiters.push(resolve);
+    } else {
+      const item = { kind: 'save', request, waiters: [resolve], started: false, run: null };
+      item.run = () => performEditorSave(p, item);
+      queue.items.push(item);
+    }
+    drainEditorOperationQueue(p, queue);
+  });
+}
+
+function enqueueEditorBarrier(p, run) {
+  const queue = editorOperationQueue(p);
+  let readyResolve;
+  const ready = new Promise((resolve) => { readyResolve = resolve; });
+  const item = {
+    kind: 'barrier',
+    started: false,
+    ready,
+    run: async () => {
+      readyResolve();
+      return run();
+    },
+    resolve: null,
+  };
+  const promise = new Promise((resolve) => { item.resolve = resolve; });
+  queue.items.push(item);
+  drainEditorOperationQueue(p, queue);
+  return { ready, promise };
+}
+
+function waitEditorQueueIdle(p) {
+  const queue = editorOperationQueue(p);
+  if (!queue.running && !queue.items.length) return Promise.resolve();
+  return new Promise((resolve) => queue.idleWaiters.push(resolve));
 }
 
 function saveEditor(p, silent = false) {
@@ -829,7 +1004,7 @@ function saveEditor(p, silent = false) {
   };
   return enqueueEditorSave(p, request).then((result) => {
     if (!silent && result.ok && result.current) toast('已保存', 'ok');
-    if (!silent && !result.ok) toast(result.error?.message || String(result.error), 'error');
+    if (!silent && !result.ok && !result.tombstoned) toast(result.error?.message || String(result.error), 'error');
     return result;
   });
 }
@@ -839,7 +1014,7 @@ async function saveEditorForRun(p) {
   while (p && !p.closing) {
     const result = await saveEditor(p, true);
     if (!result.ok) {
-      toast(result.error?.message || String(result.error), 'error');
+      if (!result.tombstoned) toast(result.error?.message || String(result.error), 'error');
       return null;
     }
     if (result.current && result.path === p.path && result.generation === p.editGeneration) return result;
@@ -985,8 +1160,12 @@ function disposeTerminal(p) {
   p.closing = true;
   clearTimeout(p.reconnectTimer);
   clearTimeout(p.suppressClosedTimer);
+  clearTimeout(p.startupTimer);
   p.suppressClosed = false;
   p.suppressTerminalError = false;
+  p.activeNonce = null;
+  p.attachInFlight = false;
+  p.attachInFlightAttempt = null;
   const term = p.term;
   p.term = null;
   if (term?.dispose) {
@@ -1378,7 +1557,7 @@ function remapOpenPaths(oldPath, newPath) {
 
 async function openFile(path) {
   const requestedPath = String(path || '');
-  if (!requestedPath) return null;
+  if (!requestedPath || isPathTombstoned(requestedPath)) return null;
   const existing = panes.find((p) => p.type === 'editor' && p.path === requestedPath);
   if (existing) { activate(existing.id); return existing; }
 
@@ -1400,6 +1579,7 @@ async function openFile(path) {
       content = await api.ReadTextFile(entry.path);
     }
     const actualPath = entry.path;
+    if (entry.tombstone || isPathTombstoned(actualPath)) return null;
     const duplicate = panes.find((p) => p.type === 'editor' && p.path === actualPath);
     if (duplicate) {
       activate(duplicate.id);
@@ -1428,6 +1608,7 @@ async function newFile() {
   while (treeRows.some((r) => r.path === path)) path = joinPath(currentDir, `untitled-${i++}`);
   try {
     await api.CreateFile(path);
+    clearPathTombstone(path);
     await loadTree();
     await openFile(path);
     const row = [...treeEl.querySelectorAll('.tree-row')].find((r) => r.dataset.path === path);
@@ -1442,10 +1623,58 @@ async function newDir() {
   while (treeRows.some((r) => r.path === path)) path = joinPath(currentDir, `untitled_dir-${i++}`);
   try {
     await api.CreateDirectory(path);
+    clearPathTombstone(path);
     await loadTree();
     const row = [...treeEl.querySelectorAll('.tree-row')].find((r) => r.dataset.path === path);
     if (row) renameRow(row, { path, name: baseName(path), kind: 'dir' });
   } catch (err) { toast(err.message || String(err), 'error'); }
+}
+
+function editorsUnderPath(path) {
+  return panes.filter((p) => p.type === 'editor' && pathWithin(p.path, path));
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+async function withPathMutation(path, kind, operation, onSuccess = null) {
+  const editors = editorsUnderPath(path);
+  const pending = kind === 'delete'
+    ? [...new Set(pendingOpens.values())].filter((entry) => pathWithin(entry.path, path))
+    : [];
+  const token = `mutation-${++fileMutationSeq}`;
+  const gate = deferred();
+  const barriers = editors.map((p) => enqueueEditorBarrier(p, () => gate.promise));
+  if (kind === 'delete') {
+    fileTombstones.set(path, token);
+    for (const p of editors) p.tombstone = token;
+    for (const entry of pending) entry.tombstone = token;
+  }
+
+  let backendSucceeded = false;
+  try {
+    await Promise.all(barriers.map((barrier) => barrier.ready));
+    await operation();
+    backendSucceeded = true;
+    if (onSuccess) await onSuccess({ editors, pending, token });
+    return true;
+  } finally {
+    if (kind === 'delete' && !backendSucceeded) {
+      if (fileTombstones.get(path) === token) fileTombstones.delete(path);
+      for (const p of editors) if (p.tombstone === token) p.tombstone = null;
+      for (const entry of pending) if (entry.tombstone === token) entry.tombstone = null;
+    }
+    gate.resolve();
+    await Promise.all(barriers.map((barrier) => barrier.promise));
+    if (kind === 'delete' && backendSucceeded) {
+      // 等 tombstone 保护住所有已经排在 barrier 后面的 save，再允许未来
+      // 在同一路径新建文件时清除它。
+      await Promise.all(editors.map(waitEditorQueueIdle));
+    }
+  }
 }
 
 function renameRow(row, item) {
@@ -1464,8 +1693,15 @@ function renameRow(row, item) {
     if (!ok || !name || name === item.name) { renderTree(); return; }
     const next = joinPath(dirName(item.path), name);
     try {
-      await api.RenamePath(item.path, next);
-      remapOpenPaths(item.path, next);
+      await withPathMutation(
+        item.path,
+        'rename',
+        () => api.RenamePath(item.path, next),
+        () => {
+          clearPathTombstone(next);
+          remapOpenPaths(item.path, next);
+        },
+      );
       selectedPath = next;
       await loadTree();
       renderTabs();
@@ -1489,8 +1725,11 @@ async function deletePath(path) {
   });
   if (!ok) return;
   try {
-    await api.DeletePath(path);
-    [...panes].filter((p) => p.path === path || (p.type === 'editor' && p.path.startsWith(path + '/'))).forEach((p) => closePane(p.id));
+    await withPathMutation(path, 'delete', () => api.DeletePath(path), () => {
+      for (const p of [...panes]) {
+        if (p.path === path || (p.type === 'editor' && p.path.startsWith(path + '/'))) closePane(p.id);
+      }
+    });
     await loadTree();
   } catch (err) { toast(err.message || String(err), 'error'); }
 }
@@ -1632,8 +1871,15 @@ function installDrop(el, overlay, getCwd) {
     if (fromTree) {
       const dest = joinPath(getCwd(), baseName(fromTree));
       try {
-        await api.RenamePath(fromTree, dest);
-        remapOpenPaths(fromTree, dest);
+        await withPathMutation(
+          fromTree,
+          'rename',
+          () => api.RenamePath(fromTree, dest),
+          () => {
+            clearPathTombstone(dest);
+            remapOpenPaths(fromTree, dest);
+          },
+        );
         await loadTree();
         toast(`已移动到 ${dest}`, 'ok');
       }
@@ -1687,10 +1933,24 @@ $('#filePicker').addEventListener('change', async (e) => {
 window.runtime.EventsOn('pwnbox:terminal', (msg) => {
   const p = paneById(msg.session);
   if (!p || !p.term || p.closing) return;
+  const scope = terminalEventScope(p, msg);
+  if (scope.stale) return;
   if (msg.type === 'stdout' || msg.type === 'stderr') p.term.write(msg.data);
-  if (msg.type === 'error') p.term.write(`\r\n\x1b[31m${msg.data}\x1b[0m\r\n`);
+  if (msg.type === 'error') {
+    const eventScope = recordAttachEvent(p, msg, 'error');
+    if (eventScope.attempt && (p.attachInFlightAttempt || p.attachQueueDepth)) return;
+    p.term.write(`\r\n\x1b[31m${msg.data}\x1b[0m\r\n`);
+    p.conn = 'down';
+    if (p.id === activeId) syncConnStatus();
+  }
   // shell 正常 exit 属于预期行为，用会自愈的 toast，别把状态栏钉死
-  if (msg.type === 'exit' && !p.attachInFlight) {
+  if (msg.type === 'exit') {
+    if (scope.attempt && (p.attachInFlightAttempt || p.attachQueueDepth)) {
+      recordAttachEvent(p, msg, 'closed');
+      return;
+    }
+    if (p.attachInFlight || p.attachQueueDepth) return;
+    p.activeNonce = null;
     p.conn = 'exit';
     if (p.id === activeId) toast(`会话 ${p.title} 已退出`, 'warn');
   }
@@ -1698,12 +1958,10 @@ window.runtime.EventsOn('pwnbox:terminal', (msg) => {
 window.runtime.EventsOn('pwnbox:terminal-error', (msg) => {
   const p = paneById(msg.session);
   if (!p || !p.term || p.closing) return;
-  // 主动 Attach 期间收到的 error 可能属于被 Go 侧替换的旧 session，
-  // 不让他覆盖当前 generation 的连接状态。
-  if (p.suppressTerminalError) {
-    p.suppressTerminalError = false;
-    return;
-  }
+  const scope = recordAttachEvent(p, msg, 'error');
+  if (scope.stale) return;
+  // 当前 attach 的事件先进入 attempt；旧 session 的 nonce 事件已在上面过滤。
+  if (scope.attempt && (p.attachInFlightAttempt || p.attachQueueDepth)) return;
   if (p.attachInFlight || p.attachQueueDepth) return;
   p.term.write(`\r\n\x1b[31m${msg.data}\x1b[0m\r\n`);
   p.conn = 'down';
@@ -1721,6 +1979,7 @@ async function handleTerminalClosed(p) {
   // 已经代表最新意图，不再为它另起一条重连链。
   if (p.attachInFlight || p.attachQueueDepth) return;
 
+  p.activeNonce = null;
   p.term.write('\r\n\x1b[90m[连接已关闭]\x1b[0m\r\n');
   p.reconnects = (p.reconnects || 0) + 1;
   if (p.reconnects > 3) {
@@ -1742,7 +2001,14 @@ async function handleTerminalClosed(p) {
 }
 
 window.runtime.EventsOn('pwnbox:terminal-closed', (msg) => {
-  handleTerminalClosed(paneById(msg.session));
+  const p = paneById(msg.session);
+  if (!p || !p.term || p.closing) return;
+  const scope = recordAttachEvent(p, msg, 'closed');
+  if (scope.stale) return;
+  if (scope.attempt && (p.attachInFlightAttempt || p.attachQueueDepth)) return;
+  if (p.attachInFlight || p.attachQueueDepth) return;
+  if (scope.nonce && scope.nonce !== p.activeNonce) return;
+  handleTerminalClosed(p);
 });
 
 /* ---------- toolbar & navigation ---------- */
@@ -1968,6 +2234,23 @@ $('#openDataDir').addEventListener('click', () => api.OpenDataDir().catch((e) =>
 
 /* ---------- 网络代理 ---------- */
 
+const proxyFieldSelectors = ['#proxyMode', '#proxyScheme', '#proxyHost', '#proxyPort', '#proxyUsername', '#proxyPassword'];
+let proxyEditGeneration = 0;
+let proxyLoadGeneration = 0;
+let proxyLoaded = false;
+let proxyDirty = false;
+let proxySaving = false;
+
+function proxyFields() {
+  return proxyFieldSelectors.map((selector) => $(selector)).filter(Boolean);
+}
+
+function setProxyFormDisabled(disabled) {
+  for (const el of proxyFields()) el.disabled = disabled;
+  const save = $('#proxySave');
+  if (save) save.disabled = disabled || proxySaving;
+}
+
 function syncProxyManualFields() {
   const mode = $('#proxyMode')?.value || 'auto';
   const manual = mode === 'manual';
@@ -1991,49 +2274,107 @@ function setProxyStatus(text, kind = '') {
   el.title = text || '';
 }
 
+function markProxyEdited() {
+  proxyEditGeneration += 1;
+  proxyDirty = true;
+  if (proxyLoaded && !proxySaving) setProxyStatus('有未保存修改', 'busy');
+}
+
+function applyProxySettings(v) {
+  const mode = ['auto', 'direct', 'manual'].includes(v.mode) ? v.mode : 'auto';
+  $('#proxyMode').value = mode;
+  $('#proxyScheme').value = v.scheme || v.type || 'http';
+  $('#proxyHost').value = v.host || '';
+  $('#proxyPort').value = v.port || '';
+  $('#proxyUsername').value = v.username || '';
+  $('#proxyPassword').value = v.password || '';
+  syncProxyManualFields();
+}
+
 async function refreshProxySettings() {
-  if (!api.ProxySettings) return;
+  if (!api.ProxySettings) {
+    proxyLoaded = true;
+    setProxyFormDisabled(false);
+    return null;
+  }
+  const requestGeneration = ++proxyLoadGeneration;
+  const editGeneration = proxyEditGeneration;
+  const dirtyAtStart = proxyDirty;
+  if (!proxyLoaded) {
+    setProxyFormDisabled(true);
+    setProxyStatus('读取中…', 'busy');
+  }
   try {
     const v = await api.ProxySettings();
-    const mode = ['auto', 'direct', 'manual'].includes(v.mode) ? v.mode : 'auto';
-    $('#proxyMode').value = mode;
-    $('#proxyScheme').value = v.scheme || v.type || 'http';
-    $('#proxyHost').value = v.host || '';
-    $('#proxyPort').value = v.port || '';
-    $('#proxyUsername').value = v.username || '';
-    $('#proxyPassword').value = v.password || '';
-    syncProxyManualFields();
-    const effective = v.effectiveProxy || v.effective || '';
-    setProxyStatus(effective ? `当前：${effective}` : '', effective ? 'ok' : '');
+    if (requestGeneration !== proxyLoadGeneration) return null;
+    const canApply = !dirtyAtStart && !proxyDirty && editGeneration === proxyEditGeneration;
+    if (canApply) {
+      applyProxySettings(v);
+      proxyDirty = false;
+    }
+    proxyLoaded = true;
+    if (!proxySaving) setProxyFormDisabled(false);
+    if (canApply) {
+      const effective = v.effectiveProxy || v.effective || '';
+      setProxyStatus(effective ? `当前：${effective}` : '', effective ? 'ok' : '');
+    } else if (proxyDirty) {
+      setProxyStatus('有未保存修改', 'busy');
+    }
+    return v;
   } catch (err) {
-    setProxyStatus(err.message || String(err), 'error');
+    if (requestGeneration === proxyLoadGeneration) {
+      proxyLoaded = true;
+      if (!proxyDirty) setProxyStatus(err.message || String(err), 'error');
+    }
+    return null;
+  } finally {
+    if (requestGeneration === proxyLoadGeneration && !proxySaving) setProxyFormDisabled(false);
   }
 }
 
+for (const el of proxyFields()) {
+  const event = el.tagName === 'SELECT' ? 'change' : 'input';
+  el.addEventListener(event, markProxyEdited);
+}
 $('#proxyMode')?.addEventListener('change', syncProxyManualFields);
+setProxyFormDisabled(true);
+
 $('#proxySave')?.addEventListener('click', async () => {
-  if (!api.SaveProxySettings) return;
+  if (!api.SaveProxySettings || proxySaving || !proxyLoaded) return;
   const btn = $('#proxySave');
-  btn.disabled = true;
-  setProxyStatus('保存中…');
+  const saveGeneration = proxyEditGeneration;
+  const values = {
+    mode: $('#proxyMode').value,
+    scheme: $('#proxyScheme').value,
+    type: $('#proxyScheme').value,
+    host: $('#proxyHost').value.trim(),
+    port: $('#proxyPort').value.trim(),
+    username: $('#proxyUsername').value,
+    password: $('#proxyPassword').value,
+  };
+  proxySaving = true;
+  ++proxyLoadGeneration; // 使保存开始前已在途的加载响应失效
+  setProxyFormDisabled(false);
+  setProxyStatus('保存中…', 'busy');
   try {
-    await api.SaveProxySettings({
-      mode: $('#proxyMode').value,
-      scheme: $('#proxyScheme').value,
-      type: $('#proxyScheme').value,
-      host: $('#proxyHost').value.trim(),
-      port: $('#proxyPort').value.trim(),
-      username: $('#proxyUsername').value,
-      password: $('#proxyPassword').value,
-    });
-    await refreshProxySettings();
-    setProxyStatus('已保存，立即生效', 'ok');
+    await api.SaveProxySettings(values);
+    const editedDuringSave = proxyEditGeneration !== saveGeneration;
+    if (!editedDuringSave) {
+      proxyDirty = false;
+      await refreshProxySettings();
+      setProxyStatus('已保存，立即生效', 'ok');
+    } else {
+      // 保存的是旧快照；用户后来输入的字段继续保留，等待下一次保存。
+      proxyDirty = true;
+      setProxyStatus('已保存，但仍有未保存修改', 'busy');
+    }
     toast('网络代理设置已保存', 'ok');
   } catch (err) {
     setProxyStatus(err.message || String(err), 'error');
     toast(err.message || String(err), 'error');
   } finally {
-    btn.disabled = false;
+    proxySaving = false;
+    setProxyFormDisabled(false);
   }
 });
 
@@ -2960,7 +3301,12 @@ async function reconnect() {
         if (generation !== reconnectGeneration) return;
         if (!result.ok && !result.stale) {
           p.conn = 'down';
-          terminalWrite(p, `\r\n\x1b[31m重新连接失败: ${result.error?.message || result.error}\x1b[0m\r\n`);
+          const message = result.closedDuringAttach
+            ? 'attach 期间连接关闭，未标记为已连接'
+            : result.errorDuringAttach
+              ? 'attach 期间收到错误，未标记为已连接'
+              : (result.error?.message || result.error || '未知错误');
+          terminalWrite(p, `\r\n\x1b[31m重新连接失败: ${message}\x1b[0m\r\n`);
         }
       }
       if (generation === reconnectGeneration) syncConnStatus();

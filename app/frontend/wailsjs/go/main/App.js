@@ -22,6 +22,10 @@ export function AttachTerminal(arg1, arg2) {
   return window['go']['main']['App']['AttachTerminal'](arg1, arg2);
 }
 
+export function AttachTerminalWithNonce(arg1, arg2, arg3) {
+  return window['go']['main']['App']['AttachTerminalWithNonce'](arg1, arg2, arg3);
+}
+
 export function CheckUpdate() {
   return window['go']['main']['App']['CheckUpdate']();
 }

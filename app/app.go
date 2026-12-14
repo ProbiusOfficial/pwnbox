@@ -87,10 +87,11 @@ type App struct {
 }
 
 type termSession struct {
-	id   string
-	cwd  string
-	conn net.Conn
-	done chan struct{}
+	id    string
+	cwd   string
+	nonce string
+	conn  net.Conn
+	done  chan struct{}
 }
 
 type FileEntry struct {
@@ -784,9 +785,23 @@ func (a *App) DestroySandbox() error {
 }
 
 // AttachTerminal 建立一条真实 PTY 长连接，输出通过 Wails 事件推给前端。
+// 保留旧签名供旧前端/调用方使用；新前端使用 AttachTerminalWithNonce 关联事件。
 func (a *App) AttachTerminal(id, cwd string) error {
+	return a.attachTerminal(id, cwd, "")
+}
+
+// AttachTerminalWithNonce 与 AttachTerminal 相同，但会把 nonce 原样带入终端事件。
+func (a *App) AttachTerminalWithNonce(id, cwd, nonce string) error {
+	return a.attachTerminal(id, cwd, nonce)
+}
+
+func (a *App) attachTerminal(id, cwd, nonce string) error {
 	if id == "" {
 		return fmt.Errorf("session id required")
+	}
+	nonce = strings.TrimSpace(nonce)
+	if len(nonce) > 128 {
+		return fmt.Errorf("session nonce too long")
 	}
 	if err := a.ensureSandbox(false); err != nil {
 		return err
@@ -852,7 +867,7 @@ func (a *App) AttachTerminal(id, cwd string) error {
 		return err
 	}
 
-	sess := &termSession{id: id, cwd: cwd, conn: conn, done: make(chan struct{})}
+	sess := &termSession{id: id, cwd: cwd, nonce: nonce, conn: conn, done: make(chan struct{})}
 	a.mu.Lock()
 	a.sessions[id] = sess
 	a.mu.Unlock()
@@ -1418,13 +1433,15 @@ func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
 		}
 		a.mu.Unlock()
 		close(sess.done)
-		runtime.EventsEmit(a.ctx, "pwnbox:terminal-closed", map[string]string{"session": sess.id})
+		runtime.EventsEmit(a.ctx, "pwnbox:terminal-closed", map[string]string{
+			"session": sess.id, "nonce": sess.nonce,
+		})
 	}()
 	for {
 		frameType, payload, err := readFrame(r)
 		if err != nil {
 			runtime.EventsEmit(a.ctx, "pwnbox:terminal-error", map[string]string{
-				"session": sess.id, "data": err.Error(),
+				"session": sess.id, "nonce": sess.nonce, "data": err.Error(),
 			})
 			return
 		}
@@ -1435,7 +1452,7 @@ func (a *App) pumpTerminal(sess *termSession, r io.Reader) {
 			continue
 		}
 		runtime.EventsEmit(a.ctx, "pwnbox:terminal", map[string]string{
-			"session": sess.id, "type": kind, "data": string(payload),
+			"session": sess.id, "nonce": sess.nonce, "type": kind, "data": string(payload),
 		})
 		if frameType == frameExit || frameType == frameError {
 			return
