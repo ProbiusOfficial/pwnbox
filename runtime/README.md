@@ -131,29 +131,13 @@ runtime config init|show|path
 runtime doctor
 ```
 
-## Daemon 与 Socket API
+## Daemon 与本地 API
 
-Gamebox 现在采用 Docker-like 的本机 daemon 形态，但 API 是 Gamebox 原生协议，不兼容 Docker Engine API。CLI 是前台 client；容器、网络、端口 proxy 状态由后台 daemon 持有。
+`runtime` 采用类似 Docker 的后台守护进程形态（使用 pwnbox 自身协议，不兼容 Docker Engine API）。CLI 与桌面端都作为客户端与后台 daemon 通信，容器、网络与端口转发状态由 daemon 统一管理。
 
-默认 socket：
+Unix 默认 socket 为 `~/.helloctf/run/pwnbox.sock`（可用环境变量 `PWNBOX_SOCK` 覆盖）；桌面端拉起时默认通过本地回环 TCP（`127.0.0.1:19735`，实际地址写入 `<数据目录>/run/daemon.addr`）通信。
 
-```bash
-~/.helloctf/run/pwnbox.sock
-```
-
-Wails 离线版默认 socket：
-
-```bash
-~/.helloctf/run/pwnbox.sock
-```
-
-可用环境变量覆盖：
-
-```bash
-export PWNBOX_SOCK=/var/run/pwnbox.sock
-```
-
-主要本机 API：
+主要本地 API：
 
 | API | 说明 |
 |-----|------|
@@ -163,14 +147,12 @@ export PWNBOX_SOCK=/var/run/pwnbox.sock
 | `POST /v1/containers/{id}/stop` | 停止容器并关闭 proxy listener |
 | `DELETE /v1/containers/{id}` | 删除容器、proxy 状态与 listener |
 | `POST /v1/containers/{id}/exec` | 非交互 exec |
-| `POST /v1/containers/{id}/exec/stream` | 交互式 exec，HTTP Upgrade 后使用 Gamebox framed stream |
+| `POST /v1/containers/{id}/exec/stream` | 交互式 exec（HTTP Upgrade 后走帧流协议） |
 | `POST /v1/containers/{id}/logs` | 读取容器日志 |
 | `POST /v1/networks/create` | 创建 bridge 网络 |
 | `DELETE /v1/networks/{name}` | 删除 bridge 网络 |
 | `GET /v1/proxies` | 查看持久化 host port proxy 映射 |
 | `POST /v1/vm/snapshot?name=...` | 保存 VM RAM 快照（迁移源停止），用于后续快速恢复 |
-
-Platform 或其他本地服务可以挂载该 socket 后调用 Pwnbox API，例如把宿主机 socket 挂载到容器内 `/var/run/pwnbox.sock`，并在 platform 配置中设置 `container.backends.pwnbox.socket`。挂载方式由部署侧负责，Gamebox 不要求修改调用方 Dockerfile。
 
 ## 构建
 
@@ -246,6 +228,6 @@ initramfs 的 `build-version` 侧车文件比对，版本不一致时忽略模�
 
 Go / QEMU + KVM/HVF/WHPX/HAXM / containerd + runc / gRPC (protobuf) / virtio-9p（可选）/ 宿主机只读 OCI registry（回退）/ cobra / OCI image-spec
 
-## License
+## 许可
 
-MIT
+遵循仓库根目录的 [LICENSE](../LICENSE)（AGPL-3.0）及第三方致谢 [NOTICE](../NOTICE)。

@@ -26,8 +26,7 @@ func replaceExeNative(target, next, expectedSHA256 string) (bool, error) {
 //
 // 不支持：runtime 与主程序一起封装在已签名的 .app 内，单独替换 Contents/MacOS/pwnbox
 // 会使整个 bundle 的代码签名失效（Apple Silicon 上会直接拒绝启动或被 Gatekeeper 拦截）。
-// 按 docs/release-multiplatform-plan.md §5.3，macOS 应整包替换 .app（DMG/zip），
-// 应用内只检查版本并引导下载，不做原地二进制替换，也不做 bsdiff。
+// macOS 应整包替换 .app，应用内只检查版本并引导下载，不做原地二进制替换，也不做 bsdiff。
 func darwinSupportsInPlaceUpdate() bool { return false }
 
 // applyUpdateElevated 在 update.go 判定安装目录不可写时调用。

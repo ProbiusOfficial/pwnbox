@@ -77,7 +77,7 @@ pwndbg> search -t byte 0x5f, 0xc3
 ## 4. 在 pwndbg 里确认溢出偏移
 
 最稳的办法是让程序跑起来、在 `read` 之后下断点，然后灌一个带标记的
-cyclical 串，看 `rsp` 上落的是哪一段。
+`cyclic` 串，看 `rsp` 上落的是哪一段。
 
 ```python
 from pwn import *
