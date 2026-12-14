@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func bundledTestSum(data []byte) string {
@@ -654,5 +656,20 @@ func TestExternalProviderRefreshesVariantRecord(t *testing.T) {
 	record := loadComponentState().Components["qemu"]
 	if record.Version != "current-variant" {
 		t.Fatalf("external provider record = %+v", record)
+	}
+}
+
+func TestCombinedOutputAndCancelChecksContextBeforeCancel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+	_, runErr, contextErr := combinedOutputAndCancel(ctx, cancel, cmd)
+	if runErr != nil {
+		t.Fatalf("helper command failed: %v", runErr)
+	}
+	if contextErr != nil {
+		t.Fatalf("successful command recorded context error: %v", contextErr)
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("cancel was not called after context check: %v", ctx.Err())
 	}
 }
