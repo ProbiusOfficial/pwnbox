@@ -1816,7 +1816,7 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 	}
 	// 只写目标安装目录（或用户配置目录），绝不写「当前 exe 所在目录」——
 	// 否则从下载目录运行时会在别人的文件夹里留下 pwnbox-settings.json。
-	if err := saveSettingsIn(installDir, appSettings{DataDir: dataDir, InstallDir: installDir}); err != nil {
+	if err := saveSettingsIn(installDir, settingsForInstall(installDir, dataDir)); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
 

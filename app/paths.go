@@ -7,7 +7,8 @@ package main
 // 「某个函数写错了」，而是同一份契约被复制成了好几份。下面把契约收敛成几个单点：
 //
 //	appSettings            所有可覆盖项集中在一个结构里（全部可选，留空走默认推导）
-//	settingsCandidates()   loadSettings / saveSettings 共用同一套探测列表
+//	settingsCandidates()   loadSettings / saveSettings 共用同一套设置文件探测列表
+//	registered fallback    Windows 设置缺失/失效时补全有效安装/数据目录
 //	BuildRuntimeEnv()      app → runtime 子进程环境的唯一构造器
 //	daemonAddress()        daemon 端口从「常量」变成「可落盘、可探测的事实」
 
@@ -99,12 +100,16 @@ func dirWritable(dir string) bool {
 // loadSettings 按 settingsCandidates 读配置。
 //
 // 两个位置都可能存在（例如管理员预置了便携配置、用户又在 %AppData% 里改过），
-// 取 mtime 最新的那份，让「最后写的赢」——这样即使某一侧不可写，也不会永远读到旧值。
+// 取 mtime 最新的那份，让「最后写的赢」。Windows 再用有效注册表记录补全缺失或失效目录。
 func loadSettings() appSettings {
+	return applyRegisteredSettingsFallback(loadSettingsFrom(settingsCandidates()))
+}
+
+func loadSettingsFrom(paths []string) appSettings {
 	var best appSettings
 	var bestAt time.Time
 	found := false
-	for _, path := range settingsCandidates() {
+	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -122,6 +127,20 @@ func loadSettings() appSettings {
 		}
 	}
 	return best
+}
+
+func settingsWithInstallDirs(s appSettings, installDir, dataDir string) appSettings {
+	s.InstallDir = filepath.Clean(strings.TrimSpace(installDir))
+	s.DataDir = filepath.Clean(strings.TrimSpace(dataDir))
+	return s
+}
+
+// settingsForInstall 保留现有高级设置，只替换本次安装选择的两个目录。
+// 目标目录的便携设置也加入候选，覆盖从另一目录中的瘦 exe 发起重装的场景。
+func settingsForInstall(installDir, dataDir string) appSettings {
+	paths := append([]string{}, settingsCandidates()...)
+	paths = append(paths, filepath.Join(installDir, "pwnbox-settings.json"))
+	return settingsWithInstallDirs(loadSettingsFrom(paths), installDir, dataDir)
 }
 
 // saveSettings 写到「读取时会先命中的那个位置」，保证读写同一份：

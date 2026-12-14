@@ -28,7 +28,11 @@ func openSelfPayload() (*selfPayload, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(exe)
+	return openPayloadAt(exe)
+}
+
+func openPayloadAt(path string) (*selfPayload, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -38,31 +42,10 @@ func openSelfPayload() (*selfPayload, error) {
 		return nil, err
 	}
 	size := fi.Size()
-	const tailLen = 96
-	if size < tailLen {
-		f.Close()
-		return nil, errors.New("可执行文件过小")
-	}
-	tail := make([]byte, tailLen)
-	if _, err := f.ReadAt(tail, size-tailLen); err != nil {
+	off, err := embeddedPayloadOffset(f, size)
+	if err != nil {
 		f.Close()
 		return nil, err
-	}
-	s := string(tail)
-	idx := strings.LastIndex(s, payloadMarker)
-	if idx < 0 {
-		f.Close()
-		return nil, errors.New("没有内嵌 payload")
-	}
-	rest := s[idx+len(payloadMarker):]
-	line := rest
-	if k := strings.IndexAny(rest, "\r\n"); k >= 0 {
-		line = rest[:k]
-	}
-	off, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
-	if err != nil || off <= 0 || off >= size {
-		f.Close()
-		return nil, fmt.Errorf("payload 偏移无效: %q", line)
 	}
 	zr, err := zip.NewReader(io.NewSectionReader(f, off, size-off), size-off)
 	if err != nil {
@@ -72,14 +55,59 @@ func openSelfPayload() (*selfPayload, error) {
 	return &selfPayload{zip: zr, file: f}, nil
 }
 
-// hasEmbeddedPayload 只读尾部标记，不解压，用于环境自检。
-func hasEmbeddedPayload() bool {
-	sp, err := openSelfPayload()
+func embeddedPayloadOffset(f *os.File, size int64) (int64, error) {
+	const tailLen = 96
+	if size < tailLen {
+		return 0, errors.New("可执行文件过小")
+	}
+	tail := make([]byte, tailLen)
+	if _, err := f.ReadAt(tail, size-tailLen); err != nil {
+		return 0, err
+	}
+	s := string(tail)
+	idx := strings.LastIndex(s, payloadMarker)
+	if idx < 0 {
+		return 0, errors.New("没有内嵌 payload")
+	}
+	rest := s[idx+len(payloadMarker):]
+	line := rest
+	if k := strings.IndexAny(rest, "\r\n"); k >= 0 {
+		line = rest[:k]
+	}
+	off, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
+	if err != nil || off <= 0 || off >= size {
+		return 0, fmt.Errorf("payload 偏移无效: %q", line)
+	}
+	return off, nil
+}
+
+func hasEmbeddedPayloadMarkerAt(path string) bool {
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	sp.file.Close()
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	_, err = embeddedPayloadOffset(f, st.Size())
+	return err == nil
+}
+
+func hasEmbeddedPayloadAt(path string) bool {
+	sp, err := openPayloadAt(path)
+	if err != nil {
+		return false
+	}
+	_ = sp.file.Close()
 	return true
+}
+
+// hasEmbeddedPayload 验证尾部标记与 ZIP 目录但不解压，用于环境自检。
+func hasEmbeddedPayload() bool {
+	exe, err := os.Executable()
+	return err == nil && hasEmbeddedPayloadAt(exe)
 }
 
 // extractTo 展开内嵌 payload；progress 会以"已解压字节 / 总字节"回调。
@@ -172,22 +200,24 @@ func payloadRoot(onProgress func(done, total int64)) (dir string, isTemp bool, e
 	if err != nil {
 		return "", false, err
 	}
+	// 自身带 marker 时优先展开自身，而不是把 exe 同级偶然存在的 qemu/assets
+	// 当作来源。旧版错误安装到目标目录的 SFX 因而也能取出 payload 内的瘦 app 自替换。
+	sp, selfErr := openSelfPayload()
+	if selfErr == nil {
+		defer sp.file.Close()
+		dst, err := os.MkdirTemp("", "pwnbox-payload-*")
+		if err != nil {
+			return "", false, err
+		}
+		if err := sp.extractTo(dst, onProgress); err != nil {
+			_ = os.RemoveAll(dst)
+			return "", false, fmt.Errorf("展开内嵌 payload 失败: %w", err)
+		}
+		return dst, true, nil
+	}
 	payloadDir := bundledPayloadRootForCurrent(exe)
 	if hasBundledPayloadAt(payloadDir) {
 		return payloadDir, false, nil
 	}
-	sp, err := openSelfPayload()
-	if err != nil {
-		return "", false, fmt.Errorf("安装包不完整：canonical payload 缺少 qemu/ 与 assets/，且自身没有内嵌 payload")
-	}
-	defer sp.file.Close()
-	dst, err := os.MkdirTemp("", "pwnbox-payload-*")
-	if err != nil {
-		return "", false, err
-	}
-	if err := sp.extractTo(dst, onProgress); err != nil {
-		_ = os.RemoveAll(dst)
-		return "", false, fmt.Errorf("展开内嵌 payload 失败: %w", err)
-	}
-	return dst, true, nil
+	return "", false, fmt.Errorf("安装包不完整：canonical payload 缺少 qemu/ 与 assets/，且自身没有内嵌 payload")
 }
