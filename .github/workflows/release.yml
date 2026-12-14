@@ -408,23 +408,23 @@ jobs:
           PY
 
       - id: setup_go
-        if: ${{ steps.release.outputs.runtime_comparison_required == 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      - name: Verify unchanged runtime component identity
-        if: ${{ steps.release.outputs.runtime_comparison_required == 'true' }}
+      - name: Verify reviewed runtime component identity
         env:
           PREVIOUS_RUNTIME_SIZE: ${{ steps.release.outputs.previous_runtime_size }}
           PREVIOUS_RUNTIME_SHA256: ${{ steps.release.outputs.previous_runtime_sha256 }}
           PREVIOUS_RUNTIME_VERSION: ${{ steps.release.outputs.previous_runtime_version }}
+          RUNTIME_COMPARISON_REQUIRED: ${{ steps.release.outputs.runtime_comparison_required }}
         run: |
           set -euo pipefail
           python scripts/build.py runtime --target windows/amd64
           python - <<'PY'
           import hashlib
+          import json
           import os
           from pathlib import Path
 
@@ -434,15 +434,37 @@ jobs:
           with runtime.open("rb") as stream:
               actual_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
           actual_size = runtime.stat().st_size
-          expected_size = int(os.environ["PREVIOUS_RUNTIME_SIZE"])
-          expected_sha256 = os.environ["PREVIOUS_RUNTIME_SHA256"]
+
+          snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          components = ((snapshot.get("channels") or {}).get("windows-amd64") or {}).get("components")
+          if snapshot.get("schema") != 4 or not isinstance(components, list):
+              raise SystemExit("tracked Windows runtime snapshot is missing")
+          runtime_nodes = [node for node in components if node.get("id") == "runtime"]
+          if len(runtime_nodes) != 1:
+              raise SystemExit("tracked Windows runtime snapshot is ambiguous")
+          runtime_node = runtime_nodes[0]
+          files = runtime_node.get("files") or []
+          if len(files) != 1 or files[0].get("path") != "runtime_windows_amd64.exe":
+              raise SystemExit("tracked Windows runtime file identity is invalid")
+          expected_size = files[0].get("size")
+          expected_sha256 = files[0].get("sha256")
           if (actual_size, actual_sha256) != (expected_size, expected_sha256):
               raise SystemExit(
-                  "runtime changed without a component version bump from "
-                  + os.environ["PREVIOUS_RUNTIME_VERSION"]
+                  "current runtime build differs from reviewed snapshot: "
+                  f"built=({actual_size}, {actual_sha256}) "
+                  f"locked=({expected_size}, {expected_sha256})"
               )
+
+          if os.environ["RUNTIME_COMPARISON_REQUIRED"] == "true":
+              previous_size = int(os.environ["PREVIOUS_RUNTIME_SIZE"])
+              previous_sha256 = os.environ["PREVIOUS_RUNTIME_SHA256"]
+              if (actual_size, actual_sha256) != (previous_size, previous_sha256):
+                  raise SystemExit(
+                      "runtime changed without a component version bump from "
+                      + os.environ["PREVIOUS_RUNTIME_VERSION"]
+                  )
           print(
-              f"unchanged runtime matches v{os.environ['PREVIOUS_RUNTIME_VERSION']}: "
+              f"runtime {runtime_node.get('version')} matches reviewed snapshot: "
               f"size={actual_size}, sha256={actual_sha256}"
           )
           PY
