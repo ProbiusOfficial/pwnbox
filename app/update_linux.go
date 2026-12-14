@@ -8,6 +8,17 @@ import (
 	"os"
 )
 
+func updateTargetDirForPlatform(current string) string {
+	if configured := configuredInstallDir(); configured != "" {
+		return configured
+	}
+	return current
+}
+
+func replaceExeNative(target, next, expectedSHA256 string) (bool, error) {
+	return false, nil
+}
+
 // Linux 的自动更新只走「安装目录可写就原地替换」（见 update.go 的 replaceExe）。
 // 只读位置（/usr/local/bin、/opt 等）不调用 pkexec/sudo 提权：精简桌面或 SSH 会话
 // 常没有 polkit 认证代理，且系统目录通常归包管理器管，不该用下载的二进制覆盖。

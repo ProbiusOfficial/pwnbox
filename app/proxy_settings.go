@@ -107,6 +107,7 @@ func (a *App) SaveProxySettings(in ProxySettingsView) error {
 	}); err != nil {
 		return err
 	}
+	advanceProxyGeneration()
 	resetProxyCache()
 	return nil
 }

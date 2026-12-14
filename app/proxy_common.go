@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,6 +48,17 @@ var proxyFailures = struct {
 	sync.Mutex
 	items map[string]proxyFailure
 }{items: make(map[string]proxyFailure)}
+
+// proxyConfigGeneration 只表示配置版本，不包含代理地址或密码，可安全进入缓存 key。
+var proxyConfigGeneration atomic.Uint64
+
+func currentProxyGeneration() uint64 {
+	return proxyConfigGeneration.Load()
+}
+
+func advanceProxyGeneration() uint64 {
+	return proxyConfigGeneration.Add(1)
+}
 
 func normalizeProxyMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {

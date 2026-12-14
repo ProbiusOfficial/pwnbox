@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,34 @@ import (
 	"testing"
 	"unsafe"
 )
+
+func TestUpdateTargetDirPrefersInstalledAndPreservesPortable(t *testing.T) {
+	root := t.TempDir()
+	current := filepath.Join(root, "downloads")
+	installed := filepath.Join(root, "installed")
+	registered := filepath.Join(root, "registered")
+	for _, dir := range []string{current, installed, registered} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(installed, appExeName()), []byte("installed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(registered, appExeName()), []byte("registered"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := appSettings{InstallDir: installed}
+	if got := selectUpdateTargetDir(current, settings, registered, false); got != installed {
+		t.Fatalf("有效设置安装目录 = %q, want %q", got, installed)
+	}
+	if got := selectUpdateTargetDir(current, appSettings{}, registered, false); got != registered {
+		t.Fatalf("有效注册安装目录 = %q, want %q", got, registered)
+	}
+	if got := selectUpdateTargetDir(current, settings, registered, true); got != current {
+		t.Fatalf("便携上下文 = %q, want current %q", got, current)
+	}
+}
 
 func TestShellExecuteInfoLayout(t *testing.T) {
 	got := unsafe.Sizeof(shellExecuteInfoW{})
@@ -141,6 +170,34 @@ func TestApplyUpdateElevatedUsesInstalledHelper(t *testing.T) {
 	}
 	if gotFile != "" {
 		t.Fatal("校验失败时不应请求 UAC")
+	}
+}
+
+func TestReplaceExeFallsBackWhenReplaceFileWUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, appExeName())
+	next := filepath.Join(dir, "next.exe")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := replaceFileWHook
+	called := false
+	replaceFileWHook = func(string, string, string) error {
+		called = true
+		return errors.New("ReplaceFileW unavailable")
+	}
+	t.Cleanup(func() { replaceFileWHook = old })
+	if err := replaceExe(target, next); err != nil {
+		t.Fatalf("replaceExe fallback: %v", err)
+	}
+	if !called {
+		t.Fatal("测试未进入 ReplaceFileW 路径")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "new" {
+		t.Fatalf("fallback 替换结果 = %q, err=%v", got, err)
 	}
 }
 

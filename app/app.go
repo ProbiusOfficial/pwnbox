@@ -2245,21 +2245,13 @@ func (a *App) installToWithLifecycle(installDir, dataDir string, control *sandbo
 		}
 	}
 
-	// 5) 记住数据目录：只写目标安装目录（或用户配置目录）。
-	//    以前这里调 saveSettings()，会把 pwnbox-settings.json 写到「当前 exe 所在目录」——
-	//    也就是用户从下载目录双击运行时的下载目录，装完还留一个脏文件在别人文件夹里。
-	nextSettings := settingsForInstall(installDir, dataDir)
-	settingsBackupSeen := map[string]bool{}
-	for _, settingsPath := range []string{filepath.Join(installDir, "pwnbox-settings.json"), userSettingsPath()} {
-		if strings.TrimSpace(settingsPath) == "" || settingsBackupSeen[filepath.Clean(settingsPath)] {
-			continue
-		}
-		settingsBackupSeen[filepath.Clean(settingsPath)] = true
-		if err := installTx.backupPath(settingsPath); err != nil {
-			return fmt.Errorf("备份设置失败: %w", err)
-		}
-	}
-	if err := saveSettingsIn(installDir, nextSettings); err != nil {
+	// 5) 记住数据目录：只更新目标安装目录的两个字段。读取、备份、写入
+	//    都在同一把 settingsMu 下完成，保留代理/高级设置并支持事务回滚。
+	if err := updateSettingsInWithBackup(installDir, installTx, func(next *appSettings) error {
+		next.InstallDir = filepath.Clean(installDir)
+		next.DataDir = filepath.Clean(dataDir)
+		return nil
+	}); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
 	// 6) 若安装到别处，复制 payload 内的瘦程序或完整 .app，下次从新位置启动。
@@ -2520,9 +2512,10 @@ func (a *App) switchDataDir(dir string) error {
 
 	old := currentDataDir()
 	if samePath(old, dir) {
-		s := loadSettings()
-		s.DataDir = dir
-		return saveSettings(s)
+		return updateSettings(func(s *appSettings) error {
+			s.DataDir = dir
+			return nil
+		})
 	}
 	if dataDirPathsOverlap(old, dir) {
 		return fmt.Errorf("新旧数据目录不能互相包含：%s ↔ %s", old, dir)
@@ -2579,9 +2572,10 @@ func (a *App) switchDataDir(dir string) error {
 		}
 	}
 
-	s := loadSettings()
-	s.DataDir = dir
-	if err := saveSettings(s); err != nil {
+	if err := updateSettings(func(s *appSettings) error {
+		s.DataDir = dir
+		return nil
+	}); err != nil {
 		return err
 	}
 	// 新目录没有自己的 daemon.addr，清掉内存里的健康缓存重新探测

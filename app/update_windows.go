@@ -56,6 +56,8 @@ type shellExecuteInfoW struct {
 var (
 	shell32DLL          = syscall.NewLazyDLL("shell32.dll")
 	procShellExecuteExW = shell32DLL.NewProc("ShellExecuteExW")
+	kernel32DLL         = syscall.NewLazyDLL("kernel32.dll")
+	procReplaceFileW    = kernel32DLL.NewProc("ReplaceFileW")
 	errElevationDenied  = errors.New("用户取消了管理员授权")
 	// applierErrorDialog 在单测中关闭：提权助手是 GUI 子系统进程，失败时 stderr 无人可见，
 	// 真实运行需要弹窗告知原因，测试里只返回退出码。
@@ -64,6 +66,7 @@ var (
 	launchUpdatedApp = defaultLaunchUpdatedApp
 	// shellExecuteRunAsHook 让测试捕获 runas 的 file 参数，确认提权助手来自安装目录。
 	shellExecuteRunAsHook = shellExecuteRunAs
+	replaceFileWHook      = replaceFileW
 )
 
 // shellExecuteRunAs 以管理员身份启动一个程序；用户点「否」时返回 errElevationDenied。
@@ -121,6 +124,128 @@ func utf16PtrOrNil(s string) (*uint16, error) {
 		return nil, nil
 	}
 	return syscall.UTF16PtrFromString(s)
+}
+
+func replaceExeNative(target, next, expectedSHA256 string) (bool, error) {
+	target = filepath.Clean(target)
+	if _, err := os.Lstat(target); err != nil {
+		// 目标缺失/备份恢复交给跨平台事务处理。
+		return false, nil
+	}
+	if strings.TrimSpace(expectedSHA256) != "" {
+		got, err := fileSHASum(next)
+		if err != nil {
+			return true, fmt.Errorf("读取待替换程序失败：%w", err)
+		}
+		if !strings.EqualFold(got, strings.TrimSpace(expectedSHA256)) {
+			return true, errors.New("待替换程序 SHA256 与当前更新事务不符")
+		}
+	}
+	tmp := target + ".new"
+	_ = os.Remove(tmp)
+	// 先把完整新文件写到目标目录；ReplaceFileW 只负责最后的原子交换。
+	if err := copyFile(next, tmp, 0o755); err != nil {
+		return true, err
+	}
+	backup := target + ".old"
+	if err := os.Remove(backup); err != nil && !os.IsNotExist(err) {
+		_ = os.Remove(tmp)
+		return false, nil
+	}
+	if err := replaceFileWHook(target, tmp, backup); err != nil {
+		_ = os.Remove(tmp)
+		// ReplaceFileW 可能因文件系统/共享模式不支持而失败；target 仍完整，
+		// 交给跨平台 rename 事务重试。
+		return false, nil
+	}
+	return true, nil
+}
+
+func replaceFileW(target, replacement, backup string) error {
+	targetPtr, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	replacementPtr, err := syscall.UTF16PtrFromString(replacement)
+	if err != nil {
+		return err
+	}
+	backupPtr, err := syscall.UTF16PtrFromString(backup)
+	if err != nil {
+		return err
+	}
+	ret, _, callErr := procReplaceFileW.Call(
+		uintptr(unsafe.Pointer(targetPtr)),
+		uintptr(unsafe.Pointer(replacementPtr)),
+		uintptr(unsafe.Pointer(backupPtr)),
+		0, 0, 0,
+	)
+	if ret == 0 {
+		if callErr != nil && !errors.Is(callErr, syscall.Errno(0)) {
+			return callErr
+		}
+		return errors.New("ReplaceFileW 失败")
+	}
+	return nil
+}
+
+func updateTargetDirForPlatform(current string) string {
+	current = strings.TrimSpace(current)
+	if current == "" {
+		return ""
+	}
+	current = filepath.Clean(current)
+	settings := loadSettings()
+	registeredInstall, _, registered := registeredSettingsState()
+	portable := updatePortableContext(current, settings, registeredInstall, registered)
+	return selectUpdateTargetDir(current, settings, registeredInstall, portable)
+}
+
+func selectUpdateTargetDir(current string, settings appSettings, registeredInstall string, portable bool) string {
+	current = strings.TrimSpace(current)
+	if current == "" {
+		return ""
+	}
+	current = filepath.Clean(current)
+	if portable {
+		return current
+	}
+	for _, candidate := range []string{settings.InstallDir, registeredInstall} {
+		if validUpdateInstallDir(candidate) {
+			return filepath.Clean(candidate)
+		}
+	}
+	return current
+}
+
+func validUpdateInstallDir(dir string) bool {
+	dir = filepath.Clean(strings.TrimSpace(dir))
+	if dir == "." || !filepath.IsAbs(dir) {
+		return false
+	}
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	return isExecutableFile(filepath.Join(dir, appExeName())) || isExecutableFile(filepath.Join(dir, appExeName()+".old"))
+}
+
+func updatePortableContext(current string, settings appSettings, registeredInstall string, registered bool) bool {
+	if current == "" {
+		return false
+	}
+	if exe, err := os.Executable(); err == nil {
+		if hasBundledPayloadAt(bundledPayloadRootForCurrent(exe)) || hasEmbeddedPayload() {
+			return true
+		}
+	}
+	// 目标目录旁的设置文件只有在没有注册安装，或它明确把当前目录
+	// 作为 InstallDir 时才算便携证据；旧版下载目录里的残留设置不能
+	// 压过一个有效注册安装。
+	if _, err := os.Stat(filepath.Join(current, "pwnbox-settings.json")); err == nil {
+		return !registered || samePath(settings.InstallDir, current)
+	}
+	return !registered && strings.TrimSpace(settings.InstallDir) == "" && strings.TrimSpace(registeredInstall) == ""
 }
 
 func trustedUpdateHelper(dir string) (string, error) {
@@ -347,9 +472,11 @@ func runUpdateApplierWithHash(from, target string, waitPID uint32, expectedSHA25
 		return fail("更新包副本校验未通过，已中止：%v", err)
 	}
 
+	updateTransactionMu.Lock()
+	defer updateTransactionMu.Unlock()
 	var lastErr error
 	for i := 0; i < 150; i++ { // 最多 30 秒，等旧进程把文件句柄彻底放掉
-		if lastErr = replaceExeWithSHA(exePath, verified, expectedSHA256); lastErr == nil {
+		if lastErr = replaceExeWithSHALocked(exePath, verified, expectedSHA256); lastErr == nil {
 			launchUpdatedApp(exePath, target)
 			return 0
 		}

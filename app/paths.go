@@ -152,14 +152,21 @@ func settingsWithInstallDirs(s appSettings, installDir, dataDir string) appSetti
 	return s
 }
 
+func settingsForInstallUnlocked(installDir string) appSettings {
+	paths := append([]string{}, settingsCandidates()...)
+	if strings.TrimSpace(installDir) != "" {
+		paths = append(paths, filepath.Join(installDir, "pwnbox-settings.json"))
+	}
+	return applyRegisteredSettingsFallback(loadSettingsFrom(paths))
+}
+
 // settingsForInstall 保留现有高级设置，只替换本次安装选择的两个目录。
 // 目标目录的便携设置也加入候选，覆盖从另一目录中的瘦 exe 发起重装的场景。
+// 新调用方应使用 updateSettingsIn，避免读和写之间释放 settingsMu。
 func settingsForInstall(installDir, dataDir string) appSettings {
 	settingsMu.RLock()
 	defer settingsMu.RUnlock()
-	paths := append([]string{}, settingsCandidates()...)
-	paths = append(paths, filepath.Join(installDir, "pwnbox-settings.json"))
-	loaded := applyRegisteredSettingsFallback(loadSettingsFrom(paths))
+	loaded := settingsForInstallUnlocked(installDir)
 	return settingsWithInstallDirs(loaded, installDir, dataDir)
 }
 
@@ -168,10 +175,46 @@ func updateSettings(update func(*appSettings) error) error {
 	settingsMu.Lock()
 	defer settingsMu.Unlock()
 	next := loadSettingsUnlocked()
+	if strings.TrimSpace(next.InstallDir) != "" {
+		// 外部 slim exe 的当前候选可能没有目标安装目录的便携设置；
+		// 在同一锁内把它纳入 RMW，避免高级/代理字段被旧用户配置覆盖。
+		next = settingsForInstallUnlocked(next.InstallDir)
+	}
 	if err := update(&next); err != nil {
 		return err
 	}
 	return saveSettingsUnlocked(next)
+}
+
+// updateSettingsIn 在目标安装目录的上下文里原子完成 read-modify-write。
+// 它会读取当前候选设置和目标目录的便携设置，避免从外部 slim exe 安装时
+// 用旧的全量 appSettings 覆盖刚刚保存的代理/高级字段。
+func updateSettingsIn(installDir string, update func(*appSettings) error) error {
+	return updateSettingsInWithBackup(installDir, nil, update)
+}
+
+// updateSettingsInWithBackup 与 updateSettingsIn 相同，但把设置文件的备份也
+// 放进同一把 settingsMu，供完整安装事务在写盘失败时恢复旧设置。
+func updateSettingsInWithBackup(installDir string, tx *pathTransaction, update func(*appSettings) error) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	next := settingsForInstallUnlocked(installDir)
+	if err := update(&next); err != nil {
+		return err
+	}
+	if tx != nil {
+		seen := make(map[string]bool, 2)
+		for _, path := range []string{filepath.Join(installDir, "pwnbox-settings.json"), userSettingsPath()} {
+			if strings.TrimSpace(path) == "" || seen[filepath.Clean(path)] {
+				continue
+			}
+			seen[filepath.Clean(path)] = true
+			if err := tx.backupPath(path); err != nil {
+				return fmt.Errorf("备份设置失败: %w", err)
+			}
+		}
+	}
+	return saveSettingsInUnlocked(installDir, next)
 }
 
 // saveSettings 写到「读取时会先命中的那个位置」，保证读写同一份：
@@ -288,37 +331,39 @@ func writeSettingsFile(path string, s appSettings) error {
 }
 
 func writeSettingsFileUnlocked(path string, s appSettings) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	buf, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	tmp, err := os.CreateTemp(dir, ".pwnbox-settings-*.tmp")
 	if err != nil {
 		return err
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = f.Close()
-		}
-	}()
-	// OpenFile 的 mode 只对新文件生效；旧版本留下的 0644 文件也要收紧。
-	if err := f.Chmod(0o600); err != nil {
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if _, err := f.Write(buf); err != nil {
+	if _, err := tmp.Write(buf); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := tmp.Close(); err != nil {
 		return err
 	}
-	ok = true
+	// Rename 替换正式文件，读者不会看到 truncate 到一半的内容。
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
 	return nil
 }
 

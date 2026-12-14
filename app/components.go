@@ -736,15 +736,38 @@ var manifestMemory = struct {
 	inflight: make(map[string]*manifestLoadCall),
 }
 
-// manifestLoadKey 把网络地址、磁盘缓存位置和离线开关都纳入缓存身份。
-// 测试和多数据目录运行不会共享一份可能过期的内存结果。
-func manifestLoadKey() string {
+type manifestLoadContext struct {
+	manifestURL     string
+	cachePath       string
+	dataRoot        string
+	offline         bool
+	proxyGeneration uint64
+}
+
+func currentManifestLoadContext() manifestLoadContext {
 	_, dataRoot := componentRoots()
+	return manifestLoadContext{
+		manifestURL:     updateManifestURL(),
+		cachePath:       filepath.Join(dataRoot, "run", "manifest.json"),
+		dataRoot:        dataRoot,
+		offline:         offlineMode(),
+		proxyGeneration: currentProxyGeneration(),
+	}
+}
+
+func (c manifestLoadContext) key() string {
 	return strings.Join([]string{
-		updateManifestURL(),
-		filepath.Join(dataRoot, "run", "manifest.json"),
-		strconv.FormatBool(offlineMode()),
+		c.manifestURL,
+		c.cachePath,
+		strconv.FormatBool(c.offline),
+		strconv.FormatUint(c.proxyGeneration, 10),
 	}, "\x00")
+}
+
+// manifestLoadKey 把网络地址、磁盘缓存位置、代理 generation 和离线开关
+// 都纳入缓存身份。测试和多数据目录运行不会共享一份可能过期的结果。
+func manifestLoadKey() string {
+	return currentManifestLoadContext().key()
 }
 
 func cloneManifest(m *ManifestV3) *ManifestV3 {
@@ -805,7 +828,8 @@ func (a *App) ComponentsError() string {
 // 同一数据源在短 TTL 内只保留一份内存结果；并发调用共享同一个加载调用，
 // 避免 CheckUpdate、组件页和后台自检同时打出多个 manifest 请求。
 func loadManifest() (*ManifestV3, error) {
-	key := manifestLoadKey()
+	loadCtx := currentManifestLoadContext()
+	key := loadCtx.key()
 	now := time.Now()
 
 	manifestMemory.Lock()
@@ -835,7 +859,7 @@ func loadManifest() (*ManifestV3, error) {
 	manifestMemory.inflight[key] = call
 	manifestMemory.Unlock()
 
-	m, err := loadManifestUncached()
+	m, err := loadManifestUncachedIn(loadCtx)
 
 	manifestMemory.Lock()
 	call.manifest = cloneManifest(m)
@@ -854,14 +878,18 @@ func loadManifest() (*ManifestV3, error) {
 }
 
 func loadManifestUncached() (*ManifestV3, error) {
+	return loadManifestUncachedIn(currentManifestLoadContext())
+}
+
+func loadManifestUncachedIn(loadCtx manifestLoadContext) (*ManifestV3, error) {
 	var reasons []string
 
-	if !offlineMode() {
-		if m, err := downloadManifest(); err == nil {
+	if !loadCtx.offline {
+		if m, err := downloadManifestAt(loadCtx.manifestURL); err == nil {
 			if raw, jerr := manifestCacheBytes(*m); jerr == nil {
-				if err := writeManifestCacheAtomic(manifestCachePath(), raw); err != nil {
+				if err := writeManifestCacheAtomic(loadCtx.cachePath, raw); err != nil {
 					// 缓存失败不应掩盖已经验证过的网络清单；下次启动仍可再次尝试。
-					logAppError("清单缓存写入失败: " + err.Error())
+					logAppErrorAt(loadCtx.dataRoot, "清单缓存写入失败: "+err.Error())
 				}
 			}
 			setManifestErr("")
@@ -870,7 +898,7 @@ func loadManifestUncached() (*ManifestV3, error) {
 			reasons = append(reasons, "联网："+err.Error())
 		}
 	}
-	if m, err := readCachedManifest(); err == nil {
+	if m, err := readCachedManifestAt(loadCtx.cachePath, loadCtx.offline); err == nil {
 		setManifestErr("")
 		return m, nil
 	} else {
@@ -885,7 +913,7 @@ func loadManifestUncached() (*ManifestV3, error) {
 
 	msg := strings.Join(reasons, "；")
 	setManifestErr(msg)
-	logAppError("清单加载失败: " + msg)
+	logAppErrorAt(loadCtx.dataRoot, "清单加载失败: "+msg)
 	return nil, errors.New(msg)
 }
 
@@ -927,8 +955,14 @@ func writeManifestCacheAtomic(path string, raw []byte) error {
 // logAppError 把失败原因追加到 <数据目录>\run\app.log，事后能查。
 // 不依赖日志框架：只在这种"用户看得见但说不清"的故障上写一行。
 func logAppError(msg string) {
-	// 走 componentRoots 而不是 currentDataDir：测试替换了根目录后不会写进用户真实数据目录。
 	_, dataRoot := componentRoots()
+	logAppErrorAt(dataRoot, msg)
+}
+
+func logAppErrorAt(dataRoot, msg string) {
+	if strings.TrimSpace(dataRoot) == "" {
+		return
+	}
 	p := filepath.Join(dataRoot, "run", "app.log")
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return
@@ -960,9 +994,13 @@ func parseEmbeddedManifest() (*ManifestV3, error) {
 }
 
 func readCachedManifest() (*ManifestV3, error) {
-	raw, err := os.ReadFile(manifestCachePath())
+	return readCachedManifestAt(manifestCachePath(), offlineMode())
+}
+
+func readCachedManifestAt(path string, offline bool) (*ManifestV3, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		if offlineMode() {
+		if offline {
 			return nil, errors.New("离线模式下没有本地清单，请改用「导入离线包」")
 		}
 		return nil, err
@@ -2058,7 +2096,11 @@ func (a *App) PrepareInstall(installDir, dataDir string) error {
 	}
 	// 只写目标安装目录（或用户配置目录），绝不写「当前 exe 所在目录」——
 	// 否则从下载目录运行时会在别人的文件夹里留下 pwnbox-settings.json。
-	if err := saveSettingsIn(installDir, settingsForInstall(installDir, dataDir)); err != nil {
+	if err := updateSettingsIn(installDir, func(next *appSettings) error {
+		next.InstallDir = filepath.Clean(installDir)
+		next.DataDir = filepath.Clean(dataDir)
+		return nil
+	}); err != nil {
 		return fmt.Errorf("写入设置失败: %w", err)
 	}
 

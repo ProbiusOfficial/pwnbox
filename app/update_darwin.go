@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+func updateTargetDirForPlatform(current string) string {
+	if configured := configuredInstallDir(); configured != "" {
+		return configured
+	}
+	return current
+}
+
+func replaceExeNative(target, next, expectedSHA256 string) (bool, error) {
+	return false, nil
+}
+
 // darwinSupportsInPlaceUpdate 报告 macOS 是否支持「原地替换主程序」式自更新。
 //
 // 不支持：runtime 与主程序一起封装在已签名的 .app 内，单独替换 Contents/MacOS/pwnbox

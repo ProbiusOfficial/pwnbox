@@ -17,6 +17,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,7 @@ const (
 )
 
 var manifestHTTPRequests atomic.Int64
+var updateTransactionMu sync.Mutex
 
 func manifestRequestCount() int64 {
 	return manifestHTTPRequests.Load()
@@ -425,7 +427,11 @@ func selectUpdateManifestChannelFor(env updateManifestEnvelope, goos, goarch str
 
 // downloadManifest 只负责联网取清单，缓存策略在 loadManifest 里。
 func downloadManifest() (*ManifestV3, error) {
-	req, err := http.NewRequest(http.MethodGet, updateManifestURL(), nil)
+	return downloadManifestAt(updateManifestURL())
+}
+
+func downloadManifestAt(manifestURL string) (*ManifestV3, error) {
+	req, err := http.NewRequest(http.MethodGet, manifestURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -520,6 +526,31 @@ func installDir() string {
 	return installDirFor(goruntime.GOOS, exe)
 }
 
+// updateTargetDir 是应用自更新事务的安装目标，不等同于当前进程 exe 所在目录。
+// Windows 从下载目录/临时目录启动外部 slim exe 时，设置或注册表中的安装目录
+// 才是应被替换、清理和重启的目标；明确的便携上下文由平台实现保留当前目录。
+func updateTargetDir() string {
+	current := installDir()
+	if target := updateTargetDirForPlatform(current); target != "" {
+		return target
+	}
+	return current
+}
+
+func normalizeUpdateTargetDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	current := installDir()
+	if dir == "" || (current != "" && samePath(dir, current)) {
+		if target := updateTargetDir(); target != "" {
+			return target
+		}
+	}
+	if dir == "" {
+		return ""
+	}
+	return filepath.Clean(dir)
+}
+
 func updateExecutablePathFor(goos, exe, dir string) string {
 	if bundle := appBundlePathFor(goos, exe); bundle != "" {
 		cleanDir := filepath.Clean(dir)
@@ -558,7 +589,7 @@ type UpdateStatus struct {
 }
 
 func (a *App) CheckUpdate() UpdateStatus {
-	return a.checkUpdateIn(installDir())
+	return a.checkUpdateIn(updateTargetDir())
 }
 
 func (a *App) checkUpdateIn(dir string) UpdateStatus {
@@ -569,6 +600,7 @@ func (a *App) checkUpdateIn(dir string) UpdateStatus {
 // checkUpdateInWithManifest 返回状态计算实际使用的 manifest。调用方若要进行更新，
 // 必须继续传递这个指针，不能为了“再确认一次”重新 loadManifest。
 func (a *App) checkUpdateInWithManifest(dir string) (UpdateStatus, *ManifestV3) {
+	dir = normalizeUpdateTargetDir(dir)
 	st := UpdateStatus{Current: appVersion, UpdateMode: updateModeUnsupported}
 	m, err := loadManifest()
 	if err != nil {
@@ -680,10 +712,11 @@ func (a *App) ApplyUpdate() error {
 		return errors.New("更新已在进行中")
 	}
 	defer a.updating.Store(false)
-	return a.applyUpdateTo(installDir(), true)
+	return a.applyUpdateTo(updateTargetDir(), true)
 }
 
 func (a *App) applyUpdateTo(dir string, restart bool) error {
+	dir = normalizeUpdateTargetDir(dir)
 	st, m := a.checkUpdateInWithManifest(dir)
 	if !st.HasUpdate {
 		if st.Note != "" {
@@ -840,6 +873,19 @@ func replaceExe(target, next string) error {
 }
 
 func replaceExeWithSHA(target, next, expectedSHA256 string) error {
+	updateTransactionMu.Lock()
+	defer updateTransactionMu.Unlock()
+	return replaceExeWithSHALocked(target, next, expectedSHA256)
+}
+
+func replaceExeWithSHALocked(target, next, expectedSHA256 string) error {
+	if handled, err := replaceExeNative(target, next, expectedSHA256); handled {
+		return err
+	}
+	return replaceExeWithSHAUnlocked(target, next, expectedSHA256)
+}
+
+func replaceExeWithSHAUnlocked(target, next, expectedSHA256 string) error {
 	if strings.TrimSpace(expectedSHA256) != "" {
 		got, err := fileSHASum(next)
 		if err != nil {
@@ -858,6 +904,11 @@ func replaceExeWithSHA(target, next, expectedSHA256 string) error {
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("清理更新临时文件失败：%w", err)
 	}
+	// 先完成完整复制和 Sync；在复制期间正式 target 始终存在。
+	if err := copyFile(next, tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 
 	hadTarget := false
 	_, targetErr := os.Lstat(target)
@@ -866,9 +917,11 @@ func replaceExeWithSHA(target, next, expectedSHA256 string) error {
 		hadTarget = true
 		// 目标存在时，上一轮的精确备份才可以丢弃；其它 .old 文件不动。
 		if err := os.Remove(backup); err != nil && !os.IsNotExist(err) {
+			_ = os.Remove(tmp)
 			return fmt.Errorf("清理旧版本备份失败：%w", err)
 		}
 		if err := renameWithRetry(target, backup); err != nil {
+			_ = os.Remove(tmp)
 			return fmt.Errorf("无法替换运行中的程序（%w）", err)
 		}
 	case os.IsNotExist(targetErr):
@@ -876,16 +929,20 @@ func replaceExeWithSHA(target, next, expectedSHA256 string) error {
 			// 上次更新可能在 target -> backup 后中断。先恢复，再重新建立
 			// 本轮事务的备份，保证后续失败时仍有可启动的旧版本。
 			if err := renameWithRetry(backup, target); err != nil {
+				_ = os.Remove(tmp)
 				return fmt.Errorf("安装目录缺少主程序且无法恢复（%w）", err)
 			}
 			hadTarget = true
 			if err := renameWithRetry(target, backup); err != nil {
+				_ = os.Remove(tmp)
 				return fmt.Errorf("恢复旧版本后无法重新建立备份（%w）", err)
 			}
 		} else if !os.IsNotExist(backupErr) {
+			_ = os.Remove(tmp)
 			return fmt.Errorf("检查旧版本备份失败：%w", backupErr)
 		}
 	default:
+		_ = os.Remove(tmp)
 		return fmt.Errorf("检查当前程序失败：%w", targetErr)
 	}
 	rollback := func(primary error) error {
@@ -898,10 +955,6 @@ func replaceExeWithSHA(target, next, expectedSHA256 string) error {
 		return primary
 	}
 
-	if err := copyFile(next, tmp, 0o755); err != nil {
-		_ = os.Remove(tmp)
-		return rollback(err)
-	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
 		return rollback(fmt.Errorf("落盘失败：%w", err))
@@ -922,6 +975,12 @@ func restoreExeBackup(target, backup string) error {
 // restoreInterruptedUpdate 在启动清理前恢复 target -> .old 中断事务。
 // 目标存在时保留现状；目标缺失且备份存在时，备份是唯一可启动版本，必须先恢复。
 func restoreInterruptedUpdate(dir string) error {
+	updateTransactionMu.Lock()
+	defer updateTransactionMu.Unlock()
+	return restoreInterruptedUpdateUnlocked(dir)
+}
+
+func restoreInterruptedUpdateUnlocked(dir string) error {
 	target := updateExecutablePathForDir(dir)
 	if strings.TrimSpace(target) == "" {
 		return errors.New("无法定位主程序")
@@ -981,6 +1040,7 @@ func copyFile(src, dst string, mode os.FileMode) error {
 }
 
 func (a *App) relaunch(dir string) {
+	dir = normalizeUpdateTargetDir(dir)
 	// 临时目录里有新 exe 的副本，先清掉再退出（defer 会因 os.Exit 而不执行）
 	_ = os.RemoveAll(filepath.Join(dir, ".update"))
 	exe := updateExecutablePathForDir(dir)
@@ -1001,14 +1061,18 @@ var processStart = time.Now()
 // .old 故意延后 20 秒再删：新版本若启动即崩（缺 DLL、被杀软拦），
 // 这个副本是唯一能回滚的东西，不能在"看起来启动了"的瞬间就销毁。
 func cleanupUpdateLeftovers() {
-	dir := installDir()
+	dir := updateTargetDir()
 	if dir == "" {
 		return
 	}
 	dirs := []string{dir}
-	if exe, err := os.Executable(); err == nil {
-		if executableDir := appExecutableDirFor(goruntime.GOOS, exe); executableDir != "" && !samePath(executableDir, dir) {
-			dirs = append(dirs, executableDir)
+	// 只有 bundle 形态需要同时清理 bundle 内的实际可执行目录；外部 slim exe
+	// 所在目录不是更新目标，不能把它当作第二个安装目录清理。
+	if appBundlePath() != "" {
+		if exe, err := os.Executable(); err == nil {
+			if executableDir := appExecutableDirFor(goruntime.GOOS, exe); executableDir != "" && !samePath(executableDir, dir) {
+				dirs = append(dirs, executableDir)
+			}
 		}
 	}
 	canCleanBackup := make(map[string]bool, len(dirs))
@@ -1041,12 +1105,18 @@ func cleanupUpdateLeftovers() {
 }
 
 func removeOldBackups(dir string) {
+	updateTransactionMu.Lock()
+	defer updateTransactionMu.Unlock()
 	target := updateExecutablePathForDir(dir)
 	if strings.TrimSpace(target) == "" {
 		return
 	}
 	// 只清理当前 pwnbox 主程序对应的精确备份；不能再用 *.old 误删
-	// 同目录下属于其它工具或用户的备份文件。
+	// 同目录下属于其它工具或用户的备份文件。target 缺失时保留 backup，
+	// 它可能仍是活动/失败事务的唯一回滚源。
+	if _, err := os.Stat(target); err != nil {
+		return
+	}
 	backup := target + ".old"
 	for i := 0; i < 10; i++ {
 		if err := os.Remove(backup); err == nil || os.IsNotExist(err) {
