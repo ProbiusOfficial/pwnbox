@@ -2,6 +2,8 @@ package vm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +44,8 @@ type SnapshotManifest struct {
 	AgentPort        int       `json:"agent_port"`
 	HostRegistryPort int       `json:"host_registry_port"`
 	DiskPath         string    `json:"disk_path"`
+	Generation       string    `json:"generation,omitempty"`
+	SnapshotState    string    `json:"snapshot_state,omitempty"`
 	SnapshotDisk     string    `json:"snapshot_disk"`
 	InitrdVersion    string    `json:"initrd_version"`
 	CreatedAt        time.Time `json:"created_at"`
@@ -50,19 +54,120 @@ type SnapshotManifest struct {
 // snapshotHelperPath 返回用于 exec: 迁移管道的程序路径，默认为自己。
 // 测试可以覆盖此变量，避免依赖 runtime 二进制。
 var snapshotHelperPath = os.Executable
+var snapshotManifestRename = os.Rename
 
 type snapshotQMP interface {
 	execute(cmd string, args map[string]any) (map[string]any, error)
 	waitForMigrate(timeout time.Duration) error
 }
 
-// Snapshot 把运行中的 VM 完整状态（RAM+设备）保存为快照文件并停止 VM。
-// 迁移完成后会把当时的 qcow2 磁盘复制为 <name>.snap.qcow2，作为恢复时的只读基盘。
+func validSnapshotGeneration(generation string) bool {
+	if len(generation) != 64 || strings.ToLower(generation) != generation {
+		return false
+	}
+	_, err := hex.DecodeString(generation)
+	return err == nil
+}
+
+func (d *Daemon) snapshotGenerationDir(name string, create bool) (string, error) {
+	base, err := filepath.Abs(d.stateDir)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(vmStateKey(name)))
+	dir := filepath.Join(base, "snapshots", hex.EncodeToString(sum[:]))
+	if _, ok := d.pathInStateDir(dir); !ok {
+		return "", fmt.Errorf("snapshot directory escapes state directory")
+	}
+	if create {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+		_ = os.Chmod(dir, 0o700)
+	}
+	return dir, nil
+}
+
+func (d *Daemon) snapshotGenerationPaths(name, generation string, createDir bool) (string, string, error) {
+	if !validSnapshotGeneration(generation) {
+		return "", "", fmt.Errorf("invalid snapshot generation %q", generation)
+	}
+	dir, err := d.snapshotGenerationDir(name, createDir)
+	if err != nil {
+		return "", "", err
+	}
+	statePath := filepath.Join(dir, generation+".state.zst")
+	diskPath := filepath.Join(dir, generation+".disk.qcow2")
+	if _, ok := d.pathInStateDir(statePath); !ok {
+		return "", "", fmt.Errorf("snapshot state path escapes state directory")
+	}
+	if _, ok := d.pathInStateDir(diskPath); !ok {
+		return "", "", fmt.Errorf("snapshot disk path escapes state directory")
+	}
+	return statePath, diskPath, nil
+}
+
+func (d *Daemon) snapshotArtifactPaths(name string, manifest *SnapshotManifest) (string, string, error) {
+	if manifest == nil {
+		return "", "", fmt.Errorf("snapshot manifest is nil")
+	}
+	if manifest.Name != "" && !sameVMName(manifest.Name, name) {
+		return "", "", fmt.Errorf("snapshot manifest belongs to VM %q", manifest.Name)
+	}
+	if manifest.Generation == "" {
+		statePath, err := d.snapshotStatePath(name)
+		if err != nil {
+			return "", "", err
+		}
+		diskPath, err := d.containedPath(name, snapshotDiskExt)
+		if err != nil {
+			return "", "", err
+		}
+		return statePath, diskPath, nil
+	}
+	statePath, diskPath, err := d.snapshotGenerationPaths(name, manifest.Generation, false)
+	if err != nil {
+		return "", "", err
+	}
+	if manifest.SnapshotState != "" && !sameStatePath(manifest.SnapshotState, statePath) {
+		return "", "", fmt.Errorf("snapshot state path does not match generation")
+	}
+	if manifest.SnapshotDisk != "" && !sameStatePath(manifest.SnapshotDisk, diskPath) {
+		return "", "", fmt.Errorf("snapshot disk path does not match generation")
+	}
+	return statePath, diskPath, nil
+}
+
+func (d *Daemon) cleanupSnapshotGenerations(name, keepGeneration string) {
+	dir, err := d.snapshotGenerationDir(name, false)
+	if err != nil {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		keep := keepGeneration != "" && (entry.Name() == keepGeneration+".state.zst" || entry.Name() == keepGeneration+".disk.qcow2")
+		if !keep {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+// Snapshot 把运行中的 VM 完整状态（RAM+设备）保存为同一代 generation artifacts 并停止 VM。
+// manifest 最后原子提交，并指向该代 RAM 与只读 qcow2 基盘。
 func (d *Daemon) Snapshot(name string) error {
-	if err := validateVMName(name); err != nil {
+	if err := validateExistingVMName(name); err != nil {
 		return err
 	}
-	unlock := d.lockVM(name)
+	unlock, err := d.lockVM(name)
+	if err != nil {
+		return fmt.Errorf("lock VM %s: %w", name, err)
+	}
 	defer unlock()
 
 	state, err := d.GetState(name)
@@ -80,14 +185,21 @@ func (d *Daemon) Snapshot(name string) error {
 	if err != nil {
 		return fmt.Errorf("snapshot helper path: %w", err)
 	}
-	stateFile, err := d.containedPath(name, snapshotStateExt)
+	generation, err := generateAgentToken()
+	if err != nil {
+		return fmt.Errorf("generate snapshot generation: %w", err)
+	}
+	stateFile, snapDisk, err := d.snapshotGenerationPaths(name, generation, true)
 	if err != nil {
 		return err
 	}
-	snapDisk, err := d.containedPath(name, snapshotDiskExt)
-	if err != nil {
-		return err
-	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(stateFile)
+			_ = os.Remove(snapDisk)
+		}
+	}()
 	qemuImg, err := qemusetup.ResolveQEMUImgPath()
 	if err != nil {
 		return fmt.Errorf("qemu-img not found: %w", err)
@@ -112,6 +224,10 @@ func (d *Daemon) Snapshot(name string) error {
 	}); err != nil {
 		return err
 	}
+	if info, err := os.Stat(stateFile); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("snapshot state artifact is missing or empty")
+	}
+	_ = os.Chmod(stateFile, 0o600)
 
 	// QEMU 已确认退出，复制快照时刻的磁盘作为只读基盘。
 	if err := os.Remove(snapDisk); err != nil && !os.IsNotExist(err) {
@@ -122,6 +238,10 @@ func (d *Daemon) Snapshot(name string) error {
 	if out, err := copyCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("copy snapshot disk: %s: %w", strings.TrimSpace(string(out)), err)
 	}
+	if info, err := os.Stat(snapDisk); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("snapshot disk artifact is missing or empty")
+	}
+	_ = os.Chmod(snapDisk, 0o600)
 
 	manifest := SnapshotManifest{
 		Name:             state.Name,
@@ -135,6 +255,8 @@ func (d *Daemon) Snapshot(name string) error {
 		AgentPort:        state.AgentPort,
 		HostRegistryPort: state.HostRegistryPort,
 		DiskPath:         state.DiskPath,
+		Generation:       generation,
+		SnapshotState:    stateFile,
 		SnapshotDisk:     snapDisk,
 		InitrdVersion:    rootfsVersionFromInitrd(state.InitrdPath),
 		CreatedAt:        time.Now(),
@@ -142,6 +264,13 @@ func (d *Daemon) Snapshot(name string) error {
 	if err := d.writeSnapshotManifest(name, &manifest); err != nil {
 		return fmt.Errorf("write snapshot manifest: %w", err)
 	}
+	committed = true
+	for _, ext := range []string{snapshotStateExt, snapshotDiskExt} {
+		if legacyPath, pathErr := d.containedPath(name, ext); pathErr == nil {
+			_ = os.Remove(legacyPath)
+		}
+	}
+	d.cleanupSnapshotGenerations(name, generation)
 
 	// 清理运行时文件，保留 qcow2 基盘与快照文件。
 	d.teardownVMLocked(state)
@@ -367,7 +496,7 @@ func (d *Daemon) loadSnapshotManifest(name string) (*SnapshotManifest, error) {
 	return &m, nil
 }
 
-// writeSnapshotManifest 写入快照清单。
+// writeSnapshotManifest 在同目录完成临时写入后原子替换清单。
 func (d *Daemon) writeSnapshotManifest(name string, m *SnapshotManifest) error {
 	path, err := d.snapshotManifestPath(name)
 	if err != nil {
@@ -377,7 +506,30 @@ func (d *Daemon) writeSnapshotManifest(name string, m *SnapshotManifest) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(path, data)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".snapshot-manifest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := snapshotManifestRename(tmpPath, path); err != nil {
+		return err
+	}
+	return nil
 }
 
 // removeSnapshotFiles 删除该 VM 的所有快照文件。
@@ -386,6 +538,9 @@ func (d *Daemon) removeSnapshotFiles(name string) {
 		if p, err := d.containedPath(name, ext); err == nil {
 			_ = os.Remove(p)
 		}
+	}
+	if dir, err := d.snapshotGenerationDir(name, false); err == nil {
+		_ = os.RemoveAll(dir)
 	}
 }
 
@@ -399,15 +554,22 @@ func buildIncomingURI(helper, stateFile string) string {
 	return "exec:" + execURICommand(helper, "__snapshot-pipe-in", stateFile)
 }
 
-// restoreSnapshotDisk 创建用于恢复的全新 COW 覆盖层，基于快照时刻的磁盘。
+// restoreSnapshotDisk 创建用于恢复的全新 COW 覆盖层，基于旧版固定路径快照。
 func (d *Daemon) restoreSnapshotDisk(name, diskSize string) (string, error) {
+	snapDisk, err := d.containedPath(name, snapshotDiskExt)
+	if err != nil {
+		return "", err
+	}
+	return d.restoreSnapshotDiskFrom(name, snapDisk, diskSize)
+}
+
+func (d *Daemon) restoreSnapshotDiskFrom(name, snapDisk, diskSize string) (string, error) {
 	qemuImg, err := qemusetup.ResolveQEMUImgPath()
 	if err != nil {
 		return "", fmt.Errorf("qemu-img not found: %w", err)
 	}
-	snapDisk, err := d.containedPath(name, snapshotDiskExt)
-	if err != nil {
-		return "", err
+	if _, ok := d.pathInStateDir(snapDisk); !ok {
+		return "", fmt.Errorf("snapshot disk is outside state directory")
 	}
 	restoreDisk, err := d.containedPath(name, restoreDiskExt)
 	if err != nil {
@@ -431,21 +593,16 @@ func (d *Daemon) shouldRestoreSnapshot(name, kernelPath, initrdPath, arch string
 	if err != nil {
 		return nil, false
 	}
-	stateFile, err := d.snapshotStatePath(name)
+	stateFile, snapDisk, err := d.snapshotArtifactPaths(name, manifest)
 	if err != nil {
 		d.removeSnapshotFiles(name)
 		return nil, false
 	}
-	if _, err := os.Stat(stateFile); err != nil {
+	if info, err := os.Stat(stateFile); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		d.removeSnapshotFiles(name)
 		return nil, false
 	}
-	snapDisk, err := d.containedPath(name, snapshotDiskExt)
-	if err != nil {
-		d.removeSnapshotFiles(name)
-		return nil, false
-	}
-	if _, err := os.Stat(snapDisk); err != nil {
+	if info, err := os.Stat(snapDisk); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		d.removeSnapshotFiles(name)
 		return nil, false
 	}

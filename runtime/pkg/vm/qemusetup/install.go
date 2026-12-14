@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,32 +33,46 @@ func EnsureQEMU(targetArch string) (string, error) {
 	if p, ok := tryFindQEMUBinary(bin); ok {
 		return p, nil
 	}
+	if gbconfig.OfflineMode() {
+		return "", fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): %s is not installed", bin)
+	}
 
 	// 非交互环境（daemon 等）无法提示安装，直接报错，避免 sudo 挂起等待密码
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return "", fmt.Errorf("%s not found, install it and retry", bin)
 	}
 
-	// 3. 交互式安装
+	choices := currentQEMUInstallChoices(bin)
+	if len(choices) == 0 {
+		return "", fmt.Errorf("no supported QEMU installer for %s/%s guest %s", runtime.GOOS, runtime.GOARCH, bin)
+	}
 	fmt.Fprintf(os.Stderr, "QEMU (%s) not found. Choose installation method:\n", bin)
-	fmt.Fprintf(os.Stderr, "  [1] Package manager (%s)\n", packageManagerName())
-	fmt.Fprintf(os.Stderr, "  [2] Download prebuilt component to ~/.helloctf/qemu/\n")
-	fmt.Fprintf(os.Stderr, "  [3] Skip (I'll install it myself)\n")
-	fmt.Fprintf(os.Stderr, "Choice [1/2/3] (default 1): ")
+	for i, choice := range choices {
+		fmt.Fprintf(os.Stderr, "  [%d] %s\n", i+1, choice.label)
+	}
+	fmt.Fprintf(os.Stderr, "  [%d] Skip (I'll install it myself)\n", len(choices)+1)
+	fmt.Fprintf(os.Stderr, "Choice [1-%d] (default 1): ", len(choices)+1)
 
 	reader := bufio.NewReader(os.Stdin)
-	choice, _ := reader.ReadString('\n')
-	choice = strings.TrimSpace(choice)
-
-	switch choice {
-	case "", "1":
-		return installViaPackageManager(bin)
-	case "2":
-		return downloadPrebuilt(bin)
-	case "3":
+	answer, _ := reader.ReadString('\n')
+	answer = strings.TrimSpace(answer)
+	if answer == "" {
+		answer = "1"
+	}
+	selection, err := strconv.Atoi(answer)
+	if err != nil || selection < 1 || selection > len(choices)+1 {
+		return "", fmt.Errorf("invalid choice: %s", answer)
+	}
+	if selection == len(choices)+1 {
 		return "", fmt.Errorf("QEMU not installed, install it and retry")
+	}
+	switch choices[selection-1].method {
+	case qemuInstallPackageManager:
+		return installViaPackageManager(bin)
+	case qemuInstallPrebuilt:
+		return downloadPrebuilt(bin)
 	default:
-		return "", fmt.Errorf("invalid choice: %s", choice)
+		return "", fmt.Errorf("unsupported installer choice: %s", choices[selection-1].method)
 	}
 }
 
@@ -201,6 +216,64 @@ func qemuBinaryName(targetArch string) string {
 	return paths.QEMUBinaryName(arch, runtime.GOARCH)
 }
 
+type qemuInstallMethod string
+
+const (
+	qemuInstallPackageManager qemuInstallMethod = "package-manager"
+	qemuInstallPrebuilt       qemuInstallMethod = "prebuilt"
+)
+
+type qemuInstallChoice struct {
+	method qemuInstallMethod
+	label  string
+}
+
+func packageManagerCapabilityName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		if findExecutable("brew") != "" {
+			return "brew install qemu"
+		}
+	case "linux":
+		if findExecutable("apt") != "" {
+			return "apt install qemu-system"
+		}
+		if findExecutable("dnf") != "" {
+			return "dnf install qemu-system"
+		}
+		if findExecutable("pacman") != "" {
+			return "pacman -S qemu-full"
+		}
+	case "windows":
+		if findExecutable("choco") != "" {
+			return "choco install qemu"
+		}
+		if findExecutable("winget") != "" {
+			return "winget install SoftwareFreedomConservancy.QEMU"
+		}
+	}
+	return ""
+}
+
+func qemuInstallChoicesFor(packageManager string, prebuiltAvailable, offline bool) []qemuInstallChoice {
+	if offline {
+		return nil
+	}
+	var choices []qemuInstallChoice
+	if packageManager != "" {
+		choices = append(choices, qemuInstallChoice{method: qemuInstallPackageManager, label: "Package manager (" + packageManager + ")"})
+	}
+	if prebuiltAvailable {
+		choices = append(choices, qemuInstallChoice{method: qemuInstallPrebuilt, label: "Download prebuilt component to ~/.helloctf/qemu/"})
+	}
+	return choices
+}
+
+func currentQEMUInstallChoices(bin string) []qemuInstallChoice {
+	_, prebuiltErr := currentPrebuiltComponent(bin)
+	return qemuInstallChoicesFor(packageManagerCapabilityName(), prebuiltErr == nil, gbconfig.OfflineMode())
+}
+
 func packageManagerName() string {
 	switch runtime.GOOS {
 	case "darwin":
@@ -249,6 +322,9 @@ func ResolveQEMUImgPath() (string, error) {
 }
 
 func installViaPackageManager(bin string) (string, error) {
+	if gbconfig.OfflineMode() {
+		return "", fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): package manager was not started")
+	}
 	var cmd *exec.Cmd
 
 	switch runtime.GOOS {
@@ -266,8 +342,11 @@ func installViaPackageManager(bin string) (string, error) {
 		} else if dnf := findExecutable("dnf"); dnf != "" {
 			fmt.Fprintf(os.Stderr, "Running: sudo dnf install -y qemu-system-aarch64 qemu-system-x86\n")
 			cmd = exec.Command(findExecutableOrName("sudo"), dnf, "install", "-y", "qemu-system-aarch64", "qemu-system-x86-core")
+		} else if pacman := findExecutable("pacman"); pacman != "" {
+			fmt.Fprintf(os.Stderr, "Running: sudo pacman -S --noconfirm qemu-full\n")
+			cmd = exec.Command(findExecutableOrName("sudo"), pacman, "-S", "--noconfirm", "qemu-full")
 		} else {
-			return "", fmt.Errorf("no supported package manager found (apt/dnf)")
+			return "", fmt.Errorf("no supported package manager found (apt/dnf/pacman)")
 		}
 	case "windows":
 		if choco := findExecutable("choco"); choco != "" {

@@ -67,16 +67,67 @@ var (
 	daemonInstances   = map[string]*Daemon{}
 )
 
+func caseInsensitiveStatePlatform(goos string) bool {
+	return goos == "windows" || goos == "darwin"
+}
+
+func vmStateKeyForGOOS(name, goos string) string {
+	if caseInsensitiveStatePlatform(goos) {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+func vmStateKey(name string) string {
+	return vmStateKeyForGOOS(name, runtime.GOOS)
+}
+
+func VMStateKey(name string) string {
+	return vmStateKey(name)
+}
+
+func sameVMName(a, b string) bool {
+	if caseInsensitiveStatePlatform(runtime.GOOS) {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func sameStatePathForGOOS(a, b, goos string) bool {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if caseInsensitiveStatePlatform(goos) {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func sameStatePath(a, b string) bool {
+	return sameStatePathForGOOS(a, b, runtime.GOOS)
+}
+
+func stateDirKeyForGOOS(stateDir, goos string) string {
+	key, err := filepath.Abs(stateDir)
+	if err != nil {
+		key = filepath.Clean(stateDir)
+	}
+	if caseInsensitiveStatePlatform(goos) {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func stateDirKey(stateDir string) string {
+	return stateDirKeyForGOOS(stateDir, runtime.GOOS)
+}
+
 // NewDaemon 返回按 stateDir 复用的 daemon 单例：同一目录全进程共享一个实例，
 // 避免每次调用都新起一个永不退出的 touchFlushLoop goroutine，
 // 也避免多个实例各自 flushTouches→saveState 并发写同一 state JSON。
 func NewDaemon(stateDir string) *Daemon {
 	os.MkdirAll(stateDir, 0700)
 	_ = os.Chmod(stateDir, 0700)
-	key, err := filepath.Abs(stateDir)
-	if err != nil {
-		key = stateDir
-	}
+	key := stateDirKey(stateDir)
 	daemonInstancesMu.Lock()
 	defer daemonInstancesMu.Unlock()
 	if d, ok := daemonInstances[key]; ok {
@@ -88,20 +139,29 @@ func NewDaemon(stateDir string) *Daemon {
 	return d
 }
 
-func (d *Daemon) lockVM(name string) func() {
+func (d *Daemon) lockVM(name string) (func(), error) {
+	key := vmStateKey(name)
 	d.lifecycleMu.Lock()
 	if d.lifecycle == nil {
 		d.lifecycle = make(map[string]*sync.Mutex)
 	}
-	lock := d.lifecycle[name]
+	lock := d.lifecycle[key]
 	if lock == nil {
 		lock = &sync.Mutex{}
-		d.lifecycle[name] = lock
+		d.lifecycle[key] = lock
 	}
 	d.lifecycleMu.Unlock()
 
 	lock.Lock()
-	return lock.Unlock
+	unlockFile, err := lockVMLifecycleFile(d.stateDir, name)
+	if err != nil {
+		lock.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		lock.Unlock()
+	}, nil
 }
 
 func DefaultStateDir() string {
@@ -156,7 +216,17 @@ func validateVMName(name string) error {
 		if i > 0 && (c == '-' || c == '_' || c == '.') {
 			continue
 		}
-		return fmt.Errorf("invalid VM name %q", name)
+		return fmt.Errorf("invalid new VM name %q", name)
+	}
+	return nil
+}
+
+func validateExistingVMName(name string) error {
+	if name == "" {
+		return fmt.Errorf("VM name is required")
+	}
+	if name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, "/\\") || strings.IndexByte(name, 0) >= 0 {
+		return fmt.Errorf("invalid existing VM name %q", name)
 	}
 	return nil
 }
@@ -189,7 +259,7 @@ func validateBootAsset(path, arch, kind string) error {
 }
 
 func (d *Daemon) containedPath(name, ext string) (string, error) {
-	if err := validateVMName(name); err != nil {
+	if err := validateExistingVMName(name); err != nil {
 		return "", err
 	}
 	base, err := filepath.Abs(d.stateDir)
@@ -216,7 +286,12 @@ func (d *Daemon) pathInStateDir(path string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	rel, err := filepath.Rel(base, target)
+	relBase, relTarget := base, target
+	if caseInsensitiveStatePlatform(runtime.GOOS) {
+		relBase = strings.ToLower(relBase)
+		relTarget = strings.ToLower(relTarget)
+	}
+	rel, err := filepath.Rel(relBase, relTarget)
 	if err != nil {
 		return "", false
 	}
@@ -232,7 +307,10 @@ func (d *Daemon) Start(name, kernelPath, initrdPath, arch string, memory int64, 
 	if err := validateVMName(name); err != nil {
 		return nil, nil, err
 	}
-	unlock := d.lockVM(name)
+	unlock, err := d.lockVM(name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock VM %s: %w", name, err)
+	}
 	defer unlock()
 
 	if state, err := d.GetState(name); err == nil {
@@ -243,7 +321,7 @@ func (d *Daemon) Start(name, kernelPath, initrdPath, arch string, memory int64, 
 	}
 
 	// 确定架构；显式未知值不能回退到宿主架构。
-	arch, err := paths.ResolveArch(arch)
+	arch, err = paths.ResolveArch(arch)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve VM architecture: %w", err)
 	}
@@ -330,7 +408,11 @@ func (d *Daemon) startRestoredVM(name string, manifest *SnapshotManifest, kernel
 		return nil, nil, fmt.Errorf("allocate monitor address: %w", err)
 	}
 
-	restoreDisk, err := d.restoreSnapshotDisk(name, diskSize)
+	stateFile, snapDisk, err := d.snapshotArtifactPaths(name, manifest)
+	if err != nil {
+		return nil, nil, err
+	}
+	restoreDisk, err := d.restoreSnapshotDiskFrom(name, snapDisk, diskSize)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -338,10 +420,6 @@ func (d *Daemon) startRestoredVM(name string, manifest *SnapshotManifest, kernel
 	helper, err := snapshotHelperPath()
 	if err != nil {
 		return nil, nil, fmt.Errorf("snapshot helper path: %w", err)
-	}
-	stateFile, err := d.snapshotStatePath(name)
-	if err != nil {
-		return nil, nil, err
 	}
 	incomingURI := buildIncomingURI(helper, stateFile)
 
@@ -685,10 +763,13 @@ func startQEMUFallback(qemuBin string, args []string, logFile string, failedAcce
 
 // Stop 停止 VM
 func (d *Daemon) Stop(name string) error {
-	if err := validateVMName(name); err != nil {
+	if err := validateExistingVMName(name); err != nil {
 		return err
 	}
-	unlock := d.lockVM(name)
+	unlock, err := d.lockVM(name)
+	if err != nil {
+		return fmt.Errorf("lock VM %s: %w", name, err)
+	}
 	defer unlock()
 
 	state, err := d.GetState(name)
@@ -725,7 +806,10 @@ func (d *Daemon) stopVMIfMatches(expected *VMState) error {
 	if expected == nil {
 		return nil
 	}
-	unlock := d.lockVM(expected.Name)
+	unlock, err := d.lockVM(expected.Name)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
 	current, err := d.GetState(expected.Name)
@@ -787,10 +871,13 @@ func (d *Daemon) getStateLocked(name string) (*VMState, error) {
 
 // IsRunning 检查 VM 是否运行中
 func (d *Daemon) IsRunning(name string) bool {
-	if validateVMName(name) != nil {
+	if validateExistingVMName(name) != nil {
 		return false
 	}
-	unlock := d.lockVM(name)
+	unlock, err := d.lockVM(name)
+	if err != nil {
+		return false
+	}
 	defer unlock()
 
 	state, err := d.GetState(name)
@@ -828,10 +915,13 @@ func (d *Daemon) List() []*VMState {
 
 // GetAgentPort 获取 VM 的 Agent 端口（检查是否存活）
 func (d *Daemon) GetAgentPort(name string) (int, error) {
-	if err := validateVMName(name); err != nil {
+	if err := validateExistingVMName(name); err != nil {
 		return 0, err
 	}
-	unlock := d.lockVM(name)
+	unlock, err := d.lockVM(name)
+	if err != nil {
+		return 0, err
+	}
 	defer unlock()
 
 	state, err := d.GetState(name)
@@ -901,7 +991,7 @@ func (d *Daemon) removeState(name string) {
 func (d *Daemon) removeStateLocked(name string) {
 	d.touchMu.Lock()
 	if d.touchAt != nil {
-		delete(d.touchAt, name)
+		delete(d.touchAt, vmStateKey(name))
 	}
 	d.touchMu.Unlock()
 	path, err := d.containedPath(name, ".json")
@@ -936,15 +1026,18 @@ func (d *Daemon) cleanupRuntimeFilesForState(state *VMState) {
 
 func sameVMIdentity(a, b *VMState) bool {
 	return a != nil && b != nil &&
-		a.Name == b.Name && a.PID == b.PID && a.AgentToken == b.AgentToken
+		sameVMName(a.Name, b.Name) && a.PID == b.PID && a.AgentToken == b.AgentToken
 }
 
 // teardownVM 仅清理 expected 对应的 VM 实例，避免旧 watcher 删除同名新实例。
 func (d *Daemon) teardownVM(expected *VMState) bool {
-	if expected == nil || validateVMName(expected.Name) != nil {
+	if expected == nil || validateExistingVMName(expected.Name) != nil {
 		return false
 	}
-	unlock := d.lockVM(expected.Name)
+	unlock, err := d.lockVM(expected.Name)
+	if err != nil {
+		return false
+	}
 	defer unlock()
 	return d.teardownVMLocked(expected)
 }
@@ -1138,7 +1231,7 @@ func (d *Daemon) Touch(name string) {
 	if d.touchAt == nil {
 		d.touchAt = make(map[string]time.Time)
 	}
-	d.touchAt[name] = time.Now()
+	d.touchAt[vmStateKey(name)] = time.Now()
 	d.touchMu.Unlock()
 }
 
@@ -1160,7 +1253,10 @@ func (d *Daemon) flushTouches() {
 
 	var dead []string
 	for name, t := range snapshot {
-		unlock := d.lockVM(name)
+		unlock, err := d.lockVM(name)
+		if err != nil {
+			continue
+		}
 		state, err := d.GetState(name)
 		if err != nil || !d.isAlive(state.PID) {
 			dead = append(dead, name)
@@ -1186,7 +1282,7 @@ func (d *Daemon) flushTouches() {
 func (d *Daemon) effectiveLastActive(name string, disk time.Time) time.Time {
 	d.touchMu.Lock()
 	defer d.touchMu.Unlock()
-	if t, ok := d.touchAt[name]; ok && t.After(disk) {
+	if t, ok := d.touchAt[vmStateKey(name)]; ok && t.After(disk) {
 		return t
 	}
 	return disk

@@ -2,6 +2,7 @@ package qemusetup
 
 import (
 	"archive/zip"
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -363,5 +364,46 @@ func TestInstallPrebuiltArchiveInstallsBinaryLibAndShare(t *testing.T) {
 	qemu := filepath.Join(home, "qemu", "bin", "qemu-system-x86_64")
 	if got := BIOSDirArgs(qemu); len(got) != 2 || got[1] != filepath.Join(home, "qemu", "share", "qemu") {
 		t.Fatalf("installed QEMU BIOS args = %v", got)
+	}
+}
+
+func TestQEMUInstallChoicesFollowCapabilities(t *testing.T) {
+	choices := qemuInstallChoicesFor("brew install qemu", true, false)
+	if len(choices) != 2 || choices[0].method != qemuInstallPackageManager || choices[1].method != qemuInstallPrebuilt {
+		t.Fatalf("online choices = %+v", choices)
+	}
+	choices = qemuInstallChoicesFor("", true, false)
+	if len(choices) != 1 || choices[0].method != qemuInstallPrebuilt {
+		t.Fatalf("prebuilt-only choices = %+v", choices)
+	}
+	choices = qemuInstallChoicesFor("brew install qemu", false, false)
+	if len(choices) != 1 || choices[0].method != qemuInstallPackageManager {
+		t.Fatalf("package-only choices = %+v", choices)
+	}
+	if choices := qemuInstallChoicesFor("brew install qemu", true, true); len(choices) != 0 {
+		t.Fatalf("offline choices = %+v, want none", choices)
+	}
+}
+
+func TestPackageManagerOfflineDoesNotStartCommand(t *testing.T) {
+	t.Setenv("PWNBOX_OFFLINE", "1")
+	_, err := installViaPackageManager("qemu-system-x86_64")
+	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") {
+		t.Fatalf("offline package manager error = %v", err)
+	}
+}
+
+func TestEmbeddedQEMULockMatchesRepositoryLock(t *testing.T) {
+	_, currentFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	repositoryLock := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", "..", "scripts", "qemu-components.lock.json"))
+	want, err := os.ReadFile(repositoryLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(prebuiltLockJSON, want) {
+		t.Fatalf("embedded QEMU lock differs from %s", repositoryLock)
 	}
 }

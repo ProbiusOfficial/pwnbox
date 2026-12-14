@@ -354,3 +354,103 @@ func TestSnapshotHelperPathOverride(t *testing.T) {
 		t.Fatalf("incoming uri missing helper: %q", uri)
 	}
 }
+
+func TestSnapshotGenerationManifestNeverMixesArtifacts(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	name := "generation-test"
+	oldGeneration := strings.Repeat("a", 64)
+	newGeneration := strings.Repeat("b", 64)
+	oldState, oldDisk, err := d.snapshotGenerationPaths(name, oldGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newState, newDisk, err := d.snapshotGenerationPaths(name, newGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		oldState: "old-ram",
+		oldDisk:  "old-disk",
+		newState: "new-ram",
+		newDisk:  "new-disk",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldManifest := &SnapshotManifest{
+		Name: name, Generation: oldGeneration, SnapshotState: oldState, SnapshotDisk: oldDisk,
+	}
+	if err := d.writeSnapshotManifest(name, oldManifest); err != nil {
+		t.Fatal(err)
+	}
+
+	// 新一代 artifacts 已完整落盘，但 manifest 尚未提交；恢复仍必须只引用旧一代。
+	loaded, err := d.loadSnapshotManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotState, gotDisk, err := d.snapshotArtifactPaths(name, loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != oldState || gotDisk != oldDisk {
+		t.Fatalf("artifacts before commit = (%q, %q), want old pair", gotState, gotDisk)
+	}
+
+	newManifest := &SnapshotManifest{
+		Name: name, Generation: newGeneration, SnapshotState: newState, SnapshotDisk: newDisk,
+	}
+	if err := d.writeSnapshotManifest(name, newManifest); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = d.loadSnapshotManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotState, gotDisk, err = d.snapshotArtifactPaths(name, loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotState != newState || gotDisk != newDisk {
+		t.Fatalf("artifacts after commit = (%q, %q), want new pair", gotState, gotDisk)
+	}
+}
+
+func TestSnapshotManifestRenameFailurePreservesPreviousGeneration(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	name := "manifest-atomic"
+	oldGeneration := strings.Repeat("c", 64)
+	oldState, oldDisk, err := d.snapshotGenerationPaths(name, oldGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldManifest := &SnapshotManifest{
+		Name: name, Generation: oldGeneration, SnapshotState: oldState, SnapshotDisk: oldDisk,
+	}
+	if err := d.writeSnapshotManifest(name, oldManifest); err != nil {
+		t.Fatal(err)
+	}
+
+	originalRename := snapshotManifestRename
+	snapshotManifestRename = func(string, string) error { return errors.New("rename failed") }
+	t.Cleanup(func() { snapshotManifestRename = originalRename })
+	newGeneration := strings.Repeat("d", 64)
+	newState, newDisk, err := d.snapshotGenerationPaths(name, newGeneration, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.writeSnapshotManifest(name, &SnapshotManifest{
+		Name: name, Generation: newGeneration, SnapshotState: newState, SnapshotDisk: newDisk,
+	})
+	if err == nil || !strings.Contains(err.Error(), "rename failed") {
+		t.Fatalf("writeSnapshotManifest error = %v", err)
+	}
+	loaded, err := d.loadSnapshotManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Generation != oldGeneration {
+		t.Fatalf("manifest generation = %q, want previous %q", loaded.Generation, oldGeneration)
+	}
+}

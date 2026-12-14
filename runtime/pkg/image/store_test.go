@@ -372,20 +372,28 @@ func TestStore_SaveBlobStream_ConcurrentSameDigest(t *testing.T) {
 	}
 }
 
-func TestStore_SaveBlobStream_ErrorCleansTemp(t *testing.T) {
-	tmpDir := t.TempDir()
-	store, _ := NewStore(tmpDir)
+func TestStore_SaveBlobStream_ErrorPreservesPartForResume(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
 
-	data := []byte("partial payload")
-	dgst := oci.FromBytes([]byte("complete payload"))
+	prefix := []byte("partial payload ")
+	remainder := []byte("complete")
+	complete := append(append([]byte(nil), prefix...), remainder...)
+	dgst := oci.FromBytes(complete)
 	wantErr := errors.New("reader failed")
 
-	_, err := store.SaveBlobStream(context.Background(), dgst, int64(len(data)), &failingReader{data: data, err: wantErr}, nil)
+	_, err := store.SaveBlobStream(context.Background(), dgst, int64(len(complete)), &failingReader{data: prefix, err: wantErr}, nil)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("got err %v want %v", err, wantErr)
 	}
-	if _, statErr := os.Stat(store.TempBlobPath(dgst)); !os.IsNotExist(statErr) {
-		t.Fatalf("temp blob should be removed after error, stat err=%v", statErr)
+	partPath := store.TempBlobPath(dgst)
+	if got, readErr := os.ReadFile(partPath); readErr != nil || !bytes.Equal(got, prefix) {
+		t.Fatalf("part blob = %q, %v; want %q", got, readErr, prefix)
+	}
+	if _, err := store.SaveBlobStream(context.Background(), dgst, int64(len(complete)), bytes.NewReader(remainder), nil); err != nil {
+		t.Fatalf("resume SaveBlobStream: %v", err)
+	}
+	if _, err := os.Stat(partPath); !os.IsNotExist(err) {
+		t.Fatalf("part remains after successful resume: %v", err)
 	}
 }
 

@@ -127,11 +127,11 @@ func (s *Store) TempBlobPath(dgst oci.Digest) string {
 	if err != nil {
 		return ""
 	}
-	return path + ".tmp"
+	return path + ".part"
 }
 
 // SaveBlobStream writes a blob from r, verifies expected digest, and renames into place.
-// If expectedTotal > 0 and a .tmp file exists with size in (0, expectedTotal), the existing
+// If expectedTotal > 0 and a .part file exists with size in (0, expectedTotal), the existing
 // bytes are hashed first and r must yield only the remainder (caller uses HTTP Range).
 // Progress callbacks receive cumulative logical offset in the blob (including any resumed prefix).
 func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expectedTotal int64, r io.Reader, onProgress func(written int64)) (written int64, err error) {
@@ -154,12 +154,13 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 		}
 	}
 
-	tmpPath := blobPath + ".tmp"
+	tmpPath := s.TempBlobPath(expected)
 	v := expected.Verifier()
 
 	var f *os.File
 	var resumePrefix int64
 	fileClosed := false
+	discardPart := false
 
 	if st, errSt := os.Stat(tmpPath); errSt == nil && st.Size() > 0 {
 		if expectedTotal > 0 && st.Size() > expectedTotal {
@@ -186,7 +187,7 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 				f, err = os.OpenFile(tmpPath, os.O_APPEND|os.O_WRONLY, 0644)
 				if err != nil {
 					os.Remove(tmpPath)
-					return 0, fmt.Errorf("open temp blob append: %w", err)
+					return 0, fmt.Errorf("open blob part append: %w", err)
 				}
 			}
 		} else if expectedTotal == 0 {
@@ -198,7 +199,7 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 		f, err = os.Create(tmpPath)
 		if err != nil {
 			os.Remove(tmpPath)
-			return 0, fmt.Errorf("create temp blob: %w", err)
+			return 0, fmt.Errorf("create blob part: %w", err)
 		}
 		resumePrefix = 0
 		v = expected.Verifier()
@@ -210,7 +211,9 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 				_ = f.Close()
 				fileClosed = true
 			}
-			os.Remove(tmpPath)
+			if discardPart {
+				_ = os.Remove(tmpPath)
+			}
 		}
 	}()
 
@@ -256,10 +259,12 @@ func (s *Store) SaveBlobStream(ctx context.Context, expected oci.Digest, expecte
 	}
 	fileClosed = true
 	if written != expectedTotal {
+		discardPart = true
 		err = fmt.Errorf("size mismatch for %s: got %d bytes, expected %d", expected, written, expectedTotal)
 		return written, err
 	}
 	if !v.Verified() {
+		discardPart = true
 		err = fmt.Errorf("digest mismatch for %s", expected)
 		return written, err
 	}
@@ -567,7 +572,7 @@ func (s *Store) gcBlobs(ctx context.Context) {
 			continue
 		}
 		// 跳过 SaveBlobStream 正在追加的下载中临时文件
-		if strings.HasSuffix(entry.Name(), ".tmp") {
+		if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".part") {
 			continue
 		}
 		fullDigest := "sha256:" + entry.Name()
@@ -616,7 +621,7 @@ func (s *Store) CollectGarbage(ctx context.Context, keepRefs map[string]bool, mi
 		return removedImages, removedBlobs, nil
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || referenced["sha256:"+entry.Name()] {
+		if entry.IsDir() || referenced["sha256:"+entry.Name()] || strings.HasSuffix(entry.Name(), ".tmp") || strings.HasSuffix(entry.Name(), ".part") {
 			continue
 		}
 		info, statErr := entry.Info()

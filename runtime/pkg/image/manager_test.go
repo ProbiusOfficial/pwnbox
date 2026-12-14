@@ -276,6 +276,9 @@ func TestManager_PullOfflineUsesCompleteLocalImage(t *testing.T) {
 	if err := os.Remove(mgr.store.getBlobPath(manifest.Layers[0].Digest)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := mgr.Get(context.Background(), "alpine:latest"); err == nil || !strings.Contains(err.Error(), "layer 1 blob") {
+		t.Fatalf("offline Get incomplete image error = %v", err)
+	}
 	err = mgr.Pull(context.Background(), "alpine:latest")
 	if err == nil || !strings.Contains(err.Error(), "PWNBOX_OFFLINE=1") || !strings.Contains(err.Error(), "layer 1 blob") {
 		t.Fatalf("incomplete local image offline error = %v", err)

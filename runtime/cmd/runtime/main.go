@@ -229,7 +229,8 @@ func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth
 		return err
 	}
 
-	if info, err := imgMgr.Get(ctx, imageName); err == nil {
+	info, getErr := imgMgr.Get(ctx, imageName)
+	if getErr == nil {
 		if wantArch, ok := platformArch(platform); ok && strings.TrimSpace(info.Arch) != "" {
 			actualArch, archErr := validateRuntimeArch(info.Arch)
 			if archErr != nil || actualArch != wantArch {
@@ -239,7 +240,7 @@ func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth
 		return nil
 	}
 	if config.OfflineMode() {
-		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): image %s is not available locally", imageName)
+		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): image %s is not available locally: %w", imageName, getErr)
 	}
 
 	fmt.Fprintf(os.Stderr, "Image %s not found locally, pulling...\n", imageName)
@@ -513,7 +514,7 @@ func ensureVMRunning(ctx context.Context, name, arch string) error {
 	if daemon.IsRunning(name) {
 		return nil
 	}
-	unlock := vmEnsureLocks.Lock(name)
+	unlock := vmEnsureLocks.Lock(vmlib.VMStateKey(name))
 	defer unlock()
 	if daemon.IsRunning(name) {
 		return nil

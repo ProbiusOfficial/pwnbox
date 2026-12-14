@@ -77,6 +77,17 @@ func (m *Manager) WithTransientAuth(auth *RegistryAuth) *Manager {
 	return m
 }
 
+func (m *Manager) expectedPlatform() (*loadPlatform, error) {
+	if strings.TrimSpace(m.registry.platform) == "" && !paths.GuestArchExplicit() {
+		return nil, nil
+	}
+	platform, _, err := parseLoadPlatform(m.registry.platform)
+	if err != nil {
+		return nil, err
+	}
+	return &platform, nil
+}
+
 func (m *Manager) localImageAvailable(ctx context.Context, name, tag string, expectedPlatform *loadPlatform) error {
 	info, err := m.store.GetImageInfo(ctx, name, tag)
 	if err != nil {
@@ -118,13 +129,9 @@ func (m *Manager) localImageAvailable(ctx context.Context, name, tag string, exp
 // Pull 拉取镜像。tag 已存在时比对远端 manifest config digest 与本地 ImageInfo.Digest：
 // 相同则跳过（幂等），不同则覆盖重拉，保证同 tag 迭代的镜像能刷新。
 func (m *Manager) Pull(ctx context.Context, ref string) error {
-	var expectedPlatform *loadPlatform
-	if strings.TrimSpace(m.registry.platform) != "" || paths.GuestArchExplicit() {
-		platform, _, err := parseLoadPlatform(m.registry.platform)
-		if err != nil {
-			return err
-		}
-		expectedPlatform = &platform
+	expectedPlatform, err := m.expectedPlatform()
+	if err != nil {
+		return err
 	}
 
 	parsed, err := ParseImageReference(ref)
@@ -205,6 +212,15 @@ func (m *Manager) Get(ctx context.Context, ref string) (*ImageInfo, error) {
 	name, tag, err := parseImageRef(ref)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse image ref: %w", err)
+	}
+	if gbconfig.OfflineMode() {
+		expectedPlatform, err := m.expectedPlatform()
+		if err != nil {
+			return nil, err
+		}
+		if err := m.localImageAvailable(ctx, name, tag, expectedPlatform); err != nil {
+			return nil, fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): local image %s:%s is unavailable: %w", name, tag, err)
+		}
 	}
 
 	info, err := m.store.GetImageInfo(ctx, name, tag)

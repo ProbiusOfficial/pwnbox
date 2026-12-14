@@ -83,8 +83,8 @@ func WithPlatform(platform string) RegistryOption {
 	return func(r *Registry) { r.platform = strings.TrimSpace(platform) }
 }
 
-// WithRegistryTimeouts sets the total deadline for each HTTP attempt and the
-// maximum idle interval between body reads. Non-positive values use defaults.
+// WithRegistryTimeouts sets the control-request total / blob response-header
+// deadline and the maximum idle interval between body reads. Non-positive values use defaults.
 func WithRegistryTimeouts(attempt, bodyIdle time.Duration) RegistryOption {
 	return func(r *Registry) {
 		r.attemptTimeout = attempt
@@ -301,6 +301,31 @@ func (r *Registry) streamBlobToStoreWithRetryWithClientAuth(ctx context.Context,
 	return lastErr
 }
 
+func parseRegistryContentRange(value string) (start, end, total int64, err error) {
+	fields := strings.Fields(value)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "bytes") {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", value)
+	}
+	slash := strings.IndexByte(fields[1], '/')
+	dash := strings.IndexByte(fields[1], '-')
+	if dash <= 0 || slash <= dash || slash == len(fields[1])-1 {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", value)
+	}
+	start, err = strconv.ParseInt(fields[1][:dash], 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", value)
+	}
+	end, err = strconv.ParseInt(fields[1][dash+1:slash], 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", value)
+	}
+	total, err = strconv.ParseInt(fields[1][slash+1:], 10, 64)
+	if err != nil || start < 0 || end < start || total <= end {
+		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", value)
+	}
+	return start, end, total, nil
+}
+
 func (r *Registry) streamBlobToStoreWithClientAuth(ctx context.Context, client *http.Client, host, name string, dgst oci.Digest, token string, auth *RegistryAuth, store *Store, onProgress func(int64), expectedTotal int64) error {
 	if err := validateRegistryDescriptor("blob descriptor", oci.Descriptor{Digest: dgst, Size: expectedTotal}, maxRegistryLayerBytes); err != nil {
 		return err
@@ -326,19 +351,22 @@ func (r *Registry) streamBlobToStoreWithClientAuth(ctx context.Context, client *
 			}
 		}
 
-		resp, err := r.doRegistryRequest(ctx, client, req, auth, name)
+		resp, err := r.doRegistryRequestWithMode(ctx, client, req, auth, name, true)
 		if err != nil {
 			return err
 		}
 
 		if rangeStart > 0 && resp.StatusCode == http.StatusOK {
-			io.Copy(io.Discard, resp.Body)
+			if err := os.Remove(tmpPath); err != nil && !os.IsNotExist(err) {
+				resp.Body.Close()
+				return fmt.Errorf("reset full blob response: %w", err)
+			}
+			_, err = store.SaveBlobStream(ctx, dgst, expectedTotal, resp.Body, onProgress)
 			resp.Body.Close()
-			os.Remove(tmpPath)
-			continue
+			return err
 		}
 		if rangeStart > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-			io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRegistryErrorBodyBytes))
 			resp.Body.Close()
 			os.Remove(tmpPath)
 			continue
@@ -348,6 +376,16 @@ func (r *Registry) streamBlobToStoreWithClientAuth(ctx context.Context, client *
 			slurp, _ := readLimitedBody(resp.Body, maxRegistryErrorBodyBytes)
 			resp.Body.Close()
 			return fmt.Errorf("HTTP %d for blob %s: %s", resp.StatusCode, dgst, string(slurp[:min(len(slurp), 200)]))
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			start, end, total, rangeErr := parseRegistryContentRange(resp.Header.Get("Content-Range"))
+			if rangeErr != nil || start != rangeStart || total != expectedTotal || end-start+1 != expectedTotal-rangeStart {
+				resp.Body.Close()
+				if rangeErr == nil {
+					rangeErr = fmt.Errorf("range %d-%d/%d does not match requested offset %d of %d", start, end, total, rangeStart, expectedTotal)
+				}
+				return rangeErr
+			}
 		}
 
 		_, err = store.SaveBlobStream(ctx, dgst, expectedTotal, resp.Body, onProgress)
@@ -478,18 +516,28 @@ func (b *registryDeadlineBody) Close() error {
 	return err
 }
 
+func (r *Registry) requestAttemptTimeout() time.Duration {
+	if r.attemptTimeout <= 0 {
+		return defaultRegistryAttemptTimeout
+	}
+	return r.attemptTimeout
+}
+
+func (r *Registry) requestIdleTimeout() time.Duration {
+	if r.bodyIdleTimeout <= 0 {
+		return defaultRegistryBodyIdleTimeout
+	}
+	return r.bodyIdleTimeout
+}
+
+func (r *Registry) wrapRegistryResponse(resp *http.Response, cancel context.CancelFunc) *http.Response {
+	resp.Body = newRegistryDeadlineBody(resp.Body, r.requestIdleTimeout(), cancel)
+	return resp
+}
+
 func (r *Registry) doHTTPAttempt(client *http.Client, req *http.Request) (*http.Response, error) {
-	attemptTimeout := r.attemptTimeout
-	if attemptTimeout <= 0 {
-		attemptTimeout = defaultRegistryAttemptTimeout
-	}
-	idleTimeout := r.bodyIdleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = defaultRegistryBodyIdleTimeout
-	}
-	attemptCtx, cancel := context.WithTimeout(req.Context(), attemptTimeout)
-	attemptReq := req.Clone(attemptCtx)
-	resp, err := client.Do(attemptReq)
+	attemptCtx, cancel := context.WithTimeout(req.Context(), r.requestAttemptTimeout())
+	resp, err := client.Do(req.Clone(attemptCtx))
 	if err != nil {
 		cancel()
 		if attemptCtx.Err() != nil {
@@ -497,12 +545,59 @@ func (r *Registry) doHTTPAttempt(client *http.Client, req *http.Request) (*http.
 		}
 		return nil, err
 	}
-	resp.Body = newRegistryDeadlineBody(resp.Body, idleTimeout, cancel)
-	return resp, nil
+	return r.wrapRegistryResponse(resp, cancel), nil
 }
 
-func (r *Registry) doRegistryRequest(ctx context.Context, client *http.Client, req *http.Request, auth *RegistryAuth, repo string) (*http.Response, error) {
-	resp, err := r.doHTTPAttempt(client, req)
+func (r *Registry) doHTTPHeaderAttempt(client *http.Client, req *http.Request) (*http.Response, error) {
+	attemptCtx, cancel := context.WithCancel(req.Context())
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	results := make(chan result, 1)
+	go func() {
+		resp, err := client.Do(req.Clone(attemptCtx))
+		results <- result{resp: resp, err: err}
+	}()
+	timer := time.NewTimer(r.requestAttemptTimeout())
+	defer timer.Stop()
+	select {
+	case result := <-results:
+		if result.err != nil {
+			cancel()
+			if attemptCtx.Err() != nil {
+				return nil, fmt.Errorf("registry request canceled: %w", attemptCtx.Err())
+			}
+			return nil, result.err
+		}
+		return r.wrapRegistryResponse(result.resp, cancel), nil
+	case <-timer.C:
+		cancel()
+		go func() {
+			result := <-results
+			if result.resp != nil && result.resp.Body != nil {
+				_ = result.resp.Body.Close()
+			}
+		}()
+		return nil, fmt.Errorf("registry response header deadline after %s", r.requestAttemptTimeout())
+	case <-attemptCtx.Done():
+		cancel()
+		go func() {
+			result := <-results
+			if result.resp != nil && result.resp.Body != nil {
+				_ = result.resp.Body.Close()
+			}
+		}()
+		return nil, attemptCtx.Err()
+	}
+}
+
+func (r *Registry) doRegistryRequestWithMode(ctx context.Context, client *http.Client, req *http.Request, auth *RegistryAuth, repo string, headerOnly bool) (*http.Response, error) {
+	doAttempt := r.doHTTPAttempt
+	if headerOnly {
+		doAttempt = r.doHTTPHeaderAttempt
+	}
+	resp, err := doAttempt(client, req)
 	if err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
@@ -529,7 +624,11 @@ func (r *Registry) doRegistryRequest(ctx context.Context, client *http.Client, r
 	default:
 		retry.SetBasicAuth(auth.Username, auth.Password)
 	}
-	return r.doHTTPAttempt(client, retry)
+	return doAttempt(client, retry)
+}
+
+func (r *Registry) doRegistryRequest(ctx context.Context, client *http.Client, req *http.Request, auth *RegistryAuth, repo string) (*http.Response, error) {
+	return r.doRegistryRequestWithMode(ctx, client, req, auth, repo, false)
 }
 
 func parseAuthChallenge(challenge string) (string, map[string]string) {
@@ -778,13 +877,13 @@ func (r *Registry) resolveManifestListWithClientAuth(ctx context.Context, client
 		platform := r.preferredPlatform()
 		for _, m := range dockerList.Manifests {
 			if strings.EqualFold(m.Platform.OS, platform.OS) && strings.EqualFold(m.Platform.Architecture, platform.Arch) {
-				return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth)
+				return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth, m.Size)
 			}
 		}
 		if r.platform == "" && !paths.GuestArchExplicit() && platform.Arch != "amd64" {
 			for _, m := range dockerList.Manifests {
 				if strings.EqualFold(m.Platform.OS, "linux") && strings.EqualFold(m.Platform.Architecture, "amd64") {
-					return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth)
+					return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth, m.Size)
 				}
 			}
 		}
@@ -798,13 +897,13 @@ func (r *Registry) resolveManifestListWithClientAuth(ctx context.Context, client
 	platform := r.preferredPlatform()
 	for _, m := range index.Manifests {
 		if m.Platform != nil && strings.EqualFold(m.Platform.OS, platform.OS) && strings.EqualFold(m.Platform.Architecture, platform.Arch) {
-			return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth)
+			return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth, m.Size)
 		}
 	}
 	if r.platform == "" && !paths.GuestArchExplicit() && platform.Arch != "amd64" {
 		for _, m := range index.Manifests {
 			if m.Platform != nil && strings.EqualFold(m.Platform.OS, "linux") && strings.EqualFold(m.Platform.Architecture, "amd64") {
-				return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth)
+				return r.fetchManifestByDigestWithClientAuth(ctx, client, host, name, m.Digest, token, auth, m.Size)
 			}
 		}
 	}
@@ -824,7 +923,7 @@ func (r *Registry) preferredPlatform() loadPlatform {
 }
 
 // fetchManifestByDigestWithClientAuth 通过 digest 获取具体的 manifest
-func (r *Registry) fetchManifestByDigestWithClientAuth(ctx context.Context, client *http.Client, host, name string, dgst oci.Digest, token string, auth *RegistryAuth) (*oci.Manifest, error) {
+func (r *Registry) fetchManifestByDigestWithClientAuth(ctx context.Context, client *http.Client, host, name string, dgst oci.Digest, token string, auth *RegistryAuth, expectedSize ...int64) (*oci.Manifest, error) {
 	if err := dgst.Validate(); err != nil {
 		return nil, fmt.Errorf("manifest digest: %w", err)
 	}
@@ -852,6 +951,14 @@ func (r *Registry) fetchManifestByDigestWithClientAuth(ctx context.Context, clie
 	body, err := readLimitedBody(resp.Body, maxRegistryManifestBytes)
 	if err != nil {
 		return nil, err
+	}
+	if len(expectedSize) > 0 {
+		if int64(len(body)) != expectedSize[0] {
+			return nil, fmt.Errorf("manifest %s size mismatch: got %d, expected %d", dgst, len(body), expectedSize[0])
+		}
+		if actual := oci.FromBytes(body); actual != dgst {
+			return nil, fmt.Errorf("manifest digest mismatch: got %s, expected %s", actual, dgst)
+		}
 	}
 
 	var manifest oci.Manifest
