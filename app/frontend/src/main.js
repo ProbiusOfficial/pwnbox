@@ -673,6 +673,105 @@ function queueTerminalAttach(p, cwd, { startup = '', reason = 'initial' } = {}) 
   return p.attachChain;
 }
 
+// ---------- 终端剪贴板 ----------
+// 内嵌 WebView 里 navigator.clipboard.readText() 不可靠：macOS/Linux 的 wails:// 不是安全上下文
+// （navigator.clipboard 为 undefined），Windows 的 http://wails.localhost 申请 clipboard-read 权限
+// 也会被拒；Wails 未注册权限处理。统一改走注入的 window.runtime.ClipboardGetText/SetText（原生剪贴板），
+// 只有脱离 Wails 的浏览器预览才退回 navigator.clipboard。
+async function clipReadText() {
+  if (window.runtime?.ClipboardGetText) return await window.runtime.ClipboardGetText();
+  if (navigator.clipboard?.readText) return await navigator.clipboard.readText();
+  throw new Error('当前环境不支持读取剪贴板');
+}
+
+async function clipWriteText(text) {
+  if (window.runtime?.ClipboardSetText) { await window.runtime.ClipboardSetText(text); return; }
+  if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }
+  throw new Error('当前环境不支持写入剪贴板');
+}
+
+// 后端 writeFrame 单帧上限 1MB（app/app.go），超大粘贴分片写入。
+const PASTE_FRAME_CHUNK = 64 * 1024;
+
+function bindTerminalClipboard(p) {
+  const isWin = hostPlatform === 'windows';
+  const isMac = hostPlatform === 'darwin';
+
+  const copySelection = async () => {
+    const sel = p.term?.getSelection() || '';
+    if (!sel) return false;
+    try {
+      await clipWriteText(sel);
+      toast('已复制选中内容', 'ok');
+    } catch (err) {
+      toast('复制失败：' + (err?.message || err), 'error');
+    }
+    return true;
+  };
+
+  const pasteClipboard = async () => {
+    if (!p.term || p.closing) return;
+    let text = '';
+    try {
+      text = await clipReadText();
+    } catch (err) {
+      toast('粘贴失败：' + (err?.message || err), 'error');
+      return;
+    }
+    if (!text || typeof text !== 'string' || !p.term || p.closing) return;
+    const term = p.term;
+    term.focus();
+    // term.paste() 会做换行归一化（\r?\n → \r）、bracketed paste 包裹，再经 onData → TerminalInput。
+    if (text.length <= PASTE_FRAME_CHUNK * 4) {
+      term.paste(text);
+      return;
+    }
+    for (let i = 0; i < text.length;) {
+      let end = Math.min(i + PASTE_FRAME_CHUNK, text.length);
+      const c = text.charCodeAt(end - 1);
+      if (c >= 0xd800 && c <= 0xdbff && end < text.length) end += 1; // 不拆代理对
+      term.paste(text.slice(i, end));
+      i = end;
+    }
+  };
+
+  // 单层捕获阶段拦截：命中的组合 preventDefault + stopPropagation，事件到不了 xterm 的隐藏 textarea，
+  // 否则 Ctrl+V 会被 xterm 当成 ^V（\x16）发给 PTY 并吞掉浏览器原生 paste。
+  p.term.element?.addEventListener('keydown', (e) => {
+    if (!p.term || p.closing) return;
+    const key = String(e.key || '').toLowerCase();
+    const doPaste = () => { e.preventDefault(); e.stopPropagation(); pasteClipboard(); };
+    const doCopy = () => { e.preventDefault(); e.stopPropagation(); copySelection(); };
+
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey && key === 'insert') { doPaste(); return; }
+
+    if (isMac) {
+      if (!e.metaKey || e.ctrlKey || e.altKey) return; // Ctrl+* 保留给终端（^C 等）
+      if (e.shiftKey && key === 'c') { doCopy(); return; }
+      if (e.shiftKey && key === 'v') { doPaste(); return; }
+      if (!e.shiftKey && key === 'c') { if (p.term.hasSelection()) doCopy(); return; }
+      if (!e.shiftKey && key === 'v') { doPaste(); return; }
+      return;
+    }
+
+    // Windows / Linux（Linux 不抢 Ctrl+V，保留 bash quoted-insert 的 ^V）
+    if (!e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.shiftKey && key === 'c') { doCopy(); return; }
+    if (e.shiftKey && key === 'v') { doPaste(); return; }
+    if (!e.shiftKey && key === 'c') { if (p.term.hasSelection()) doCopy(); return; }
+    if (!e.shiftKey && key === 'v' && isWin) doPaste();
+  }, true);
+
+  // 右键：有选区复制，无选区粘贴（Wails 默认关闭 WebView 原生右键菜单）。
+  p.term.element?.addEventListener('contextmenu', (e) => {
+    if (!p.term || p.closing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (p.term.hasSelection()) copySelection();
+    else pasteClipboard();
+  });
+}
+
 async function createTerminal(title = 'shell', cwd = currentDir, startup = '', opts = {}) {
   const id = 's' + (++seq);
   const el = document.createElement('div');
@@ -703,55 +802,7 @@ async function createTerminal(title = 'shell', cwd = currentDir, startup = '', o
   });
   p.term.open($('.term-host', el));
 
-  // CTRL+SHIFT+C / 有选区时的 CTRL+C 复制；CTRL+SHIFT+V 粘贴。
-  // 不注册的话 Ctrl+C 会被 xterm 当成 ^C 发给 PTY，内容根本出不来。
-  p.term.attachCustomKeyEventHandler((e) => {
-    if (!p.term || p.closing) return false;
-    if (e.type !== 'keydown') return true;
-    const key = e.key.toLowerCase();
-    if (e.ctrlKey && e.shiftKey && key === 'c') {
-      const sel = p.term.getSelection();
-      if (sel) navigator.clipboard?.writeText(sel);
-      return false;
-    }
-    if (e.ctrlKey && !e.shiftKey && key === 'c' && p.term.hasSelection()) {
-      navigator.clipboard?.writeText(p.term.getSelection());
-      return false;
-    }
-    if (e.ctrlKey && e.shiftKey && key === 'v') {
-      navigator.clipboard?.readText().then((t) => {
-        if (t && !p.closing && p.term) api.TerminalInput(id, t).catch(() => {});
-      });
-      return false;
-    }
-    return true;
-  });
-  // 再挂一层捕获阶段的键盘处理：xterm 的 helper textarea 事件路径在不同版本里不一致，
-  // 这层保证 Ctrl+Shift+C/V 一定生效。
-  p.term.element?.addEventListener('keydown', (e) => {
-    if (!p.term || p.closing) return;
-    const key = e.key.toLowerCase();
-    if (e.ctrlKey && e.shiftKey && key === 'c') {
-      const sel = p.term.getSelection();
-      if (sel) navigator.clipboard?.writeText(sel);
-      e.preventDefault(); e.stopPropagation();
-    } else if (e.ctrlKey && !e.shiftKey && key === 'c' && p.term.hasSelection()) {
-      navigator.clipboard?.writeText(p.term.getSelection());
-      e.preventDefault(); e.stopPropagation();
-    } else if (e.ctrlKey && e.shiftKey && key === 'v') {
-      navigator.clipboard?.readText().then((t) => {
-        if (t && !p.closing && p.term) api.TerminalInput(id, t).catch(() => {});
-      });
-      e.preventDefault(); e.stopPropagation();
-    }
-  }, true);
-
-  p.term.element?.addEventListener('contextmenu', (e) => {
-    if (!p.term || p.closing || !p.term.hasSelection()) return;
-    e.preventDefault();
-    navigator.clipboard?.writeText(p.term.getSelection());
-    toast('已复制选中内容', 'ok');
-  });
+  bindTerminalClipboard(p);
 
   // bash 的 PROMPT_COMMAND 会发 OSC 7，让文件树跟随终端 cd。
   if (p.term.parser?.registerOscHandler) {
