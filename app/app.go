@@ -84,6 +84,12 @@ type App struct {
 
 	rawWaitMu sync.Mutex
 	rawWait   map[string]chan rawResult
+
+	// 用户可见的初始化（StartSandbox）：可取消 ctx + 轮询 daemon 日志/提醒状态
+	initMu        sync.Mutex
+	initCancel    context.CancelFunc
+	initRunID     uint64
+	initCancelled bool
 }
 
 type termSession struct {
@@ -591,14 +597,149 @@ func (a *App) StartSandbox() error {
 	return a.ensureSandbox(true)
 }
 
+var errSandboxInitStopped = errors.New("初始化已停止")
+
+func (a *App) initWasCancelled() bool {
+	a.initMu.Lock()
+	defer a.initMu.Unlock()
+	return a.initCancelled
+}
+
+// mapInitError 把用户停止/取消导致的错误归一成 errSandboxInitStopped，前端据此保留「已停止」界面而不是弹启动失败。
+func (a *App) mapInitError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if a.initWasCancelled() || (ctx != nil && ctx.Err() != nil) {
+		return errSandboxInitStopped
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "初始化已停止") || strings.Contains(msg, "context canceled") || strings.Contains(msg, "container create cancelled") {
+		return errSandboxInitStopped
+	}
+	return err
+}
+
+// ContinueSandboxInit 确认继续等待超时提醒：不重置已用时间，daemon 侧 120s 后才会再次提醒。
+func (a *App) ContinueSandboxInit() error {
+	if _, err := a.doJSON(http.MethodPost, "/v1/init/ack", map[string]any{"vm": vmName}, 5*time.Second); err != nil {
+		return fmt.Errorf("继续等待: %w", err)
+	}
+	return nil
+}
+
+// StopSandboxInit 用户主动停止当前初始化：取消本地等待，并让 daemon 取消 job、停止 VM。
+func (a *App) StopSandboxInit() error {
+	a.initMu.Lock()
+	a.initCancelled = true
+	cancel := a.initCancel
+	a.initMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	// daemon 侧初始化 ctx 独立于 HTTP 请求，必须显式取消并停 VM（优雅关机最多约 6s）。
+	if _, err := a.doJSON(http.MethodPost, "/v1/init/cancel", map[string]any{"vm": vmName}, 12*time.Second); err != nil {
+		return fmt.Errorf("停止初始化: %w", err)
+	}
+	return nil
+}
+
+type appInitLogLine struct {
+	Seq    int64  `json:"seq"`
+	TS     int64  `json:"ts"`
+	Stage  string `json:"stage,omitempty"`
+	Source string `json:"source"`
+	Level  string `json:"level,omitempty"`
+	Key    string `json:"key,omitempty"`
+	Text   string `json:"text"`
+}
+
+type appInitStatus struct {
+	VM            string           `json:"vm"`
+	Active        bool             `json:"active"`
+	Phase         string           `json:"phase"`
+	Stage         string           `json:"stage,omitempty"`
+	ElapsedMS     int64            `json:"elapsed_ms"`
+	ThresholdS    int              `json:"threshold_s"`
+	ReminderDue   bool             `json:"reminder_due"`
+	ReminderCount int              `json:"reminder_count"`
+	Error         string           `json:"error,omitempty"`
+	LastSeq       int64            `json:"last_seq"`
+	Lines         []appInitLogLine `json:"lines"`
+}
+
+// pollInitStatus 在用户可见的初始化期间每 300ms 增量拉取 daemon 初始化日志与提醒状态，
+// 通过 Wails 事件推给前端（pwnbox:init-log / pwnbox:init-state）。
+func (a *App) pollInitStatus(stop <-chan struct{}) {
+	var after int64
+	client := &http.Client{Timeout: 2 * time.Second}
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		token, err := readAdminToken()
+		if err == nil {
+			statusURL := fmt.Sprintf("http://%s/v1/init/status?vm=%s&after=%d", daemonAddress(), url.QueryEscape(vmName), after)
+			req, reqErr := http.NewRequest(http.MethodGet, statusURL, nil)
+			if reqErr == nil {
+				req.Header.Set("Authorization", "Bearer "+token)
+				if resp, respErr := client.Do(req); respErr == nil {
+					data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+					resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						var st appInitStatus
+						if json.Unmarshal(data, &st) == nil {
+							for _, line := range st.Lines {
+								if line.Seq <= after {
+									continue
+								}
+								after = line.Seq
+								runtime.EventsEmit(a.ctx, "pwnbox:init-log", map[string]any{
+									"seq":    line.Seq,
+									"ts":     line.TS,
+									"stage":  line.Stage,
+									"source": line.Source,
+									"level":  line.Level,
+									"key":    line.Key,
+									"text":   line.Text,
+								})
+							}
+							runtime.EventsEmit(a.ctx, "pwnbox:init-state", map[string]any{
+								"vm":             st.VM,
+								"active":         st.Active,
+								"phase":          st.Phase,
+								"stage":          st.Stage,
+								"elapsed_ms":     st.ElapsedMS,
+								"threshold_s":    st.ThresholdS,
+								"reminder_due":   st.ReminderDue,
+								"reminder_count": st.ReminderCount,
+								"error":          st.Error,
+							})
+						}
+					}
+				}
+			}
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
 // ensureSandbox 与 StartSandbox 等价，progress=false 时不广播 pwnbox:boot。
 //
 // RunCommand / ListFiles / AttachTerminal 都会顺带确保沙箱可用，它们并不属于启动流程：
 // 文件树每 2 秒轮询一次 ListFiles，若也在那里广播 pwnbox:boot，前端就会每 2 秒重放一遍
 // 「daemon → ready」进度——启动遮罩反复显示/隐藏（界面闪烁），状态栏永远停在「连接中」。
+//
+// Issue #25：交互式启动不再使用 180s/300s/120s 的 HTTP 硬超时——TCG 软件模拟下 VM 启动与
+// 镜像解包可能远超这些阈值。初始化 ctx 独立可取消（用户点「停止初始化」才取消），
+// 超时提醒由 daemon init hub 的 reminder_due 经轮询推给前端，不自动停止。
 func (a *App) ensureSandbox(progress bool) error {
-	// 首次启动要「起 VM → 拉取并解包 545MB 镜像 → 起容器」，一分多钟；
-	// 把阶段透出去，前端才能显示到底卡在哪一步，而不是干转圈。
 	bootStart := time.Now()
 	emitBoot := func(stage string) {
 		if !progress {
@@ -609,20 +750,89 @@ func (a *App) ensureSandbox(progress bool) error {
 			"elapsed": int(time.Since(bootStart).Seconds()),
 		})
 	}
-	emitBoot("daemon")
-	if err := a.ensureDaemon(); err != nil {
+	emitLog := func(source, level, text string) {
+		if !progress {
+			return
+		}
+		runtime.EventsEmit(a.ctx, "pwnbox:init-log", map[string]any{
+			"ts":     time.Now().UnixMilli(),
+			"source": source,
+			"level":  level,
+			"text":   text,
+		})
+	}
+	emitWarn := func(text string) {
+		emitLog("host", "warn", text)
+	}
+
+	ctx := context.Background()
+	daemonReady := false
+	needFinish := false
+	if progress {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.Background())
+		a.initMu.Lock()
+		a.initRunID++
+		runID := a.initRunID
+		a.initCancel = cancel
+		a.initCancelled = false
+		a.initMu.Unlock()
+		stopPoll := make(chan struct{})
+		go a.pollInitStatus(stopPoll)
+		defer func() {
+			close(stopPoll)
+			if daemonReady {
+				_, _ = a.doJSON(http.MethodPost, "/v1/init/finish", map[string]any{"vm": vmName}, 2*time.Second)
+			}
+			cancel()
+			a.initMu.Lock()
+			if a.initRunID == runID {
+				a.initCancel = nil
+			}
+			a.initMu.Unlock()
+		}()
+	} else {
+		// 非 boot 的按需确保：若真的触发了 VM 启动，也结束 daemon 侧初始化计时，避免旧状态残留。
+		defer func() {
+			if needFinish {
+				_, _ = a.doJSON(http.MethodPost, "/v1/init/finish", map[string]any{"vm": vmName}, 2*time.Second)
+			}
+		}()
+	}
+	wrapErr := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if progress {
+			return a.mapInitError(ctx, err)
+		}
 		return err
 	}
+
+	emitBoot("daemon")
+	emitLog("host", "", "启动本地服务：runtime daemon")
+	if err := a.ensureDaemon(); err != nil {
+		emitWarn(fmt.Sprintf("本地服务启动失败：%v", err))
+		return err
+	}
+	daemonReady = true
+	emitLog("daemon", "ok", "本地服务就绪")
 	// boot 里 StartSandbox 与 AttachTerminal 会连续调用，容器已在跑时直接返回，避免重复 ensure。
 	if a.sandboxRunning() {
 		emitBoot("ready")
 		return nil
 	}
 	emitBoot("vm")
-	if _, err := a.doJSON(http.MethodPost, "/v1/vm/ensure", map[string]any{
+	emitLog("host", "", fmt.Sprintf("确保沙箱：开始启动虚拟机（%s · %s）", vmName, desktopVMArch))
+	needFinish = true
+	if _, err := a.doJSONCtx(ctx, http.MethodPost, "/v1/vm/ensure", map[string]any{
 		"name": vmName, "arch": desktopVMArch,
-	}, 180*time.Second); err != nil {
-		return fmt.Errorf("ensure VM: %w", err)
+	}); err != nil {
+		mapped := wrapErr(fmt.Errorf("ensure VM: %w", err))
+		if mapped != errSandboxInitStopped {
+			emitWarn(mapped.Error())
+		}
+		return mapped
 	}
 	a.mu.Lock()
 	image := a.image
@@ -639,21 +849,21 @@ func (a *App) ensureSandbox(progress bool) error {
 		}
 	}
 	create := func() error {
-		_, createErr := a.doJSON(http.MethodPost, "/v1/containers/create", map[string]any{
+		_, createErr := a.doJSONCtx(ctx, http.MethodPost, "/v1/containers/create", map[string]any{
 			"id":      containerID,
 			"name":    "pwnbox-shell",
 			"image":   image,
 			"command": []string{"/bin/sh", "-c", "sleep infinity"},
 			"vm":      vmName,
 			"arch":    desktopVMArch,
-		}, 300*time.Second)
+		})
 		if createErr != nil && !strings.Contains(strings.ToLower(createErr.Error()), "already") {
 			return fmt.Errorf("create container: %w", createErr)
 		}
 		return nil
 	}
 	start := func() error {
-		if _, err := a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/start", nil, 120*time.Second); err != nil {
+		if _, err := a.doJSONCtx(ctx, http.MethodPost, "/v1/containers/"+containerID+"/start", nil); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "already") {
 				return fmt.Errorf("start container: %w", err)
 			}
@@ -662,28 +872,50 @@ func (a *App) ensureSandbox(progress bool) error {
 	}
 	emitBoot("image")
 	if err := create(); err != nil {
-		return err
+		mapped := wrapErr(err)
+		if mapped != errSandboxInitStopped {
+			emitWarn(mapped.Error())
+		}
+		return mapped
 	}
 	emitBoot("start")
-	if err := start(); err == nil {
+	startErr := start()
+	if startErr == nil {
+		emitLog("done", "ok", fmt.Sprintf("沙箱就绪 · 总耗时 %.1fs", time.Since(bootStart).Seconds()))
 		emitBoot("ready")
 		return nil
+	}
+	if ctx.Err() != nil || a.initWasCancelled() {
+		return errSandboxInitStopped
 	}
 	// start 失败通常意味着容器处于 stopped/dead（VM 重启后 containerd 任务已失效，daemon 会报 NotFound），
 	// 此时 start 永远不可能成功，只能删除重建一次。
 	a.closeAllSessions()
 	_, _ = a.doJSON(http.MethodPost, "/v1/containers/"+containerID+"/stop", nil, 20*time.Second)
 	if _, err := a.doJSON(http.MethodDelete, "/v1/containers/"+containerID, nil, 60*time.Second); err != nil {
-		return fmt.Errorf("recreate container: %w", err)
+		mapped := wrapErr(fmt.Errorf("recreate container: %w", err))
+		if mapped != errSandboxInitStopped {
+			emitWarn(mapped.Error())
+		}
+		return mapped
 	}
 	emitBoot("image")
 	if err := create(); err != nil {
-		return err
+		mapped := wrapErr(err)
+		if mapped != errSandboxInitStopped {
+			emitWarn(mapped.Error())
+		}
+		return mapped
 	}
 	emitBoot("start")
 	if err := start(); err != nil {
-		return err
+		mapped := wrapErr(err)
+		if mapped != errSandboxInitStopped {
+			emitWarn(mapped.Error())
+		}
+		return mapped
 	}
+	emitLog("done", "ok", fmt.Sprintf("沙箱就绪 · 总耗时 %.1fs", time.Since(bootStart).Seconds()))
 	emitBoot("ready")
 	a.readyMu.Lock()
 	a.readyAt = time.Now()
@@ -2776,7 +3008,9 @@ func readImagePreference() string {
 	return value
 }
 
-func (a *App) doJSON(method, path string, payload any, timeout time.Duration) ([]byte, error) {
+// doJSONCtx 发请求到本地 daemon，生命周期完全由 ctx 控制（不设额外硬超时）。
+// 用于交互式初始化：TCG 慢启动可能数分钟，客户端不能因超时自行断开。
+func (a *App) doJSONCtx(ctx context.Context, method, path string, payload any) ([]byte, error) {
 	token, err := readAdminToken()
 	if err != nil {
 		return nil, err
@@ -2789,7 +3023,7 @@ func (a *App) doJSON(method, path string, payload any, timeout time.Duration) ([
 		}
 		body = bytes.NewReader(buf)
 	}
-	req, err := http.NewRequest(method, "http://"+daemonAddress()+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+daemonAddress()+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -2797,7 +3031,7 @@ func (a *App) doJSON(method, path string, payload any, timeout time.Duration) ([
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -2811,6 +3045,16 @@ func (a *App) doJSON(method, path string, payload any, timeout time.Duration) ([
 		return nil, fmt.Errorf("%s", strings.TrimSpace(string(data)))
 	}
 	return data, nil
+}
+
+// doJSON 带超时的 daemon 请求；timeout<=0 表示不设超时（等价 doJSONCtx(context.Background())）。
+func (a *App) doJSON(method, path string, payload any, timeout time.Duration) ([]byte, error) {
+	if timeout <= 0 {
+		return a.doJSONCtx(context.Background(), method, path, payload)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return a.doJSONCtx(ctx, method, path, payload)
 }
 
 func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }

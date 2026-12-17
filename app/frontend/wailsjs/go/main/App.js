@@ -42,6 +42,10 @@ export function ComponentsStatus() {
   return window['go']['main']['App']['ComponentsStatus']();
 }
 
+export function ContinueSandboxInit() {
+  return window['go']['main']['App']['ContinueSandboxInit']();
+}
+
 export function CreateDirectory(arg1) {
   return window['go']['main']['App']['CreateDirectory'](arg1);
 }
@@ -236,6 +240,10 @@ export function StartRuntime() {
 
 export function StartSandbox() {
   return window['go']['main']['App']['StartSandbox']();
+}
+
+export function StopSandboxInit() {
+  return window['go']['main']['App']['StopSandboxInit']();
 }
 
 export function StopVMProcesses(arg1, arg2, arg3) {

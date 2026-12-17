@@ -3274,6 +3274,527 @@ function hideBootError() {
   $('#reconnectBtn')?.classList.remove('attention');
 }
 
+const BOOT_STEPS = [
+  { key: 'daemon', label: '本地服务', chip: '准备本地服务', desc: '启动并检查本地运行时服务' },
+  { key: 'vm', label: '虚拟机', chip: '启动虚拟机', desc: '检查硬件加速 · 拉起 QEMU · 等待来宾 Agent' },
+  { key: 'image', label: '工具链镜像', chip: '导入工具链镜像', desc: '向虚拟机磁盘写入工具链镜像层' },
+  { key: 'container', label: '做题容器', chip: '启动做题容器', desc: '创建并启动做题容器 pwnbox-shell' },
+  { key: 'ready', label: '就绪', chip: '就绪', desc: '沙箱已就绪' },
+];
+const BOOT_STAGE_INDEX = { daemon: 0, vm: 1, image: 2, start: 3, container: 3, ready: 4 };
+const BOOT_GUEST_SOURCES = new Set(['kernel', 'init', 'agent', 'containerd', 'guest']);
+
+const bootDom = {
+  screen: $('#bootScreen'),
+  title: $('#bootTitle'),
+  stageChip: $('#bootStageChip'),
+  desc: $('#bootDesc'),
+  clock: $('#bootClock'),
+  clockNote: $('#bootClockNote'),
+  steps: $('#bootSteps'),
+  logConsole: $('#bootLogConsole'),
+  logInner: $('#bootLogInner'),
+  logCount: $('#bootLogCount'),
+  followChip: $('#bootFollowChip'),
+  jumpLatest: $('#bootJumpLatest'),
+  vmHealth: $('#bootVmHealth'),
+  vmHealthText: $('#bootVmHealthText'),
+  promptDock: $('#bootPromptDock'),
+  promptElapsed: $('#bootPromptElapsed'),
+  promptTag: $('#bootPromptTag'),
+  extendedBar: $('#bootExtendedBar'),
+  stoppedBar: $('#bootStoppedBar'),
+  continueBtn: $('#bootContinue'),
+  stopBtn: $('#bootStop'),
+  stopLateBtn: $('#bootStopLate'),
+  restartBtn: $('#bootRestart'),
+};
+
+const bootUI = {
+  phase: 'idle',          // idle | running | prompt | continued | ready | stopped
+  runId: 0,
+  stageIdx: 0,
+  allDone: false,
+  stageStart: {},
+  stageDur: {},
+  elapsedMs: 0,
+  lastTickAt: 0,
+  lastSeq: 0,
+  logCount: 0,
+  liveRows: new Map(),
+  follow: true,
+  pingCount: 0,
+  thresholdS: 90,
+  reminderCountSeen: 0,
+  ackedCount: 0,
+  promptOpen: false,
+  userStopped: false,
+  lastGuestAt: 0,
+  lastStatusText: '',
+  finishingTimer: 0,
+  hideTimer: 0,
+};
+
+function bootPad(n, len = 2) { return String(n).padStart(len, '0'); }
+
+function bootFmtClock(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return `${bootPad(Math.floor(sec / 60))}:${bootPad(sec % 60)}`;
+}
+
+function bootFmtTs(ts) {
+  const d = new Date(ts || Date.now());
+  return `${bootPad(d.getHours())}:${bootPad(d.getMinutes())}:${bootPad(d.getSeconds())}.${bootPad(d.getMilliseconds(), 3)}`;
+}
+
+function bootFmtDur(ms) {
+  const s = Math.max(0, ms) / 1000;
+  return s < 10 ? `${s.toFixed(1)}s` : `${Math.round(s)}s`;
+}
+
+function bootRenderSteps() {
+  const stopped = bootUI.phase === 'stopped';
+  const doneAll = bootUI.phase === 'ready' || bootUI.allDone;
+  bootDom.steps.innerHTML = BOOT_STEPS.map((def, i) => {
+    let st = 'pending';
+    if (doneAll || i < bootUI.stageIdx) st = 'done';
+    else if (i === bootUI.stageIdx) st = stopped ? 'stopped' : 'active';
+    let dur = '';
+    if (st === 'done') dur = i === 4 ? '' : bootFmtDur(bootUI.stageDur[i] || 0);
+    else if (st === 'active') dur = bootFmtDur(bootUI.elapsedMs - (bootUI.stageStart[i] || 0));
+    else if (st === 'stopped') dur = '已停止';
+    const cur = st === 'active' || st === 'stopped' ? ' aria-current="step"' : '';
+    return `<li class="step" data-state="${st}" data-step="${def.key}"${cur}>` +
+      `<span class="step-node" aria-hidden="true"></span>` +
+      `<span class="step-label">${def.label}</span>` +
+      `<span class="step-dur">${dur}</span></li>`;
+  }).join('');
+}
+
+function bootUpdateActiveStepDur() {
+  const node = bootDom.steps.querySelector('.step[data-state="active"] .step-dur');
+  if (node) node.textContent = bootFmtDur(bootUI.elapsedMs - (bootUI.stageStart[bootUI.stageIdx] || 0));
+}
+
+function bootScrollToLatest() {
+  bootDom.logConsole.scrollTop = bootDom.logConsole.scrollHeight;
+}
+
+function bootResumeFollow() {
+  bootUI.follow = true;
+  bootDom.followChip.dataset.on = '1';
+  bootDom.jumpLatest.hidden = true;
+  bootScrollToLatest();
+}
+
+function bootAddLog(line) {
+  if (!line || line.text == null) return;
+  if (line.seq) {
+    if (line.seq <= bootUI.lastSeq) return;
+    bootUI.lastSeq = line.seq;
+  }
+  const text = String(line.text);
+  const source = line.source || 'host';
+  const level = line.level || '';
+  const ts = line.ts || Date.now();
+  if (BOOT_GUEST_SOURCES.has(source)) bootUI.lastGuestAt = performance.now();
+
+  let row = line.key ? bootUI.liveRows.get(line.key) : null;
+  if (row && row.isConnected) {
+    // 同 key（如 ping-wait）原地更新，避免宿主重试行刷屏
+    row.className = `log-line is-live${level ? ` level-${level}` : ''}`;
+    row.dataset.src = source;
+    row.querySelector('.ts').textContent = bootFmtTs(ts);
+    row.querySelector('.src').textContent = source;
+    row.querySelector('.msg').textContent = text;
+    if (bootUI.follow) bootScrollToLatest();
+    return;
+  }
+  row = document.createElement('div');
+  row.className = `log-line${level ? ` level-${level}` : ''}${line.key ? ' is-live' : ''}`;
+  row.dataset.src = source;
+  const tsEl = document.createElement('span');
+  tsEl.className = 'ts';
+  tsEl.textContent = bootFmtTs(ts);
+  const srcEl = document.createElement('span');
+  srcEl.className = 'src';
+  srcEl.textContent = source;
+  const msgEl = document.createElement('span');
+  msgEl.className = 'msg';
+  msgEl.textContent = text;
+  row.append(tsEl, srcEl, msgEl);
+  bootDom.logInner.appendChild(row);
+  if (line.key) bootUI.liveRows.set(line.key, row);
+  bootUI.logCount += 1;
+  while (bootDom.logInner.children.length > 600) bootDom.logInner.firstElementChild.remove();
+  bootDom.logCount.textContent = `${bootUI.logCount} 行`;
+  if (bootUI.follow) {
+    bootScrollToLatest();
+  } else if (bootDom.logConsole.scrollHeight - bootDom.logConsole.scrollTop - bootDom.logConsole.clientHeight > 36) {
+    bootDom.jumpLatest.hidden = false;
+  }
+}
+
+function bootCurrentDesc() {
+  if (bootUI.phase === 'ready') return '沙箱已就绪，终端会话已连接';
+  if (bootUI.phase === 'stopped') return '已终止本次启动流程，可随时重新开始';
+  const idx = Math.min(bootUI.stageIdx, 4);
+  if (idx === 1) {
+    const n = bootUI.pingCount;
+    if (bootUI.phase === 'prompt') return n > 0 ? `等待来宾 Agent 响应 · 已超过提醒阈值（第 ${n} 次重试），等待你的选择` : '等待来宾 Agent 响应 · 已超过提醒阈值，等待你的选择';
+    if (bootUI.phase === 'continued') return n > 0 ? `等待来宾 Agent 响应 · 已选择继续等待（第 ${n} 次重试），初始化保持运行` : '等待来宾 Agent 响应 · 已选择继续等待，初始化保持运行';
+    if (n > 0) return `检查硬件加速并等待来宾 Agent · 第 ${n} 次重试`;
+    return BOOT_STEPS[1].desc;
+  }
+  return BOOT_STEPS[idx].desc;
+}
+
+function bootUpdateVmHealth() {
+  let st = 'ok';
+  let text = '';
+  if (bootUI.phase === 'stopped') {
+    st = 'down';
+    text = 'VM 已停止';
+  } else if (bootUI.phase === 'ready') {
+    st = 'ok';
+    text = 'VM 运行中 · 已就绪';
+  } else if (bootUI.phase === 'idle' || bootUI.stageIdx < 1) {
+    st = 'idle';
+    text = 'VM 等待拉起';
+  } else if (!bootUI.lastGuestAt) {
+    st = 'ok';
+    text = 'VM 运行中 · 等待串口输出';
+  } else {
+    const age = Math.max(0, (performance.now() - bootUI.lastGuestAt) / 1000);
+    const ageTxt = age < 1 ? `${age.toFixed(1)}s` : `${Math.round(age)}s`;
+    if (age <= 12) {
+      st = 'ok';
+      text = `VM 存活 · 串口 ${ageTxt} 前有输出`;
+    } else {
+      st = 'quiet';
+      text = `VM 存活 · 串口已静默 ${ageTxt}`;
+    }
+  }
+  bootDom.vmHealth.dataset.state = st;
+  bootDom.vmHealthText.textContent = text;
+}
+
+function bootUpdateHeader() {
+  const stopped = bootUI.phase === 'stopped';
+  bootDom.screen.classList.toggle('is-stopped', stopped);
+  bootDom.screen.classList.toggle('is-prompt', bootUI.phase === 'prompt');
+  if (bootUI.phase === 'ready') {
+    bootDom.title.textContent = '沙箱已就绪';
+    bootDom.stageChip.textContent = '启动完成';
+  } else if (stopped) {
+    bootDom.title.textContent = '初始化已停止';
+    bootDom.stageChip.textContent = '已由用户取消';
+  } else {
+    bootDom.title.textContent = '正在启动沙箱';
+    const idx = Math.min(bootUI.stageIdx, 4);
+    bootDom.stageChip.textContent = `阶段 ${idx + 1} / 5 · ${BOOT_STEPS[idx].chip}`;
+  }
+  bootDom.desc.textContent = bootCurrentDesc();
+  bootDom.desc.title = bootDom.desc.textContent;
+  bootUpdateVmHealth();
+}
+
+function bootUpdateClock() {
+  bootDom.clock.textContent = bootFmtClock(bootUI.elapsedMs);
+  bootDom.clockNote.textContent = bootUI.phase === 'ready' ? '总耗时' : (bootUI.phase === 'stopped' ? '已停止' : '已用时间');
+  bootDom.clock.classList.toggle('warn', bootUI.phase === 'prompt');
+  bootDom.clock.classList.toggle('stopped', bootUI.phase === 'stopped');
+  if (bootUI.promptOpen) bootDom.promptElapsed.textContent = bootFmtClock(bootUI.elapsedMs);
+}
+
+function bootUpdateStatus() {
+  if (bootUI.phase === 'idle') return;
+  const secs = Math.floor(bootUI.elapsedMs / 1000);
+  const step = BOOT_STEPS[Math.min(bootUI.stageIdx, 4)];
+  let text = '';
+  let kind = 'busy';
+  if (bootUI.phase === 'ready') {
+    text = '已连接';
+    kind = 'ok';
+  } else if (bootUI.phase === 'stopped') {
+    text = '已取消 · 启动已停止';
+    kind = 'error';
+  } else if (bootUI.phase === 'prompt') {
+    text = `等待确认 · 已用 ${secs}s`;
+    kind = 'warn';
+  } else if (bootUI.phase === 'continued') {
+    text = `继续等待 · ${step.chip} ${secs}s`;
+  } else {
+    text = `连接中 · ${step.chip} ${secs}s`;
+  }
+  if (text !== bootUI.lastStatusText) {
+    bootUI.lastStatusText = text;
+    setStatus(text, kind, true);
+  }
+  const card = $('#setupWizard');
+  if (card && !card.hidden) {
+    const msg = $('#setupMsg');
+    if (msg) msg.textContent = `正在启动沙箱：${step.label} · 已用 ${secs}s`;
+  }
+}
+
+function bootBeginUI() {
+  window.clearTimeout(bootUI.finishingTimer);
+  window.clearTimeout(bootUI.hideTimer);
+  bootUI.runId += 1;
+  const runId = bootUI.runId;
+  bootUI.phase = 'running';
+  bootUI.stageIdx = 0;
+  bootUI.allDone = false;
+  bootUI.stageStart = { 0: 0 };
+  bootUI.stageDur = {};
+  bootUI.elapsedMs = 0;
+  bootUI.lastTickAt = performance.now();
+  bootUI.lastSeq = 0;
+  bootUI.logCount = 0;
+  bootUI.liveRows = new Map();
+  bootUI.follow = true;
+  bootUI.pingCount = 0;
+  bootUI.thresholdS = 90;
+  bootUI.reminderCountSeen = 0;
+  bootUI.ackedCount = 0;
+  bootUI.promptOpen = false;
+  bootUI.userStopped = false;
+  bootUI.lastGuestAt = 0;
+  bootUI.lastStatusText = '';
+
+  bootDom.logInner.innerHTML = '';
+  bootDom.logCount.textContent = '0 行';
+  bootDom.logConsole.scrollTop = 0;
+  if (bootDom.restartBtn) bootDom.restartBtn.disabled = false;
+  bootDom.screen.hidden = false;
+  bootDom.screen.classList.remove('is-leaving', 'is-prompt', 'is-stopped');
+  bootDom.promptDock.hidden = true;
+  bootDom.extendedBar.hidden = true;
+  bootDom.stoppedBar.hidden = true;
+  bootDom.jumpLatest.hidden = true;
+  bootDom.followChip.dataset.on = '1';
+
+  bootRenderSteps();
+  bootUpdateHeader();
+  bootUpdateClock();
+  bootUpdateStatus();
+  return runId;
+}
+
+function bootAdvanceStage(stage, elapsedMs) {
+  const idx = BOOT_STAGE_INDEX[stage];
+  if (idx == null || idx <= bootUI.stageIdx) return;
+  const at = (elapsedMs != null && Number.isFinite(elapsedMs)) ? Math.max(0, elapsedMs) : bootUI.elapsedMs;
+  bootUI.stageDur[bootUI.stageIdx] = Math.max(0, at - (bootUI.stageStart[bootUI.stageIdx] || 0));
+  bootUI.stageIdx = idx;
+  bootUI.stageStart[idx] = at;
+  bootRenderSteps();
+  bootUpdateHeader();
+  bootUpdateStatus();
+}
+
+function bootShowPrompt(count) {
+  if (!['running', 'continued'].includes(bootUI.phase) || bootUI.promptOpen) return;
+  bootUI.phase = 'prompt';
+  bootUI.promptOpen = true;
+  bootDom.promptElapsed.textContent = bootFmtClock(bootUI.elapsedMs);
+  bootDom.promptTag.textContent = count > 0 ? '再次提醒 · 仍可继续等待' : `超出 ${bootUI.thresholdS}s 提醒阈值`;
+  bootDom.promptDock.hidden = false;
+  bootDom.extendedBar.hidden = true;
+  bootUpdateHeader();
+  bootUpdateClock();
+  bootUpdateStatus();
+  if (bootUI.follow) {
+    requestAnimationFrame(() => { if (bootUI.follow) bootScrollToLatest(); });
+  }
+}
+
+async function bootContinue() {
+  if (bootUI.phase !== 'prompt' || !bootUI.promptOpen) return;
+  if (bootDom.continueBtn) bootDom.continueBtn.disabled = true;
+  try {
+    await api.ContinueSandboxInit();
+    bootUI.ackedCount = bootUI.reminderCountSeen + 1;
+    bootUI.promptOpen = false;
+    bootUI.phase = 'continued';
+    bootDom.promptDock.hidden = true;
+    bootDom.extendedBar.hidden = false;
+    bootAddLog({
+      source: 'host', level: '',
+      text: `用户选择继续等待（已持续 ${bootFmtClock(bootUI.elapsedMs)}），保持当前初始化进程`,
+      ts: Date.now(),
+    });
+    bootUpdateHeader();
+    bootUpdateClock();
+    bootUpdateStatus();
+    if (bootUI.follow) requestAnimationFrame(() => { if (bootUI.follow) bootScrollToLatest(); });
+  } catch (err) {
+    toast(`继续等待失败：${(err && err.message) || err}`, 'error');
+  } finally {
+    if (bootDom.continueBtn) bootDom.continueBtn.disabled = false;
+  }
+}
+
+async function bootStopInit() {
+  if (!['running', 'prompt', 'continued'].includes(bootUI.phase)) return;
+  bootUI.phase = 'stopped';
+  bootUI.promptOpen = false;
+  bootUI.userStopped = true;
+  bootUI.allDone = false;
+  bootDom.promptDock.hidden = true;
+  bootDom.extendedBar.hidden = true;
+  bootUI.follow = true;
+  bootDom.followChip.dataset.on = '1';
+  bootDom.jumpLatest.hidden = true;
+  const t0 = Date.now();
+  bootAddLog({ source: 'host', level: 'warn', text: '用户选择停止初始化，正在终止当前启动流程…', ts: t0 });
+  bootAddLog({ source: 'vm', level: '', text: '向 QEMU 发送停止信号，回收本次初始化进度…', ts: t0 + 60 });
+  bootRenderSteps();
+  bootUpdateHeader();
+  bootUpdateClock();
+  bootUpdateStatus();
+  bootScrollToLatest();
+  bootDom.stoppedBar.hidden = false;
+  // 停止请求（daemon 取消 job + 停 VM）完成前不允许立刻重启，避免踩掉新一次初始化
+  if (bootDom.restartBtn) bootDom.restartBtn.disabled = true;
+  try {
+    await api.StopSandboxInit();
+  } catch (err) {
+    console.warn('StopSandboxInit failed', err);
+  } finally {
+    if (bootDom.restartBtn) bootDom.restartBtn.disabled = false;
+  }
+  bootAddLog({ source: 'vm', level: 'ok', text: '初始化已停止，虚拟机已回收', ts: Date.now() });
+  bootUpdateVmHealth();
+}
+
+function bootFinishSuccess(runId) {
+  if (runId !== bootUI.runId || bootUI.phase === 'stopped') return;
+  bootUI.stageDur[bootUI.stageIdx] = Math.max(0, bootUI.elapsedMs - (bootUI.stageStart[bootUI.stageIdx] || 0));
+  bootUI.stageIdx = 4;
+  bootUI.allDone = true;
+  bootUI.phase = 'ready';
+  bootUI.promptOpen = false;
+  bootDom.promptDock.hidden = true;
+  bootDom.extendedBar.hidden = true;
+  bootDom.stoppedBar.hidden = true;
+  bootRenderSteps();
+  bootUpdateHeader();
+  bootUpdateClock();
+  bootUpdateStatus();
+  bootUI.finishingTimer = window.setTimeout(() => {
+    if (runId !== bootUI.runId || bootUI.phase !== 'ready') return;
+    bootDom.screen.classList.add('is-leaving');
+    bootUI.hideTimer = window.setTimeout(() => {
+      if (runId === bootUI.runId && bootUI.phase === 'ready') {
+        bootDom.screen.hidden = true;
+        bootUI.phase = 'idle';
+      }
+    }, 430);
+  }, 750);
+}
+
+function bootFailUI(runId) {
+  if (runId !== bootUI.runId || bootUI.userStopped) return false;
+  window.clearTimeout(bootUI.finishingTimer);
+  window.clearTimeout(bootUI.hideTimer);
+  bootUI.phase = 'idle';
+  bootDom.screen.classList.remove('is-leaving', 'is-prompt', 'is-stopped');
+  bootDom.screen.hidden = true;
+  bootDom.promptDock.hidden = true;
+  bootDom.extendedBar.hidden = true;
+  bootDom.stoppedBar.hidden = true;
+  return true;
+}
+
+function hideBootScreen() {
+  window.clearTimeout(bootUI.finishingTimer);
+  window.clearTimeout(bootUI.hideTimer);
+  bootDom.screen.classList.remove('is-leaving', 'is-prompt', 'is-stopped');
+  bootDom.screen.hidden = true;
+  bootDom.promptDock.hidden = true;
+  bootDom.extendedBar.hidden = true;
+  bootDom.stoppedBar.hidden = true;
+  if (bootUI.phase !== 'stopped') bootUI.phase = 'idle';
+}
+
+function bootOnInitLog(line) {
+  if (!line || !['running', 'prompt', 'continued'].includes(bootUI.phase)) return;
+  if (line.key === 'ping-wait') {
+    const m = /第\s+(\d+)\s*次/.exec(line.text || '');
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n >= bootUI.pingCount) bootUI.pingCount = n;
+    } else {
+      bootUI.pingCount += 1;
+    }
+    bootUpdateHeader();
+  }
+  bootAddLog(line);
+}
+
+function bootOnInitState(msg) {
+  if (!msg || !['running', 'prompt', 'continued'].includes(bootUI.phase)) return;
+  if (Number.isFinite(msg.elapsed_ms) && msg.elapsed_ms > bootUI.elapsedMs) bootUI.elapsedMs = msg.elapsed_ms;
+  if (Number.isFinite(msg.threshold_s) && msg.threshold_s > 0) bootUI.thresholdS = msg.threshold_s;
+  bootUI.reminderCountSeen = Number.isFinite(msg.reminder_count) ? msg.reminder_count : 0;
+  if ((bootUI.phase === 'running' || bootUI.phase === 'continued') &&
+      msg.reminder_due && bootUI.reminderCountSeen === bootUI.ackedCount) {
+    bootShowPrompt(bootUI.reminderCountSeen);
+  }
+}
+
+function bootTick() {
+  if (bootUI.phase === 'running' || bootUI.phase === 'prompt' || bootUI.phase === 'continued') {
+    const now = performance.now();
+    const dt = bootUI.lastTickAt ? Math.min(1000, now - bootUI.lastTickAt) : 0;
+    bootUI.lastTickAt = now;
+    // 本地平滑推进；daemon 的 elapsed_ms 在 bootOnInitState 里只增不减地校准
+    bootUI.elapsedMs += Math.max(0, dt);
+    bootUpdateClock();
+    bootUpdateActiveStepDur();
+    bootUpdateStatus();
+    bootUpdateVmHealth();
+  } else if (bootUI.phase === 'stopped' || bootUI.phase === 'ready') {
+    bootUpdateVmHealth();
+  }
+}
+
+bootDom.logConsole.addEventListener('scroll', () => {
+  const gap = bootDom.logConsole.scrollHeight - bootDom.logConsole.scrollTop - bootDom.logConsole.clientHeight;
+  const near = gap < 28;
+  if (near !== bootUI.follow) {
+    bootUI.follow = near;
+    bootDom.followChip.dataset.on = near ? '1' : '0';
+    if (near) bootDom.jumpLatest.hidden = true;
+  }
+});
+bootDom.followChip.addEventListener('click', () => {
+  if (bootUI.follow) {
+    bootUI.follow = false;
+    bootDom.followChip.dataset.on = '0';
+  } else {
+    bootResumeFollow();
+  }
+});
+bootDom.jumpLatest.addEventListener('click', bootResumeFollow);
+bootDom.continueBtn?.addEventListener('click', bootContinue);
+bootDom.stopBtn?.addEventListener('click', bootStopInit);
+bootDom.stopLateBtn?.addEventListener('click', bootStopInit);
+bootDom.restartBtn?.addEventListener('click', () => {
+  if (bootUI.phase === 'stopped' && !bootDom.restartBtn.disabled) boot();
+});
+window.setInterval(bootTick, 250);
+
+window.runtime.EventsOn('pwnbox:boot', (p) => {
+  if (!p || !['running', 'prompt', 'continued'].includes(bootUI.phase)) return;
+  const stage = p.stage || 'daemon';
+  bootAdvanceStage(stage, p.elapsed != null ? Number(p.elapsed) * 1000 : undefined);
+});
+window.runtime.EventsOn('pwnbox:init-log', (line) => bootOnInitLog(line));
+window.runtime.EventsOn('pwnbox:init-state', (msg) => bootOnInitState(msg));
+
 // reconnect 重新连接沙箱：不重启应用、不重建容器，只把 VM/容器拉回可用状态并重建 PTY 会话。
 // 用途：容器重启后残留的 "container is not running"、休眠唤醒后断连、daemon 被外部重启。
 let reconnectBusy = false;
@@ -3283,13 +3804,15 @@ async function reconnect() {
   const generation = ++reconnectGeneration;
   reconnectBusy = true;
   hideBootError();
+  const runId = bootBeginUI();
   setStatus('重新连接中…', 'busy');
   try {
     // 幂等：已是就绪状态时直接返回，否则等容器真正可执行命令
     await api.StartSandbox();
-    if (generation !== reconnectGeneration) return;
+    if (generation !== reconnectGeneration || runId !== bootUI.runId) return;
+    bootFinishSuccess(runId);
     await api.CreateDirectory(WORKSPACE);
-    if (generation !== reconnectGeneration) return;
+    if (generation !== reconnectGeneration || runId !== bootUI.runId) return;
     await loadTree();
     if (!panes.some((p) => p.type === 'term' && !p.closing)) {
       await createTerminal('shell', WORKSPACE);
@@ -3298,7 +3821,7 @@ async function reconnect() {
       for (const p of panes.slice()) {
         if (p.type !== 'term' || p.closing) continue;
         const result = await queueTerminalAttach(p, p.cwd || WORKSPACE, { reason: 'manual' });
-        if (generation !== reconnectGeneration) return;
+        if (generation !== reconnectGeneration || runId !== bootUI.runId) return;
         if (!result.ok && !result.stale) {
           p.conn = 'down';
           const message = result.closedDuringAttach
@@ -3311,12 +3834,14 @@ async function reconnect() {
       }
       if (generation === reconnectGeneration) syncConnStatus();
     }
-    if (generation !== reconnectGeneration) return;
-    hideBootScreen();
+    if (generation !== reconnectGeneration || runId !== bootUI.runId) return;
     setStatus('已连接', 'ok', true);
+    bootUI.lastStatusText = '已连接';
     toast('已重新连接沙箱', 'ok');
   } catch (err) {
-    if (generation !== reconnectGeneration) return;
+    if (generation !== reconnectGeneration || runId !== bootUI.runId) return;
+    if (bootUI.userStopped) return;
+    bootFailUI(runId);
     setStatus('连接失败', 'error', true);
     showBootError(err);
   } finally {
@@ -3324,73 +3849,11 @@ async function reconnect() {
   }
 }
 
-/* ---------- 首次启动的阶段显示 ---------- */
-
-const BOOT_STAGES = {
-  daemon: {
-    label: '准备本地服务', short: '准备本地服务',
-    hint: '启动本地服务进程',
-  },
-  vm: {
-    label: '启动虚拟机', short: '启动虚拟机',
-    hint: '分配内存、引导 Linux 内核',
-  },
-  image: {
-    label: '解包工具链镜像（首次约 1 分钟）', short: '解包工具链镜像',
-    hint: '将镜像层写入虚拟机磁盘。仅在首次启动或更换镜像时执行，后续启动无需重复。',
-  },
-  start: {
-    label: '启动做题容器', short: '启动做题容器',
-    hint: '容器启动完成后即可使用终端',
-  },
-  ready: { label: '就绪', short: '就绪', hint: '' },
-};
-let bootStage = 'daemon';
-
-// 阶段文案同时写进状态栏、主屏和还没收起的向导卡片：
-// 向导一收起，前面只剩一个转圈的"连接中 15s"，看不出到底卡在哪。
-function paintBoot(secs) {
-  const stage = BOOT_STAGES[bootStage] || { label: bootStage, short: bootStage, hint: '' };
-  setStatus(`连接中 · ${stage.short} ${secs}s`, 'busy', true);
-
-  const screen = $('#bootScreen');
-  if (screen) {
-    screen.hidden = false;
-    const label = $('#bootStageLabel');
-    if (label) label.textContent = stage.label;
-    const hint = $('#bootStageHint');
-    if (hint) hint.textContent = stage.hint || '';
-    const sec = $('#bootStageSecs');
-    if (sec) sec.textContent = `已用 ${secs}s`;
-  }
-
-  const card = $('#setupWizard');
-  if (card && !card.hidden) {
-    const msg = $('#setupMsg');
-    if (msg) msg.textContent = `正在启动沙箱：${stage.label} · 已用 ${secs}s`;
-  }
-}
-
-function hideBootScreen() {
-  const screen = $('#bootScreen');
-  if (screen) screen.hidden = true;
-}
-
-window.runtime.EventsOn('pwnbox:boot', (p) => {
-  bootStage = p.stage || bootStage;
-  // ready 表示启动完成，并非新的阶段：收到即收起遮罩，
-  // 避免遮罩停留在「就绪」持续转圈（7277f8b 的回归）。
-  if (bootStage === 'ready') {
-    hideBootScreen();
-    return;
-  }
-  paintBoot(p.elapsed == null ? 0 : p.elapsed);
-});
-
 async function boot() {
   await hostPlatformReady;
   hideBootError();
   setStatus('连接中…', 'busy');
+  let runId = 0;
   try {
     // 先做环境自检：缺运行时/缺资产/缺镜像时进安装向导，而不是直接抛错
     const env = await api.EnvStatus();
@@ -3408,24 +3871,14 @@ async function boot() {
     const current = await api.CurrentImage();
     $('#envName').textContent = current;
     $('#stEnv').textContent = current;
-    // 首次启动需将镜像解包写入空白虚拟机磁盘，耗时可达数分钟；
-    // 状态栏持续显示已耗时，避免用户误判为卡死。
-    let secs = 0;
-    const tick = setInterval(() => {
-      secs += 1;
-      setStatus(`连接中… ${secs}s`, 'busy', true);
-      paintBoot(secs);
-    }, 1000);
-    paintBoot(0);
-    try {
-      await api.StartSandbox();
-    } finally {
-      clearInterval(tick);
-    }
+    // 首次启动需将镜像解包写入空白虚拟机磁盘，TCG 慢启动可能达数分钟：
+    // 启动面板实时滚动日志，超过提醒阈值只询问用户，不自动停止。
+    runId = bootBeginUI();
+    await api.StartSandbox();
+    if (runId !== bootUI.runId) return;
+    bootFinishSuccess(runId);
     setStatus('已连接', 'ok', true);
-    // 启动成功必须收起遮罩：它 inset:0 + z-index:30 盖住整个终端区，
-    // 漏掉这一步就是"后台已经连上、界面卡在就绪转圈"。
-    hideBootScreen();
+    bootUI.lastStatusText = '已连接';
     // 启动成功：向导收起来，后续失败走启动失败面板而不是再弹向导
     wizardSuppressed = true;
     $('#setupWizard').hidden = true;
@@ -3435,7 +3888,9 @@ async function boot() {
     if (!panes.length) await createTerminal('shell', WORKSPACE);
     refreshSettings();
   } catch (err) {
-    hideBootScreen();
+    if (runId && runId !== bootUI.runId) return;
+    if (runId && bootUI.userStopped) return;
+    if (runId) bootFailUI(runId); else hideBootScreen();
     setStatus('启动失败', 'error', true);
     $('#setupWizard').hidden = true;
     showBootError(err);

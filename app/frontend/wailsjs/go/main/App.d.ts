@@ -22,6 +22,8 @@ export function ComponentsError():Promise<string>;
 
 export function ComponentsStatus():Promise<Array<main.ComponentStatus>>;
 
+export function ContinueSandboxInit():Promise<void>;
+
 export function CreateDirectory(arg1:string):Promise<void>;
 
 export function CreateFile(arg1:string):Promise<void>;
@@ -119,6 +121,8 @@ export function SetReleaseOnClose(arg1:boolean):Promise<void>;
 export function StartRuntime():Promise<void>;
 
 export function StartSandbox():Promise<void>;
+
+export function StopSandboxInit():Promise<void>;
 
 export function StopVMProcesses(arg1:Array<string>,arg2:Array<number>,arg3:boolean):Promise<main.VMStopResult>;
 

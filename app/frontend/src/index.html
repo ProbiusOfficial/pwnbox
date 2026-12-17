@@ -138,11 +138,70 @@
           <div class="tabs" id="tabs" role="tablist"><button class="add" id="addTab" type="button" title="新增终端">+</button></div>
           <div class="stack" id="stack"><div class="drop-overlay" id="stackDrop"><span>放到当前目录</span></div></div>
           <div class="boot-screen" id="bootScreen" hidden>
-            <div class="boot-card">
-              <i class="boot-spin"></i>
-              <b id="bootStageLabel">准备本地服务</b>
-              <span id="bootStageHint"></span>
-              <em id="bootStageSecs">0s</em>
+            <div class="boot-panel">
+              <div class="boot-head">
+                <div class="bh-left">
+                  <i class="boot-ring" aria-hidden="true"></i>
+                  <div class="bh-text">
+                    <div class="bh-title">
+                      <b id="bootTitle">正在启动沙箱</b>
+                      <span class="bh-stage" id="bootStageChip">阶段 1 / 5 · 准备本地服务</span>
+                    </div>
+                    <p class="bh-desc" id="bootDesc">启动并检查本地运行时服务</p>
+                  </div>
+                </div>
+                <div class="bh-clock">
+                  <em id="bootClock">00:00</em>
+                  <small id="bootClockNote">已用时间</small>
+                </div>
+              </div>
+              <ol class="boot-steps" id="bootSteps" aria-label="初始化步骤"></ol>
+              <div class="boot-log-wrap">
+                <div class="boot-log-head">
+                  <span class="bl-title">实时初始化日志</span>
+                  <span class="bl-count" id="bootLogCount">0 行</span>
+                  <span class="vm-health" id="bootVmHealth" data-state="idle" title="QEMU 进程存活 + 最近一次虚拟机串口输出时间（kernel / init / guest-agent / containerd 任一行）"><i></i><span id="bootVmHealthText">VM 等待拉起</span></span>
+                  <span class="grow"></span>
+                  <button type="button" class="follow-chip" id="bootFollowChip" data-on="1" title="点击暂停或恢复自动滚动"><i></i>自动滚动</button>
+                </div>
+                <div class="boot-log-console" id="bootLogConsole" role="log" aria-live="polite" aria-label="初始化日志输出">
+                  <div id="bootLogInner"></div>
+                </div>
+                <button type="button" class="boot-jump-latest" id="bootJumpLatest" hidden>↓ 回到最新日志</button>
+              </div>
+              <div class="boot-prompt" id="bootPromptDock" role="alertdialog" aria-label="初始化超时确认" hidden>
+                <div class="boot-prompt-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10.3 4.1 2.7 17.1A2 2 0 0 0 4.4 20.1h15.2a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z"/>
+                    <path d="M12 9.2v4.4"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/>
+                  </svg>
+                </div>
+                <div class="boot-prompt-main">
+                  <div class="boot-prompt-title">
+                    <span>初始化已持续 <span class="elapsed-inline" id="bootPromptElapsed">01:30</span>，是否继续等待？</span>
+                    <span class="prompt-tag" id="bootPromptTag">超出 90s 提醒阈值</span>
+                  </div>
+                  <p class="boot-prompt-desc">当前机器未能启用 WHPX 硬件加速时将以 <code>TCG</code> 软件模拟运行，启动可能需要 3–5 分钟。<strong>进程不会被自动停止</strong>，日志仍在实时更新；继续等待不会重置已用时间。</p>
+                </div>
+                <div class="boot-prompt-actions">
+                  <button type="button" class="btn primary" id="bootContinue">继续等待</button>
+                  <button type="button" class="btn ghost danger-text" id="bootStop">停止初始化</button>
+                </div>
+              </div>
+              <div class="boot-extended" id="bootExtendedBar" hidden>
+                <span class="ext-dot" aria-hidden="true"></span>
+                <span><b>已选择继续等待</b> · 已通过提醒阈值，初始化仍在进行</span>
+                <span class="grow"></span>
+                <span class="ext-note">不会自动停止</span>
+                <button type="button" class="mini-link danger-text" id="bootStopLate">停止初始化</button>
+              </div>
+              <div class="boot-stopped" id="bootStoppedBar" hidden>
+                <div class="boot-stopped-main">
+                  <b>本次初始化已停止</b>
+                  <span>已终止本次启动流程并回收虚拟机，未写入不完整状态。</span>
+                </div>
+                <button type="button" class="btn sm" id="bootRestart">重新开始</button>
+              </div>
             </div>
           </div>
         </div>

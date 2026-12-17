@@ -17,13 +17,13 @@ import (
 	"syscall"
 	"time"
 
-	agentv1 "pwnbox/runtime/api/agent/v1"
 	"github.com/creack/pty/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	agentv1 "pwnbox/runtime/api/agent/v1"
 )
 
 const (
@@ -63,6 +63,10 @@ func agentListenPort() string {
 }
 
 func main() {
+	// --log-relay：把 stdin 逐行同时写入 tee 文件与串口（供 /init 实时转发 containerd 日志）
+	if runLogRelay(os.Args[1:]) {
+		return
+	}
 	log.SetPrefix("[guest-agent] ")
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 

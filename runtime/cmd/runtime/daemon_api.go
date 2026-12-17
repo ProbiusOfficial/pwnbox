@@ -179,6 +179,11 @@ type daemonServer struct {
 	// 创建时预绑定的主机端口监听器：防止 auto-allocated 端口在 create->start 之间被抢占
 	preboundMu  sync.Mutex
 	preboundLis map[string]net.Listener // key = containerID/hostPort
+
+	// 初始化任务 context：独立于 HTTP request ctx，客户端断开/超时不会终止启动；
+	// 仅 /v1/init/cancel 或 daemon 退出时取消。
+	initMu   sync.Mutex
+	initJobs map[string]*initJob
 }
 
 // defaultDaemonServer 由 newDaemonHTTPServer 赋值，供 standalone 的 VM 启动路径在 reconcile 时使用。
@@ -672,6 +677,7 @@ func runGameboxDaemon() error {
 	go ds.imageGCLoop(ctx)
 	go func() {
 		<-ctx.Done()
+		ds.cancelAllInitJobs()
 		stopAllDaemonVMs()
 		_ = ds.proxy.Close()
 		_ = ds.agentPool.close()
@@ -731,6 +737,10 @@ func newDaemonHTTPServer(store *container.StateStore, shutdown ...context.Cancel
 	mux.HandleFunc("/v1/proxies", ds.handleProxies)
 	mux.HandleFunc("/v1/vm/config", ds.handleVMConfig)
 	mux.HandleFunc("/v1/vm/ensure", ds.handleVMEnsure)
+	mux.HandleFunc("/v1/init/status", ds.handleInitStatus)
+	mux.HandleFunc("/v1/init/ack", ds.handleInitAck)
+	mux.HandleFunc("/v1/init/finish", ds.handleInitFinish)
+	mux.HandleFunc("/v1/init/cancel", ds.handleInitCancel)
 	mux.HandleFunc("/v1/vm/snapshot", ds.handleVMSnapshot)
 	// 虚拟机管理：列出运行中的 QEMU 并关闭残留进程（多次安装或异常退出后最常见的启动失败原因）
 	mux.HandleFunc("/v1/vm/processes", ds.handleVMProcesses)
@@ -1601,6 +1611,7 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 		return nil, err
 	}
 	imagePlatform := platformForArch(requestedArch)
+	vmLabel := initVMName(req.VM)
 	// 拉镜像与 VM 启动可能耗时数分钟，在 s.mu 之外执行；resolveVMState 内部走 per-VM 锁，
 	// 与 /v1/vm/ensure 共用，并发 create 同一架构只起一台 VM
 	if ref, err := image.ParseImageReference(req.Image); err == nil {
@@ -1608,9 +1619,12 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 		s.addImageInflight(keepRef)
 		defer s.removeImageInflight(keepRef)
 	}
+	initHub.add(vmLabel, "image", "image", "", "", fmt.Sprintf("检查工具链镜像：%s", req.Image))
 	if err := ensureImage(ctx, req.Image, req.RegistryAuth, imagePlatform); err != nil {
+		initHub.add(vmLabel, "image", "image", "warn", "", fmt.Sprintf("工具链镜像准备失败：%v", err))
 		return nil, err
 	}
+	initHub.add(vmLabel, "image", "image", "ok", "", fmt.Sprintf("工具链镜像就绪：%s", req.Image))
 	mgr, err := getImageManager()
 	if err != nil {
 		return nil, err
@@ -1709,8 +1723,10 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 	}
 	client, cfg, err := prepare()
 	if err != nil {
+		initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("准备创建容器失败：%v", err))
 		return nil, err
 	}
+	initHub.add(vmLabel, "container", "container", "", "", fmt.Sprintf("创建做题容器 %s（镜像 %s）", req.ID, req.Image))
 
 	// guest 内建网/拉镜像/建容器可能分钟级，慢 RPC 在 s.mu 外执行，避免阻塞 start/stop/remove。
 	// 同网络的并发 create 按网络名串行：IPAM 每次从磁盘重建，锁覆盖 IP 分配到容器状态落库，
@@ -1726,6 +1742,7 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 		// guest 里残留同名容器（host 状态丢失、上次删除中途失败）时，create 会报 already exists 且
 		// start/delete 都会因 host 无记录而失败。此时把 guest 残留删掉重试一次，避免永久卡死。
 		if !isAlreadyExistsErr(err) {
+			initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("创建容器失败：%v", err))
 			return nil, err
 		}
 		// guest 里已有同名容器（host 状态文件丢失、上次删除中断、VM 重启前的残留等）。
@@ -1771,10 +1788,12 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 			}
 			cancel()
 			if _, retryErr := client.CreateContainer(ctx, &agentv1.CreateContainerRequest{Config: cfg}); retryErr != nil {
+				initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("创建容器失败：%v", retryErr))
 				return nil, retryErr
 			}
 		}
 	}
+	initHub.add(vmLabel, "container", "container", "ok", "", fmt.Sprintf("做题容器已创建：%s", req.ID))
 	// guest 容器已创建，后续失败需补偿删除，避免 guest 内孤儿容器；脱离请求 ctx 保证补偿能送达
 	compensateOrphan := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1901,13 +1920,18 @@ func (s *daemonServer) startContainer(ctx context.Context, id string) (*containe
 	if err := validatePortPublishes(s.store, state.ID, state.Network, state.PortPublish); err != nil {
 		return nil, err
 	}
+	vmLabel := initVMName(state.VMName)
 	client, err := s.agentClientForState(ctx, state)
 	if err != nil {
+		initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("连接来宾 Agent 失败：%v", err))
 		return nil, err
 	}
+	initHub.add(vmLabel, "container", "container", "", "", fmt.Sprintf("启动做题容器 %s", state.ID))
 	if _, err := client.StartContainer(ctx, &agentv1.StartContainerRequest{ContainerId: state.ID}); err != nil {
+		initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("启动容器失败：%v", err))
 		return nil, err
 	}
+	initHub.add(vmLabel, "container", "container", "ok", "", fmt.Sprintf("做题容器已启动：%s", state.ID))
 	state.Status = "running"
 	newProxies, err := proxiesForState(state)
 	if err != nil {
@@ -2819,7 +2843,11 @@ func (s *daemonServer) handleVMEnsure(w http.ResponseWriter, r *http.Request) {
 		name = defaultVMNameForArch(arch)
 	}
 
-	if err := ensureVMRunning(r.Context(), name, arch); err != nil {
+	// 初始化使用独立 job ctx（不随客户端断开取消），软超时提醒由 /v1/init/status 暴露。
+	initHub.begin(name)
+	initHub.add(name, "vm", "host", "", "", fmt.Sprintf("确保沙箱：开始准备虚拟机 %s（架构 %s）", name, arch))
+	if err := ensureVMRunning(s.initJobContext(name), name, arch); err != nil {
+		initHub.finish(name, err.Error())
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

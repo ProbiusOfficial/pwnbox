@@ -124,8 +124,76 @@ fi
 /usr/local/bin/guest-agent --mount-disk 2>/dev/null || true
 
 echo "[init] Starting containerd..."
-containerd -c /etc/containerd/config.toml > /var/log/containerd.log 2>&1 &
-for i in $(seq 1 60); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.5; done
+mkdir -p /var/log
+# 把 containerd 输出经 guest-agent --log-relay 实时写入 /var/log/containerd.log 并加前缀输出到串口，
+# 这样 guest-agent 就绪前也能从 VM 串口看到 containerd 的启动进度。
+containerd -c /etc/containerd/config.toml 2>&1 | /usr/local/bin/guest-agent --log-relay --prefix containerd --tee /var/log/containerd.log &
+
+find_containerd_pid() {
+	for p in /proc/[0-9]*; do
+		[ -r "$p/comm" ] || continue
+		if [ "$(cat "$p/comm" 2>/dev/null)" = "containerd" ]; then
+			echo "${p#/proc/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+fmt_kb() {
+	tenths=$(( ($1 * 10 + 1023) / 1024 ))
+	echo "$((tenths / 10)).$((tenths % 10)) KB"
+}
+
+# TCG 软件模拟下 containerd 启动可能超过 30s：最长等待 300s（每 0.5s 一次），
+# 每 10s 输出带存活证据的心跳（containerd PID 存活 + 日志文件大小）。
+wait_start=$(date +%s)
+last_report=$wait_start
+socket_ready=0
+for i in $(seq 1 600); do
+	[ -S /run/containerd/containerd.sock ] && { socket_ready=1; break; }
+	now=$(date +%s)
+	waited=$((now - wait_start))
+	if [ $((now - last_report)) -ge 10 ]; then
+		last_report=$now
+		cpid=$(find_containerd_pid || true)
+		if [ -f /var/log/containerd.log ]; then
+			log_bytes=$(wc -c < /var/log/containerd.log 2>/dev/null | tr -d ' ')
+		else
+			log_bytes=0
+		fi
+		log_bytes=${log_bytes:-0}
+		log_size=$(fmt_kb "$log_bytes")
+		if [ -n "$cpid" ]; then
+			cstate="alive"
+			[ -d "/proc/$cpid" ] || cstate="exited"
+		elif [ "$waited" -ge 20 ]; then
+			cstate="not found (exited?)"
+		else
+			cstate="starting"
+		fi
+		echo "[init] waiting for containerd.sock ... ${waited}s · containerd pid=${cpid:-?} ${cstate} · /var/log/containerd.log ${log_size}"
+		if [ "$cstate" = "exited" ] || [ "$cstate" = "not found (exited?)" ]; then
+			echo "[init] containerd exited before socket was ready"
+			break
+		fi
+	fi
+	sleep 0.5
+done
+if [ "$socket_ready" = "1" ]; then
+	now=$(date +%s)
+	waited=$((now - wait_start))
+	if [ -f /var/log/containerd.log ]; then
+		log_bytes=$(wc -c < /var/log/containerd.log 2>/dev/null | tr -d ' ')
+	else
+		log_bytes=0
+	fi
+	log_bytes=${log_bytes:-0}
+	log_size=$(fmt_kb "$log_bytes")
+	echo "[init] containerd socket ready（等待 ${waited}s · /var/log/containerd.log ${log_size}）"
+else
+	echo "[init] containerd socket wait ended without socket"
+fi
 
 AGENT_TOKEN=""
 HOST_REGISTRY_PORT=""

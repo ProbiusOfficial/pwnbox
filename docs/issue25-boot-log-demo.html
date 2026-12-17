@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>pwnbox · Issue #25 启动日志与超时提醒 Demo</title>
+<style>
+:root{
+  --canvas:#f4f1e9; --surface:#fcfaf5; --surface-2:#ece8dd; --surface-3:#e2ddcf;
+  --ink:#211f19; --muted:#716c5f; --faint:#8a8477; --line:#dcd7c9; --line-strong:#c8c2b1;
+  --primary:#d44a2a; --primary-foreground:#fff8f3; --primary-soft:#f5e0d7;
+  --success:#2f7a57; --danger:#b53828; --danger-soft:#f7e5e1; --violet:#6d5bd0;
+  --warn:#c8842e; --warn-soft:#f7ead6;
+  --term-bg:#14110d; --term-ink:#e6ddcd; --term-dim:#8d8373;
+  --font-sans:'Segoe UI','Microsoft YaHei',system-ui,sans-serif;
+  --font-mono:'Cascadia Mono',Consolas,monospace;
+  --font-serif:Georgia,'Times New Roman',serif;
+  --log-bg:#14110d; --log-ink:#e6ddcd; --log-dim:#8d8373; --log-ts:#6f685d;
+  --frame-shadow:0 26px 70px -34px rgba(45,32,14,.55), 0 1px 0 rgba(255,255,255,.65) inset;
+  --sb-thumb:#3a352d;
+}
+:root.dark{
+  --canvas:#12110f; --surface:#191815; --surface-2:#22201b; --surface-3:#2a2722;
+  --ink:#f1ece0; --muted:#a29b8b; --faint:#7d776b; --line:#32302a; --line-strong:#464238;
+  --primary:#ef6a45; --primary-foreground:#1c110d; --primary-soft:#3a211a;
+  --success:#74c79c; --danger:#f07a6a; --danger-soft:#3a1d1a; --violet:#a99bff;
+  --warn:#e6ac5c; --warn-soft:#35281a;
+  --term-bg:#0e0d0b; --term-ink:#e6ddcd; --term-dim:#8d8373;
+  --log-bg:#0d0c0a; --log-ink:#e6ddcd; --log-dim:#8d8373; --log-ts:#6d665b;
+  --frame-shadow:0 30px 80px -36px rgba(0,0,0,.8), 0 1px 0 rgba(255,255,255,.04) inset;
+  --sb-thumb:#453f35;
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{min-height:100%}
+body{
+  margin:0; padding:0; color:var(--ink);
+  background:
+    radial-gradient(1100px 520px at 84% -12%, color-mix(in srgb, var(--primary) 9%, transparent), transparent 62%),
+    radial-gradient(900px 460px at -8% 110%, color-mix(in srgb, var(--violet) 7%, transparent), transparent 60%),
+    var(--canvas);
+  font:12.5px/1.55 var(--font-sans);
+  transition:background-color .25s, color .25s;
+  -webkit-font-smoothing:antialiased;
+}
+button{font:inherit; color:inherit; cursor:pointer}
+button:focus-visible{outline:2px solid var(--primary); outline-offset:2px}
+:root.dark .theme-sun{display:none}
+.theme-moon{display:none}
+:root.dark .theme-moon{display:block}
+
+.stage{max-width:1240px; margin:0 auto; padding:20px 24px 18px; display:flex; flex-direction:column; gap:12px; min-height:100vh;}
+
+/* ---- 演示控制条（不属于产品 UI） ---- */
+.demo-bar{display:flex; align-items:center; gap:12px 14px; flex-wrap:wrap}
+.demo-id{display:flex; align-items:center; gap:9px; flex-wrap:wrap; min-width:0}
+.demo-badge{font:9.5px var(--font-mono); letter-spacing:.08em; color:var(--primary); border:1px solid color-mix(in srgb, var(--primary) 40%, var(--line)); background:var(--primary-soft); padding:2px 7px; border-radius:999px; white-space:nowrap}
+.demo-id b{font:16.5px var(--font-serif); font-weight:600; letter-spacing:.01em}
+.demo-sub{font-size:11px; color:var(--muted)}
+.demo-controls{margin-left:auto; display:flex; align-items:center; gap:7px; flex-wrap:wrap}
+.seg{display:inline-flex; padding:2px; border:1px solid var(--line); border-radius:8px; background:var(--surface)}
+.seg button{border:0; background:transparent; color:var(--muted); font:10.5px var(--font-mono); padding:4px 9px; border-radius:6px; transition:.15s}
+.seg button.active{background:var(--ink); color:var(--surface)}
+.seg button:hover:not(.active){color:var(--ink)}
+.dc-btn{height:27px; padding:0 10px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--muted); font-size:11px; display:inline-flex; align-items:center; gap:5px; transition:.15s}
+.dc-btn:hover{color:var(--ink); border-color:var(--line-strong)}
+.dc-btn.accent{color:var(--primary); border-color:color-mix(in srgb, var(--primary) 42%, var(--line)); background:color-mix(in srgb, var(--primary) 7%, var(--surface)); font-weight:600}
+.dc-btn.accent:hover{background:color-mix(in srgb, var(--primary) 13%, var(--surface))}
+.dc-btn:disabled{opacity:.42; cursor:not-allowed}
+.dc-btn.icon{width:28px; padding:0; justify-content:center}
+.dc-btn svg{width:13px; height:13px}
+
+/* ---- 应用窗口外框（模仿现有 pwnbox 桌面 UI） ---- */
+.app-frame{
+  position:relative; flex:none; display:flex; flex-direction:column;
+  height:clamp(560px, calc(100vh - 152px), 724px);
+  background:var(--surface); border:1px solid var(--line-strong); border-radius:13px;
+  overflow:hidden; box-shadow:var(--frame-shadow);
+  transition:background-color .25s, border-color .25s;
+}
+.topbar{flex:none; height:52px; display:flex; align-items:center; gap:10px; padding:0 14px 0 18px; border-bottom:1px solid var(--line); background:var(--canvas); transition:background-color .25s}
+.brand{display:flex; align-items:center; gap:8px; font:19px var(--font-serif)}
+.brand svg{width:21px; height:21px; color:var(--ink)}
+.nav{display:flex; align-items:stretch; height:100%; margin-left:16px}
+.nav span{display:flex; align-items:center; padding:0 13px; font-size:12px; color:var(--muted); position:relative}
+.nav span.active{color:var(--ink); font-weight:600}
+.nav span.active::after{content:''; position:absolute; left:12px; right:12px; bottom:0; height:2px; background:var(--primary)}
+.top-actions{margin-left:auto; display:flex; align-items:center; gap:8px}
+.top-actions .ghost-btn{height:28px; padding:0 10px; display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:8px; background:transparent; color:var(--muted); font-size:11px}
+.icon-btn{width:28px; height:28px; display:grid; place-items:center; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--muted)}
+.icon-btn svg{width:14px; height:14px}
+.status{display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); font:10.5px var(--font-mono); white-space:nowrap; transition:.2s; font-variant-numeric:tabular-nums}
+.status i{width:6px; height:6px; border-radius:50%; background:currentColor; display:inline-block; flex:none}
+.status[data-kind="ok"]{color:var(--success); border-color:color-mix(in srgb, var(--success) 55%, var(--line)); background:color-mix(in srgb, var(--success) 7%, transparent)}
+.status[data-kind="busy"]{color:var(--primary); border-color:color-mix(in srgb, var(--primary) 42%, var(--line)); background:color-mix(in srgb, var(--primary) 6%, transparent)}
+.status[data-kind="busy"] i{animation:pulse 1.1s infinite}
+.status[data-kind="warn"]{color:var(--warn); border-color:color-mix(in srgb, var(--warn) 52%, var(--line)); background:color-mix(in srgb, var(--warn) 10%, transparent)}
+.status[data-kind="warn"] i{animation:pulse 1.1s infinite}
+.status[data-kind="error"]{color:var(--danger); border-color:color-mix(in srgb, var(--danger) 45%, var(--line)); background:color-mix(in srgb, var(--danger) 6%, transparent)}
+
+.workspace{flex:1; min-height:0; display:flex; flex-direction:column; padding:12px 14px 6px}
+.ws-toolbar{flex:none; height:38px; display:flex; align-items:center; gap:8px; padding:0 11px; border:1px solid var(--line); border-radius:9px 9px 0 0; background:var(--surface); font-size:11px; color:var(--muted); overflow:hidden; white-space:nowrap}
+.fake-btn{height:24px; padding:0 9px; display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--muted); font-size:10.5px}
+.fake-btn.primary{background:var(--primary); color:var(--primary-foreground); border-color:transparent}
+.fake-btn.danger{color:var(--danger); background:var(--danger-soft); border-color:transparent}
+.ws-toolbar .sep{width:1px; height:14px; background:var(--line); flex:none}
+.ws-toolbar .kv{display:inline-flex; align-items:center; gap:5px}
+.ws-toolbar b{color:var(--ink); font-weight:500; font-family:var(--font-mono); font-size:10.5px}
+.ws-toolbar .grow{flex:1}
+.ws-body{flex:1; min-height:0; display:flex; border:1px solid var(--line); border-top:0; border-radius:0 0 9px 9px; overflow:hidden; background:var(--surface)}
+.file-sidebar{flex:none; width:186px; display:flex; flex-direction:column; background:var(--surface); border-right:1px solid var(--line)}
+.sidebar-head{flex:none; height:34px; display:flex; align-items:center; gap:7px; padding:0 11px; border-bottom:1px solid var(--line); color:var(--muted); font:9.5px var(--font-mono); letter-spacing:.08em}
+.sidebar-head .dots{margin-left:auto; color:var(--faint); letter-spacing:.12em}
+.tree{flex:1; padding:6px 0; overflow:hidden}
+.tree-row{display:flex; align-items:center; gap:7px; height:26px; padding:0 11px; font:10.5px var(--font-mono); color:var(--muted)}
+.tree-row .ic{width:13px; text-align:center; color:var(--faint); font-size:10px}
+.tree-row .ic.dir{color:var(--primary)}
+.tree-row.sub{padding-left:24px}
+.tree-row.dim{opacity:.5}
+.sb-foot{flex:none; height:26px; display:flex; align-items:center; gap:6px; padding:0 11px; border-top:1px solid var(--line); color:var(--faint); font:9px var(--font-mono)}
+.sb-foot i{width:5px; height:5px; border-radius:50%; background:var(--success)}
+
+.ws-main{flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; background:var(--term-bg)}
+.tabs{flex:none; height:34px; display:flex; align-items:stretch; gap:2px; padding:0 8px; background:var(--surface-2); border-bottom:1px solid var(--line); transition:background-color .25s}
+.tabs .tab{position:relative; display:flex; align-items:center; gap:7px; padding:0 12px; color:var(--ink); font:10px var(--font-mono); font-weight:600; background:var(--surface); transition:background-color .25s}
+.tabs .tab::after{content:''; position:absolute; left:10px; right:10px; bottom:0; height:2px; background:var(--primary)}
+.tabs .tab i{width:5px; height:5px; border-radius:50%; background:var(--success)}
+.tabs .tab span{color:var(--faint); margin-left:3px}
+.tabs .add{display:flex; align-items:center; justify-content:center; width:28px; color:var(--muted); font-size:15px}
+.stack{position:relative; flex:1; min-height:0; overflow:hidden; background:var(--term-bg)}
+
+.term-underlay{position:absolute; inset:0; padding:16px 18px; overflow:hidden; background:var(--term-bg); color:var(--term-ink); font:11.5px/1.9 var(--font-mono)}
+.term-underlay .tl{white-space:pre-wrap}
+.term-underlay .dim{color:var(--term-dim)}
+.term-underlay .ok{color:#8ed5a5}
+.term-underlay .cursor{display:inline-block; width:6.5px; height:13px; background:var(--term-ink); vertical-align:-2px; animation:blink 1.1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+
+/* ---- 新版启动遮罩：日志 + 步骤 + 超时确认 ---- */
+.boot-overlay{
+  position:absolute; inset:0; z-index:30; display:flex; padding:13px 16px 12px;
+  background:
+    radial-gradient(700px 300px at 50% -8%, color-mix(in srgb, var(--primary) 5%, transparent), transparent 65%),
+    var(--surface);
+  opacity:1; transition:opacity .38s ease, transform .38s ease, background-color .25s;
+  overflow:hidden;
+}
+.boot-overlay.is-leaving{opacity:0; transform:translateY(-5px); pointer-events:none}
+.boot-panel{width:100%; height:100%; max-width:880px; margin:0 auto; display:flex; flex-direction:column; gap:10px; min-height:0}
+
+.boot-head{flex:none; display:flex; align-items:flex-start; gap:12px}
+.bh-left{display:flex; gap:11px; min-width:0; flex:1}
+.boot-ring{flex:none; width:20px; height:20px; margin-top:2px; border-radius:50%; border:2px solid var(--line-strong); border-top-color:var(--primary); animation:bootspin .85s linear infinite}
+@keyframes bootspin{to{transform:rotate(360deg)}}
+.boot-overlay.is-prompt .boot-ring{border-top-color:var(--warn)}
+.boot-overlay.is-stopped .boot-ring{animation:none; border-color:var(--line-strong); border-top-color:var(--danger); opacity:.8}
+.bh-text{min-width:0}
+.bh-title{display:flex; align-items:center; gap:9px; flex-wrap:wrap}
+.bh-title b{font:19px/1.25 var(--font-serif); font-weight:600; color:var(--ink); letter-spacing:.01em}
+.bh-stage{font:9.5px var(--font-mono); color:var(--primary); background:var(--primary-soft); border:1px solid color-mix(in srgb, var(--primary) 24%, transparent); padding:2px 8px; border-radius:999px; white-space:nowrap; transition:.2s}
+.boot-overlay.is-prompt .bh-stage{color:var(--warn); background:var(--warn-soft); border-color:color-mix(in srgb, var(--warn) 32%, transparent)}
+.boot-overlay.is-stopped .bh-stage{color:var(--danger); background:var(--danger-soft); border-color:color-mix(in srgb, var(--danger) 30%, transparent)}
+.bh-desc{margin:4px 0 0; font-size:11px; line-height:1.6; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.bh-clock{flex:none; text-align:right; padding-left:12px; min-width:86px}
+.bh-clock em{display:block; font:normal 22px/1.15 var(--font-mono); color:var(--ink); letter-spacing:.01em; font-variant-numeric:tabular-nums; transition:color .2s}
+.bh-clock em.warn{color:var(--warn)}
+.bh-clock em.stopped{color:var(--danger)}
+.bh-clock small{display:block; margin-top:2px; font:9px var(--font-mono); color:var(--faint); letter-spacing:.08em}
+
+.boot-steps{flex:none; display:flex; list-style:none; margin:0; padding:9px 0 1px; border-top:1px solid var(--line)}
+.step{position:relative; flex:1; min-width:0; display:flex; flex-direction:column; align-items:center; gap:4px; text-align:center}
+.step::before{content:''; position:absolute; top:8px; right:50%; width:100%; height:1.5px; background:var(--line)}
+.step:first-child::before{display:none}
+.step[data-state="done"]::before, .step[data-state="active"]::before{background:color-mix(in srgb, var(--success) 48%, var(--line))}
+.step-node{position:relative; z-index:1; width:17px; height:17px; border-radius:50%; display:grid; place-items:center; background:var(--surface); border:1.5px solid var(--line-strong); color:var(--faint); font:9px var(--font-mono); transition:.2s}
+.step[data-state="done"] .step-node{background:var(--success); border-color:var(--success); color:var(--surface)}
+.step[data-state="done"] .step-node::after{content:'✓'; font-size:9.5px; font-weight:700; line-height:1}
+.step[data-state="active"] .step-node{border-color:var(--primary); background:var(--primary-soft); box-shadow:0 0 0 4px color-mix(in srgb, var(--primary) 13%, transparent)}
+.step[data-state="active"] .step-node::after{content:''; width:6px; height:6px; border-radius:50%; background:var(--primary); animation:pulse 1.15s infinite}
+.step[data-state="stopped"] .step-node{border-color:var(--danger); background:var(--danger); color:var(--surface)}
+.step[data-state="stopped"] .step-node::after{content:'×'; font-size:11px; line-height:1; font-weight:600}
+.step-label{font-size:11px; color:var(--faint); white-space:nowrap}
+.step[data-state="done"] .step-label{color:var(--muted)}
+.step[data-state="active"] .step-label{color:var(--ink); font-weight:600}
+.step[data-state="stopped"] .step-label{color:var(--danger); font-weight:600}
+.step-dur{font:9px var(--font-mono); color:var(--faint); height:12px; letter-spacing:.02em; font-variant-numeric:tabular-nums}
+.step[data-state="active"] .step-dur{color:var(--primary)}
+.step[data-state="stopped"] .step-dur{color:var(--danger)}
+
+.log-wrap{position:relative; flex:1; min-height:0; display:flex; flex-direction:column; border:1px solid rgba(20,17,13,.9); border-radius:11px; overflow:hidden; background:var(--log-bg); box-shadow:0 14px 30px -24px rgba(0,0,0,.65)}
+:root.dark .log-wrap{border-color:var(--line)}
+.log-head{flex:none; height:31px; display:flex; align-items:center; gap:8px; padding:0 11px; background:#1b1814; border-bottom:1px solid rgba(230,221,205,.08); color:var(--log-dim); font:9.5px var(--font-mono); letter-spacing:.05em}
+.log-head .log-title{color:var(--log-ink); opacity:.86; letter-spacing:.06em}
+.log-head .log-count{color:var(--log-dim); opacity:.75; font-variant-numeric:tabular-nums}
+.vm-health{display:inline-flex; align-items:center; gap:5px; height:18px; padding:0 7px; border-radius:999px; border:1px solid rgba(184,207,140,.22); background:rgba(184,207,140,.07); color:#b8cf8c; font:9px var(--font-mono); letter-spacing:.02em; white-space:nowrap; font-variant-numeric:tabular-nums}
+.vm-health i{width:4px; height:4px; border-radius:50%; background:#8fbf6a; box-shadow:0 0 0 2px rgba(143,191,106,.18); flex:none}
+.vm-health[data-state="quiet"]{color:#f2b35f; border-color:rgba(242,179,95,.26); background:rgba(242,179,95,.07)}
+.vm-health[data-state="quiet"] i{background:#f2b35f; box-shadow:0 0 0 2px rgba(242,179,95,.16)}
+.vm-health[data-state="idle"], .vm-health[data-state="down"]{color:var(--log-dim); border-color:rgba(230,221,205,.12); background:transparent}
+.vm-health[data-state="idle"] i, .vm-health[data-state="down"] i{background:var(--log-dim); box-shadow:none}
+.log-head .grow{flex:1}
+.follow-chip{display:inline-flex; align-items:center; gap:6px; height:20px; padding:0 8px; border:1px solid rgba(230,221,205,.13); border-radius:999px; background:transparent; color:#a8d8b8; font:9px var(--font-mono); letter-spacing:.03em; transition:.15s}
+.follow-chip i{width:5px; height:5px; border-radius:50%; background:#7fcf9b; box-shadow:0 0 0 3px rgba(127,207,155,.16); flex:none}
+.follow-chip[data-on="0"]{color:var(--log-dim)}
+.follow-chip[data-on="0"] i{background:var(--log-dim); box-shadow:none}
+.follow-chip:hover{border-color:rgba(230,221,205,.3); color:var(--log-ink)}
+.log-console{flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:6px 0 9px; scrollbar-width:thin; scrollbar-color:var(--sb-thumb) transparent}
+.log-console::-webkit-scrollbar{width:8px; height:8px}
+.log-console::-webkit-scrollbar-track{background:transparent}
+.log-console::-webkit-scrollbar-thumb{background:var(--sb-thumb); border-radius:999px; border:2px solid var(--log-bg)}
+.log-line{display:grid; grid-template-columns:82px 64px minmax(0,1fr); gap:8px; align-items:baseline; padding:2px 11px; font:10.5px/1.68 var(--font-mono); animation:logIn .16s ease-out both}
+@keyframes logIn{from{opacity:0; transform:translateY(2px)} to{opacity:1; transform:none}}
+.log-line .ts{color:var(--log-ts); font-variant-numeric:tabular-nums; white-space:nowrap}
+.log-line .src{font-size:9.5px; letter-spacing:.02em; color:var(--src-color, var(--log-dim)); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.log-line .msg{color:var(--log-ink); white-space:pre-wrap; overflow-wrap:anywhere}
+.log-line[data-src="host"]{--src-color:#d6cebe}
+.log-line[data-src="daemon"]{--src-color:#9cc4e4}
+.log-line[data-src="vm"]{--src-color:#e4b47c}
+.log-line[data-src="kernel"]{--src-color:#b8cf8c}
+.log-line[data-src="init"]{--src-color:#9fc9a8}
+.log-line[data-src="agent"]{--src-color:#e0c68e}
+.log-line[data-src="containerd"]{--src-color:#7fd3c3}
+.log-line[data-src="image"]{--src-color:#c8a8f7}
+.log-line[data-src="container"]{--src-color:#8fb8ea}
+.log-line[data-src="warn"]{--src-color:#f2b35f}
+.log-line[data-src="done"]{--src-color:#8ed5a5}
+.log-line.level-warn{background:rgba(224,160,74,.10); box-shadow:inset 2px 0 0 #e0a04a}
+.log-line.level-warn .msg{color:#f3d6a8}
+.log-line.level-ok .msg{color:#bfe6cb}
+.log-line.level-timeout{background:color-mix(in srgb, var(--primary) 26%, transparent); box-shadow:inset 2px 0 0 var(--primary)}
+.log-line.level-timeout .msg{color:#ffd8c8}
+.log-line.is-live .msg::after{content:' ●'; color:var(--src-color, #b8cf8c); font-size:7px; vertical-align:1px; animation:pulse 1.2s infinite}
+.jump-latest{position:absolute; right:14px; bottom:10px; height:23px; padding:0 10px; border:1px solid rgba(230,221,205,.18); border-radius:999px; background:#26221c; color:#efe7d8; font:9.5px var(--font-mono); display:inline-flex; align-items:center; gap:5px; box-shadow:0 8px 20px -10px rgba(0,0,0,.85); z-index:3}
+.jump-latest:hover{background:#332d24}
+
+/* ---- 超时确认条（内嵌于启动面板底部，不遮挡日志） ---- */
+.prompt-dock{position:relative; flex:none; display:flex; align-items:flex-start; gap:11px; padding:11px 12px 11px 15px; border:1px solid color-mix(in srgb, var(--warn) 50%, var(--line)); border-radius:11px; background:linear-gradient(180deg, color-mix(in srgb, var(--warn) 13%, var(--surface)), color-mix(in srgb, var(--warn) 5%, var(--surface))); box-shadow:0 12px 30px -22px rgba(120,70,10,.5); overflow:hidden; animation:dockIn .26s cubic-bezier(.2,.8,.2,1) both}
+.prompt-dock::before{content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--warn)}
+@keyframes dockIn{from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:none}}
+.prompt-icon{flex:none; width:30px; height:30px; border-radius:8px; display:grid; place-items:center; background:color-mix(in srgb, var(--warn) 18%, var(--surface)); color:color-mix(in srgb, var(--warn) 80%, var(--ink)); margin-top:1px}
+.prompt-icon svg{width:17px; height:17px}
+.prompt-main{flex:1; min-width:0}
+.prompt-title{display:flex; align-items:center; gap:8px; flex-wrap:wrap; font:600 14px/1.4 var(--font-serif); color:var(--ink)}
+.prompt-title .elapsed-inline{font:normal 500 12.5px var(--font-mono); color:color-mix(in srgb, var(--warn) 72%, var(--ink)); font-variant-numeric:tabular-nums}
+.prompt-tag{font:9px var(--font-mono); font-weight:500; letter-spacing:.03em; color:color-mix(in srgb, var(--warn) 78%, var(--ink)); border:1px solid color-mix(in srgb, var(--warn) 40%, transparent); background:color-mix(in srgb, var(--warn) 10%, transparent); padding:1px 6px; border-radius:999px; white-space:nowrap}
+.prompt-desc{margin:4px 0 0; font-size:11px; line-height:1.68; color:var(--muted)}
+.prompt-desc code{font:10px var(--font-mono); padding:1px 4px; border-radius:4px; background:var(--surface-2); color:var(--ink)}
+.prompt-desc strong{color:var(--ink); font-weight:600}
+.prompt-actions{flex:none; display:flex; align-items:center; gap:7px; align-self:center; padding-left:4px}
+
+.btn{display:inline-flex; align-items:center; justify-content:center; gap:6px; height:30px; padding:0 12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink); font:11.5px/1 var(--font-sans); white-space:nowrap; transition:.15s}
+.btn:hover{background:var(--surface-2); border-color:var(--line-strong)}
+.btn.primary{background:var(--primary); color:var(--primary-foreground); border-color:transparent; font-weight:600}
+.btn.primary:hover{background:color-mix(in srgb, var(--primary) 88%, #000)}
+.btn.ghost{background:transparent}
+.btn.ghost.danger-text{color:var(--danger); border-color:color-mix(in srgb, var(--danger) 34%, var(--line))}
+.btn.ghost.danger-text:hover{background:var(--danger-soft); border-color:color-mix(in srgb, var(--danger) 48%, var(--line))}
+.btn.sm{height:25px; padding:0 10px; font-size:10.5px}
+
+.extended-bar{flex:none; display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 11px; border:1px solid color-mix(in srgb, var(--success) 32%, var(--line)); border-radius:10px; background:color-mix(in srgb, var(--success) 6%, var(--surface)); font-size:10.5px; color:var(--muted); animation:dockIn .2s ease-out both}
+.extended-bar .ext-dot{width:6px; height:6px; border-radius:50%; background:var(--success); box-shadow:0 0 0 3px color-mix(in srgb, var(--success) 16%, transparent); flex:none}
+.extended-bar b{color:var(--success); font-weight:600}
+.extended-bar .grow{flex:1}
+.extended-bar .ext-note{font:9.5px var(--font-mono); color:var(--faint); letter-spacing:.02em}
+.mini-link{border:0; background:transparent; color:var(--muted); font-size:10.5px; padding:2px 6px; border-radius:5px; transition:.15s}
+.mini-link:hover{color:var(--ink); background:var(--surface-2)}
+.mini-link.danger-text{color:var(--danger)}
+.mini-link.danger-text:hover{background:var(--danger-soft)}
+
+.stopped-bar{flex:none; display:flex; align-items:center; gap:12px; padding:10px 12px; border:1px solid color-mix(in srgb, var(--danger) 36%, var(--line)); border-radius:10px; background:color-mix(in srgb, var(--danger) 6%, var(--surface)); animation:dockIn .22s ease-out both}
+.stopped-main{flex:1; min-width:0; display:flex; flex-direction:column; gap:2px}
+.stopped-main b{font:600 13px var(--font-serif); color:var(--ink)}
+.stopped-main span{font-size:10.5px; color:var(--muted)}
+
+.statusbar{flex:none; height:25px; display:flex; align-items:center; gap:12px; padding:0 14px; color:var(--faint); font:9.5px var(--font-mono)}
+.statusbar .item{display:inline-flex; align-items:center; gap:5px; white-space:nowrap}
+.statusbar .item i{width:5px; height:5px; border-radius:50%; background:var(--success); flex:none}
+.statusbar .grow{flex:1}
+
+.demo-note{margin:0; display:flex; align-items:flex-start; gap:8px; font-size:10.5px; line-height:1.7; color:var(--muted)}
+.demo-note .note-mark{flex:none; width:5px; height:5px; border-radius:50%; background:var(--primary); margin-top:6px}
+.demo-note b{color:var(--ink); font-weight:600}
+.demo-note code{font:9.5px var(--font-mono); padding:1px 4px; border-radius:4px; background:var(--surface-2); color:var(--ink)}
+.demo-note .risk{color:var(--danger); text-decoration:line-through; text-decoration-color:color-mix(in srgb, var(--danger) 65%, transparent)}
+.demo-note .new{color:var(--success); font-weight:600}
+
+@keyframes pulse{50%{opacity:.32}}
+
+@media (max-width:960px){
+  .file-sidebar{width:152px}
+  .demo-sub{display:none}
+  .prompt-actions{flex-direction:column; align-items:stretch}
+}
+@media (max-width:760px){
+  .stage{padding:12px}
+  .file-sidebar{display:none}
+  .ws-toolbar .opt{display:none}
+  .nav span{padding:0 8px}
+  .step-label{font-size:10px}
+  .prompt-dock{flex-direction:column}
+  .prompt-actions{flex-direction:row; width:100%; padding-left:41px}
+  .log-line{grid-template-columns:74px 58px minmax(0,1fr); gap:6px; padding:2px 8px}
+}
+@media (prefers-reduced-motion:reduce){
+  *{animation-duration:.01ms !important; transition-duration:.01ms !important}
+}
+</style>
+</head>
+<body>
+<div class="stage">
+  <header class="demo-bar">
+    <div class="demo-id">
+      <span class="demo-badge">ISSUE #25</span>
+      <b>启动日志 &amp; 超时提醒</b>
+      <span class="demo-sub" id="demoSub">场景：WHPX 不可用 · 仅 TCG 软件模拟</span>
+    </div>
+    <div class="demo-controls">
+      <div class="seg" id="scenarioSeg" role="group" aria-label="演示场景">
+        <button type="button" data-scenario="tcg" class="active">慢速 TCG</button>
+        <button type="button" data-scenario="normal">正常启动</button>
+      </div>
+      <div class="seg" id="speedSeg" role="group" aria-label="演示速度">
+        <button type="button" data-speed="1">1×</button>
+        <button type="button" data-speed="4" class="active">4×</button>
+      </div>
+      <button type="button" class="dc-btn accent" id="skipToTimeout" title="直接跳到 90s 超时提醒状态">跳到超时提醒</button>
+      <button type="button" class="dc-btn" id="replayBtn">重播</button>
+      <button type="button" class="dc-btn icon" id="themeBtn" aria-label="切换明暗主题" title="切换明暗主题">
+        <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.2 14.2A8.2 8.2 0 0 1 9.8 3.8a8.2 8.2 0 1 0 10.4 10.4Z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="app-frame" aria-label="pwnbox 界面演示">
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="19" height="19" rx="5" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M9.2 16.8V7.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M9.2 7.4h3.9a2.85 2.85 0 0 1 0 5.7H9.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="15.7" y="15.3" width="3" height="3" rx=".6" fill="var(--primary)"/>
+        </svg>
+        <span>pwnbox</span>
+      </div>
+      <nav class="nav" aria-hidden="true">
+        <span class="active">沙箱</span><span>镜像</span><span>设置</span><span>关于</span>
+      </nav>
+      <div class="top-actions">
+        <span class="status" id="statusPill" data-kind="busy"><i></i><span id="statusText">连接中 · 启动虚拟机 0s</span></span>
+        <span class="ghost-btn" aria-hidden="true">AI 接管</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <div class="ws-toolbar" aria-hidden="true">
+        <span class="fake-btn primary">+ 终端</span>
+        <span class="fake-btn opt">gdb</span>
+        <span class="fake-btn opt">▤ 分屏</span>
+        <span class="fake-btn opt">▥ 分屏</span>
+        <span class="sep"></span>
+        <span class="kv">环境 <b>pwnbox/pwn:ubuntu24</b></span>
+        <span class="sep opt"></span>
+        <span class="kv opt">目录 <b>/root/workspace</b></span>
+        <span class="grow"></span>
+        <span class="fake-btn opt">重置</span>
+        <span class="fake-btn danger opt">销毁</span>
+      </div>
+      <div class="ws-body">
+        <aside class="file-sidebar" aria-hidden="true">
+          <div class="sidebar-head"><span>FILES</span><span class="dots">◧ ⬆ +</span></div>
+          <div class="tree">
+            <div class="tree-row"><span class="ic dir">▸</span><span>workspace</span></div>
+            <div class="tree-row sub"><span class="ic">•</span><span>pwn2</span></div>
+            <div class="tree-row sub"><span class="ic">•</span><span>exp.py</span></div>
+            <div class="tree-row sub"><span class="ic">•</span><span>libc.so.6</span></div>
+            <div class="tree-row sub dim"><span class="ic">•</span><span>flag.txt</span></div>
+          </div>
+          <div class="sb-foot"><i></i><span>5 项</span></div>
+        </aside>
+        <div class="ws-main">
+          <div class="tabs" aria-hidden="true">
+            <div class="tab"><i></i><span style="color:inherit;margin:0">1 · shell</span><span>×</span></div>
+            <div class="add">+</div>
+          </div>
+          <div class="stack">
+            <div class="term-underlay" aria-hidden="true">
+              <div class="tl dim">pwnbox · Ubuntu 24.04 (linux/amd64) · 容器 pwnbox-shell</div>
+              <div class="tl dim">Last login: Thu Dec 17 14:04:12 from 10.0.2.2</div>
+              <div class="tl"> </div>
+              <div class="tl">root@pwnbox:~# cd /root/workspace</div>
+              <div class="tl">root@pwnbox:~/workspace# ls</div>
+              <div class="tl">exp.py  libc.so.6  pwn2</div>
+              <div class="tl">root@pwnbox:~/workspace# <span class="cursor"></span></div>
+              <div class="tl"> </div>
+              <div class="tl ok">沙箱已就绪，可以开始做题了。</div>
+            </div>
+
+            <section class="boot-overlay" id="bootOverlay" aria-label="沙箱初始化">
+              <div class="boot-panel">
+                <div class="boot-head">
+                  <div class="bh-left">
+                    <i class="boot-ring" aria-hidden="true"></i>
+                    <div class="bh-text">
+                      <div class="bh-title">
+                        <b id="bootTitle">正在启动沙箱</b>
+                        <span class="bh-stage" id="bhStage">阶段 1 / 5 · 准备本地服务</span>
+                      </div>
+                      <p class="bh-desc" id="bhDesc">启动并检查本地运行时服务</p>
+                    </div>
+                  </div>
+                  <div class="bh-clock">
+                    <em id="bootClock">00:00</em>
+                    <small id="bootClockNote">已用时间</small>
+                  </div>
+                </div>
+
+                <ol class="boot-steps" id="bootSteps" aria-label="初始化步骤"></ol>
+
+                <div class="log-wrap">
+                  <div class="log-head">
+                    <span class="log-title">实时初始化日志</span>
+                    <span class="log-count" id="logCount">0 行</span>
+                    <span class="vm-health" id="vmHealth" data-state="idle" title="QEMU 进程存活 + 最近一次虚拟机串口输出时间；点击上方「跳到超时提醒」可查看长时间等待时的状态"><i></i><span id="vmHealthText">VM 等待拉起</span></span>
+                    <span class="grow"></span>
+                    <button type="button" class="follow-chip" id="followChip" data-on="1" title="点击暂停或恢复自动滚动"><i></i>自动滚动</button>
+                  </div>
+                  <div class="log-console" id="logConsole" role="log" aria-live="polite" aria-label="初始化日志输出">
+                    <div class="log-inner" id="logInner"></div>
+                  </div>
+                  <button type="button" class="jump-latest" id="jumpLatest" hidden>↓ 回到最新日志</button>
+                </div>
+
+                <div class="prompt-dock" id="promptDock" role="alertdialog" aria-label="初始化超时确认" hidden>
+                  <div class="prompt-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M10.3 4.1 2.7 17.1A2 2 0 0 0 4.4 20.1h15.2a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z"/>
+                      <path d="M12 9.2v4.4"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/>
+                    </svg>
+                  </div>
+                  <div class="prompt-main">
+                    <div class="prompt-title">
+                      <span>初始化已持续 <span class="elapsed-inline" id="promptElapsed">01:30</span>，是否继续等待？</span>
+                      <span class="prompt-tag">超出 90s 提醒阈值</span>
+                    </div>
+                    <p class="prompt-desc">当前机器未能启用 WHPX 硬件加速，正以 <code>TCG</code> 软件模拟运行，启动可能需要 3–5 分钟。<strong>进程不会被自动停止</strong>，日志仍在实时更新；继续等待不会重置已用时间。</p>
+                  </div>
+                  <div class="prompt-actions">
+                    <button type="button" class="btn primary" id="btnContinue">继续等待</button>
+                    <button type="button" class="btn ghost danger-text" id="btnStop">停止初始化</button>
+                  </div>
+                </div>
+
+                <div class="extended-bar" id="extendedBar" hidden>
+                  <span class="ext-dot" aria-hidden="true"></span>
+                  <span><b>已选择继续等待</b> · 已通过 90s 提醒阈值，初始化仍在进行</span>
+                  <span class="grow"></span>
+                  <span class="ext-note">不会自动停止</span>
+                  <button type="button" class="mini-link danger-text" id="btnStopLate">停止初始化</button>
+                </div>
+
+                <div class="stopped-bar" id="stoppedBar" hidden>
+                  <div class="stopped-main">
+                    <b>本次初始化已停止</b>
+                    <span>已终止本次启动流程并回收虚拟机，未写入不完整状态。</span>
+                  </div>
+                  <button type="button" class="btn sm" id="btnRestart">重新开始</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar" aria-hidden="true">
+        <span class="item"><i></i><span>本地沙箱</span></span>
+        <span class="item" id="sbAccel">TCG 软件模拟</span>
+        <span class="grow"></span>
+        <span class="item">pwnbox · runtime 1.0.6</span>
+      </div>
+    </div>
+  </div>
+
+  <p class="demo-note">
+    <span class="note-mark" aria-hidden="true"></span>
+    <span><b>旧行为：</b><span class="risk">90s 等待来宾 Agent 超时 → 直接终止 VM，前端只有阶段文案</span>　→　<b>新行为：</b><span class="new">全过程滚动输出宿主事件 + 虚拟机内部日志（kernel / init / guest-agent / containerd）；宿主 Ping 重试合并为一条原地更新的实时行；日志头显示「VM 存活 · 串口 Ns 前有输出」活性条；超过 90s 仅提示「继续等待 / 停止初始化」，不再自动停止</span>。演示日志按真实输出来源示意；URL 加 <code>#prompt</code> / <code>#normal</code> / <code>#stopped</code> 直达状态。</span>
+  </p>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (s, root = document) => root.querySelector(s);
+  const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+
+  const THRESHOLD = 90;
+  const BASE_TIME = new Date(2026, 11, 17, 14, 2, 1, 0).getTime();
+
+  const STEP_DEFS = [
+    { key: 'daemon', label: '本地服务', short: '准备本地服务', desc: '启动并检查本地运行时服务' },
+    { key: 'vm', label: '虚拟机', short: '启动虚拟机', desc: '检查硬件加速 · 拉起 QEMU · 等待来宾 Agent' },
+    { key: 'image', label: '工具链镜像', short: '导入工具链镜像', desc: '向虚拟机磁盘写入工具链镜像层' },
+    { key: 'container', label: '做题容器', short: '启动做题容器', desc: '创建并启动做题容器 pwnbox-shell' },
+    { key: 'ready', label: '就绪', short: '就绪', desc: '沙箱已就绪' },
+  ];
+
+  const el = {
+    demoSub: $('#demoSub'),
+    statusPill: $('#statusPill'),
+    statusText: $('#statusText'),
+    accel: $('#sbAccel'),
+    overlay: $('#bootOverlay'),
+    bootTitle: $('#bootTitle'),
+    bhStage: $('#bhStage'),
+    bhDesc: $('#bhDesc'),
+    clock: $('#bootClock'),
+    clockNote: $('#bootClockNote'),
+    steps: $('#bootSteps'),
+    logConsole: $('#logConsole'),
+    logInner: $('#logInner'),
+    logCount: $('#logCount'),
+    followChip: $('#followChip'),
+    jumpLatest: $('#jumpLatest'),
+    promptDock: $('#promptDock'),
+    promptElapsed: $('#promptElapsed'),
+    vmHealth: $('#vmHealth'),
+    vmHealthText: $('#vmHealthText'),
+    extendedBar: $('#extendedBar'),
+    stoppedBar: $('#stoppedBar'),
+    skipBtn: $('#skipToTimeout'),
+    replayBtn: $('#replayBtn'),
+    themeBtn: $('#themeBtn'),
+    scenarioSeg: $('#scenarioSeg'),
+    speedSeg: $('#speedSeg'),
+    btnContinue: $('#btnContinue'),
+    btnStop: $('#btnStop'),
+    btnStopLate: $('#btnStopLate'),
+    btnRestart: $('#btnRestart'),
+  };
+
+  const state = {
+    scenario: 'tcg',
+    phase: 'idle',          // running | prompt | continued | ready | stopped
+    speed: 4,
+    simTime: 0,
+    finalElapsed: 0,
+    stageIdx: 0,
+    stepStart: { 0: 0 },
+    stepDur: {},
+    allDone: false,
+    pending: [],
+    pingCount: 0,
+    nextRetryAt: Infinity,
+    continueAt: 0,
+    follow: true,
+    lineCount: 0,
+    lastFrame: 0,
+    liveRows: new Map(),
+    lastGuestAt: null,
+  };
+
+  function pad(n, len = 2) { return String(n).padStart(len, '0'); }
+
+  function fmtClock(sec) {
+    sec = Math.max(0, sec);
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${pad(m)}:${pad(s)}`;
+  }
+
+  function fmtTimestamp(t) {
+    const d = new Date(BASE_TIME + Math.round(t * 1000));
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+  }
+
+  function fmtDur(d) {
+    if (d == null) return '';
+    return d < 10 ? `${d.toFixed(1)}s` : `${Math.round(d)}s`;
+  }
+
+  // guest-agent 使用 Go log 的日期时间前缀，按模拟时刻还原
+  function guestStamp(t) {
+    const d = new Date(BASE_TIME + Math.round(t * 1000));
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  // containerd logrus 文本格式的时间戳（示意）
+  function isoStamp(t) {
+    const d = new Date(BASE_TIME + Math.round(t * 1000));
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}+08:00`;
+  }
+
+  const GUEST_SOURCES = new Set(['kernel', 'init', 'agent', 'containerd']);
+  const ctrLine = (level, msg) => (t) => `[containerd] time="${isoStamp(t)}" level=${level} ${msg}`;
+
+  const retryText = (t, n) => `等待来宾 Agent 响应（127.0.0.1:51234 → guest:9090）… 第 ${n} 次 Ping 失败，重试中（已等待 ${t.toFixed(1)}s）`;
+
+  /* ---------- 演示脚本：慢速 TCG（WHPX 不可用） ---------- */
+  function tcgPreEvents() {
+    return [
+      { at: 0.00, stage: 'daemon', src: 'host', text: '启动本地服务：runtime daemon（数据目录 ~/.helloctf/pwnbox）' },
+      { at: 0.14, src: 'daemon', text: 'daemon start --foreground · 日志写入 run/pwnbox-daemon.log' },
+      { at: 0.42, src: 'daemon', level: 'ok', text: '本地服务就绪 127.0.0.1:47820（0.4s）' },
+      { at: 0.50, stage: 'vm', src: 'host', text: '确保沙箱：镜像 pwnbox/pwn:ubuntu24 · 目标架构 linux/amd64' },
+      { at: 0.58, src: 'vm', text: '检查虚拟化加速：WHPX 不可用（Windows Hypervisor Platform 未启用）' },
+      { at: 0.64, src: 'vm', level: 'warn', text: '硬件加速不可用 → 回退 TCG 软件模拟（速度较慢，首次启动可能需数分钟）' },
+      { at: 0.74, src: 'vm', text: 'VM 配置：4 vCPU · 4096 MB 内存 · 8G 磁盘 · agent 端口 51234' },
+      { at: 0.88, src: 'vm', text: '磁盘模板 base-ubuntu24.qcow2 就绪，创建写时复制覆盖层' },
+      { at: 1.10, src: 'vm', text: '拉起 QEMU（PID 18234）：-accel tcg,thread=multi -cpu max -m 4096 -smp 4 …（串口日志 → vms/default-amd64.log）' },
+
+      /* ---- 以下为虚拟机内部串口日志：kernel ---- */
+      { at: 1.42, src: 'kernel', text: '[    0.000000] Linux version 6.12.0-pwnbox (gcc 13.3.0) #1 SMP PREEMPT_DYNAMIC' },
+      { at: 1.58, src: 'kernel', text: '[    0.000000] Command line: console=ttyS0 net.ifnames=0 gamebox.host_registry_port=47821' },
+      { at: 1.94, src: 'kernel', text: '[    0.184226] virtio_blk virtio1: [vda] 16777216 512-byte logical blocks (8.59 GB/8.00 GiB)' },
+      { at: 2.16, src: 'kernel', text: '[    0.317905] Run /init as init process' },
+      { at: 2.54, src: 'host', text: '串口日志接入 vms/default-amd64.log · 每秒最多 8 行，已省略 21 行重复引导输出' },
+
+      /* ---- 虚拟机内部串口日志：init 脚本与实时透出的 containerd 日志 ---- */
+      { at: 2.72, src: 'init', text: '[init] Starting containerd...' },
+      { at: 4.10, src: 'containerd', text: ctrLine('info', 'msg="starting containerd"') },
+      // host 侧 Ping 重试合并为一行原地更新的实时行（liveKey），不再每次刷一行
+      { at: 4.60, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 7.30, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.content.v1.content type=content') },
+      { at: 9.80, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 11.60, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.snapshotter.v1.overlayfs type=snapshotter') },
+      // /init 心跳行带 containerd 进程存活与日志写入情况，证明虚机在干活
+      { at: 12.75, src: 'init', text: '[init] waiting for containerd.sock ... 10s · containerd pid=217 存活 · /var/log/containerd.log 1.4 KB（2s 前写入）' },
+      { at: 14.60, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 16.90, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.runtime.v2 type=runtime') },
+      { at: 18.40, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 21.80, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.snapshotter.v1.native type=snapshotter') },
+      { at: 22.75, src: 'init', text: '[init] waiting for containerd.sock ... 20s · containerd pid=217 存活 · /var/log/containerd.log 2.7 KB（1s 前写入）' },
+      { at: 23.20, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 28.40, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.grpc.v1.cri type=grpc') },
+      { at: 28.60, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 32.75, src: 'init', text: '[init] waiting for containerd.sock ... 30s · containerd pid=217 存活 · /var/log/containerd.log 3.9 KB（1s 前写入）' },
+      { at: 33.10, src: 'containerd', text: ctrLine('info', 'msg="Start cri plugin with config"') },
+      { at: 35.50, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 37.40, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.grpc.v1.images type=grpc') },
+      { at: 42.75, src: 'init', text: '[init] waiting for containerd.sock ... 40s · containerd pid=217 存活 · /var/log/containerd.log 5.4 KB（2s 前写入）' },
+      { at: 44.20, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 46.30, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.grpc.v1.containers type=grpc') },
+      { at: 52.75, src: 'init', text: '[init] waiting for containerd.sock ... 50s · containerd pid=217 存活 · /var/log/containerd.log 6.8 KB（1s 前写入）' },
+      { at: 54.40, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 56.10, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.grpc.v1.snapshots type=grpc') },
+      { at: 62.75, src: 'init', text: '[init] waiting for containerd.sock ... 60s · containerd pid=217 存活 · /var/log/containerd.log 7.6 KB（2s 前写入）' },
+      { at: 66.40, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 67.80, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.grpc.v1.tasks type=grpc') },
+      { at: 72.75, src: 'init', text: '[init] waiting for containerd.sock ... 70s · containerd pid=217 存活 · /var/log/containerd.log 8.9 KB（1s 前写入）' },
+      { at: 74.40, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 77.20, src: 'containerd', text: ctrLine('info', 'msg="loading plugin" id=io.containerd.grpc.v1.events type=grpc') },
+
+      /* ---- 虚拟机内部串口日志：containerd 就绪 → guest-agent 启动 ---- */
+      { at: 80.90, src: 'containerd', text: ctrLine('info', 'msg="containerd successfully booted in 78.412s"') },
+      { at: 81.20, src: 'init', text: '[init] containerd socket ready（等待 78.5s，TCG 软件模拟）' },
+      { at: 81.45, src: 'init', text: '[init] Starting guest-agent...' },
+      { at: 81.52, src: 'init', text: '[init] VM ready.' },
+      { at: 84.10, src: 'agent', text: (t) => `${guestStamp(t)} [guest-agent] containerd detected at /run/containerd/containerd.sock` },
+      { at: 84.60, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { at: 88.30, src: 'agent', text: (t) => `${guestStamp(t)} [guest-agent] Guest Agent v0.1.0 listening on 0.0.0.0:9090` },
+      { at: 88.90, src: 'host', text: '提示：TCG 模式首次启动通常需要 2–5 分钟，初始化仍在推进，不会自动终止' },
+      { at: 90.00, src: 'warn', level: 'timeout', triggerTimeout: true, text: '[提醒] 初始化已持续 90 秒，仍在等待来宾 Agent 响应；不会自动停止，等待用户选择' },
+    ];
+  }
+
+  function tcgContinuation() {
+    return [
+      { dt: 0.00, src: 'host', text: (t) => `用户选择继续等待（已持续 ${fmtClock(t)}），保持当前初始化进程` },
+      { dt: 1.10, src: 'vm', retry: true, liveKey: 'ping-wait', text: retryText },
+      { dt: 3.30, src: 'vm', level: 'ok', text: (t) => `来宾 Agent Ping 成功（127.0.0.1:51234 → guest:9090，累计等待 ${t.toFixed(1)}s）` },
+      { dt: 3.50, stage: 'image', src: 'host', text: '确保工具链镜像：pwnbox/pwn:ubuntu24' },
+      { dt: 3.72, src: 'image', text: '本地镜像索引命中 pwnbox/pwn:ubuntu24:8.2.0-r2（无需联网拉取）' },
+      { dt: 4.10, src: 'image', text: '首启：向虚拟机磁盘写入镜像层（约 545 MB）…' },
+      { dt: 4.90, src: 'image', text: '镜像层写入 42%（228 MB / 545 MB）' },
+      { dt: 5.50, src: 'image', text: '镜像层写入 86%（469 MB / 545 MB）' },
+      { dt: 5.85, src: 'image', level: 'ok', text: '镜像导入完成' },
+      { dt: 6.05, stage: 'container', src: 'container', text: '创建做题容器 pwnbox-shell（id: pwnbox-shell）' },
+      { dt: 6.40, src: 'agent', text: (t) => `${guestStamp(t)} [guest-agent] RPC CreateContainer id=pwnbox-shell image=pwnbox/pwn:ubuntu24` },
+      { dt: 6.70, src: 'agent', level: 'ok', text: (t) => `${guestStamp(t)} [guest-agent] CreateContainer OK id=pwnbox-shell` },
+      { dt: 6.90, src: 'container', text: "启动容器 pwnbox-shell：/bin/sh -c 'sleep infinity'" },
+      { dt: 7.30, src: 'agent', level: 'ok', text: (t) => `${guestStamp(t)} [guest-agent] StartContainer OK id=pwnbox-shell` },
+      { dt: 7.55, src: 'host', text: '探活：在容器内执行 /bin/true → exit 0' },
+      { dt: 7.80, finish: true, src: 'done', level: 'ok', text: (t) => `沙箱就绪 · 总耗时 ${t.toFixed(1)}s（TCG 软件模拟）` },
+    ];
+  }
+
+  /* ---------- 演示脚本：正常启动（WHPX 可用） ---------- */
+  function normalEvents() {
+    return [
+      { at: 0.00, stage: 'daemon', src: 'host', text: '启动本地服务：runtime daemon（数据目录 ~/.helloctf/pwnbox）' },
+      { at: 0.14, src: 'daemon', text: 'daemon start --foreground · 日志写入 run/pwnbox-daemon.log' },
+      { at: 0.42, src: 'daemon', level: 'ok', text: '本地服务就绪 127.0.0.1:47820（0.4s）' },
+      { at: 0.50, stage: 'vm', src: 'host', text: '确保沙箱：镜像 pwnbox/pwn:ubuntu24 · 目标架构 linux/amd64' },
+      { at: 0.58, src: 'vm', level: 'ok', text: '检查虚拟化加速：WHPX 可用（Windows Hypervisor Platform）' },
+      { at: 0.64, src: 'vm', text: 'VM 配置：4 vCPU · 4096 MB 内存 · 8G 磁盘 · agent 端口 51234' },
+      { at: 0.78, src: 'vm', text: '拉起 QEMU（PID 18102）：-accel whpx -cpu host -m 4096 -smp 4 …（串口日志 → vms/default-amd64.log）' },
+
+      /* ---- 虚拟机内部串口日志：kernel ---- */
+      { at: 0.90, src: 'kernel', text: '[    0.000000] Linux version 6.12.0-pwnbox (gcc 13.3.0) #1 SMP PREEMPT_DYNAMIC' },
+      { at: 1.02, src: 'kernel', text: '[    0.000000] Command line: console=ttyS0 net.ifnames=0 gamebox.host_registry_port=47821' },
+      { at: 1.20, src: 'kernel', text: '[    0.146318] virtio_blk virtio1: [vda] 16777216 512-byte logical blocks (8.59 GB/8.00 GiB)' },
+      { at: 1.36, src: 'kernel', text: '[    0.289402] Run /init as init process' },
+
+      /* ---- 虚拟机内部串口日志：init 脚本 / guest-agent / containerd ---- */
+      { at: 1.52, src: 'init', text: '[init] Starting containerd...' },
+      { at: 1.78, src: 'init', text: '[init] containerd socket ready（0.3s）' },
+      { at: 1.84, src: 'init', text: '[init] Starting guest-agent...' },
+      { at: 1.86, src: 'init', text: '[init] VM ready.' },
+      { at: 2.00, src: 'containerd', text: ctrLine('info', 'msg="containerd successfully booted in 0.281s"') },
+      { at: 2.04, src: 'agent', text: (t) => `${guestStamp(t)} [guest-agent] containerd detected at /run/containerd/containerd.sock` },
+      { at: 2.08, src: 'agent', text: (t) => `${guestStamp(t)} [guest-agent] Guest Agent v0.1.0 listening on 0.0.0.0:9090` },
+      { at: 2.30, src: 'vm', level: 'ok', text: '来宾 Agent Ping 成功（127.0.0.1:51234 → guest:9090，1.7s）' },
+      { at: 2.46, stage: 'image', src: 'host', text: '确保工具链镜像：pwnbox/pwn:ubuntu24' },
+      { at: 2.62, src: 'image', text: '本地镜像索引命中 pwnbox/pwn:ubuntu24:8.2.0-r2（无需联网拉取）' },
+      { at: 2.90, src: 'image', text: '首启：向虚拟机磁盘写入镜像层（约 545 MB）…' },
+      { at: 3.50, src: 'image', text: '镜像层写入 56%（305 MB / 545 MB）' },
+      { at: 4.00, src: 'image', level: 'ok', text: '镜像导入完成' },
+      { at: 4.20, stage: 'container', src: 'container', text: '创建做题容器 pwnbox-shell（id: pwnbox-shell）' },
+      { at: 4.55, src: 'agent', text: (t) => `${guestStamp(t)} [guest-agent] RPC CreateContainer id=pwnbox-shell image=pwnbox/pwn:ubuntu24` },
+      { at: 4.85, src: 'agent', level: 'ok', text: (t) => `${guestStamp(t)} [guest-agent] CreateContainer OK id=pwnbox-shell` },
+      { at: 5.05, src: 'container', text: "启动容器 pwnbox-shell：/bin/sh -c 'sleep infinity'" },
+      { at: 5.40, src: 'agent', level: 'ok', text: (t) => `${guestStamp(t)} [guest-agent] StartContainer OK id=pwnbox-shell` },
+      { at: 5.62, src: 'host', text: '探活：在容器内执行 /bin/true → exit 0' },
+      { at: 5.85, finish: true, src: 'done', level: 'ok', text: (t) => `沙箱就绪 · 总耗时 ${t.toFixed(1)}s（WHPX 硬件加速）` },
+    ];
+  }
+
+  /* ---------- 渲染 ---------- */
+  function renderSteps() {
+    const stopped = state.phase === 'stopped';
+    const doneAll = state.phase === 'ready' || state.allDone;
+    el.steps.innerHTML = STEP_DEFS.map((def, i) => {
+      let st = 'pending';
+      if (doneAll || i < state.stageIdx) st = 'done';
+      else if (i === state.stageIdx) st = stopped ? 'stopped' : 'active';
+      let dur = '';
+      if (st === 'done') dur = i === 4 ? '' : fmtDur(state.stepDur[i]);
+      else if (st === 'active') dur = fmtDur(Math.max(0, state.simTime - (state.stepStart[i] ?? 0)));
+      else if (st === 'stopped') dur = '已停止';
+      const cur = st === 'active' || st === 'stopped' ? ' aria-current="step"' : '';
+      return `<li class="step" data-state="${st}" data-step="${def.key}"${cur}>` +
+        `<span class="step-node" aria-hidden="true"></span>` +
+        `<span class="step-label">${def.label}</span>` +
+        `<span class="step-dur">${dur}</span></li>`;
+    }).join('');
+  }
+
+  function updateActiveStepDur() {
+    const node = el.steps.querySelector('.step[data-state="active"] .step-dur');
+    if (node) node.textContent = fmtDur(Math.max(0, state.simTime - (state.stepStart[state.stageIdx] ?? 0)));
+  }
+
+  function noteGuestLog(src, t) {
+    if (!GUEST_SOURCES.has(src)) return;
+    const at = t ?? state.simTime;
+    state.lastGuestAt = state.lastGuestAt == null ? at : Math.max(state.lastGuestAt, at);
+  }
+
+  function addLog(src, level, text, t, key) {
+    const stamp = fmtTimestamp(t ?? state.simTime);
+    noteGuestLog(src, t);
+    let line = key ? state.liveRows.get(key) : null;
+    if (line && line.isConnected) {
+      // 同 key 的重复等待行原地更新，不再刷屏（例如 Ping 重试）
+      line.className = 'log-line is-live' + (level ? ` level-${level}` : '');
+      line.dataset.src = src;
+      line.querySelector('.ts').textContent = stamp;
+      line.querySelector('.src').textContent = src;
+      line.querySelector('.msg').textContent = text;
+      if (state.follow) el.logConsole.scrollTop = el.logConsole.scrollHeight;
+      return;
+    }
+    line = document.createElement('div');
+    line.className = 'log-line' + (level ? ` level-${level}` : '') + (key ? ' is-live' : '');
+    line.dataset.src = src;
+    const ts = document.createElement('span');
+    ts.className = 'ts';
+    ts.textContent = stamp;
+    const sc = document.createElement('span');
+    sc.className = 'src';
+    sc.textContent = src;
+    const msg = document.createElement('span');
+    msg.className = 'msg';
+    msg.textContent = text;
+    line.append(ts, sc, msg);
+    el.logInner.appendChild(line);
+    if (key) state.liveRows.set(key, line);
+    state.lineCount += 1;
+    while (el.logInner.children.length > 420) el.logInner.firstElementChild.remove();
+    el.logCount.textContent = `${state.lineCount} 行`;
+    if (state.follow) {
+      el.logConsole.scrollTop = el.logConsole.scrollHeight;
+    } else if (el.logConsole.scrollHeight - el.logConsole.scrollTop - el.logConsole.clientHeight > 36) {
+      el.jumpLatest.hidden = false;
+    }
+  }
+
+  function resumeFollow() {
+    state.follow = true;
+    el.followChip.dataset.on = '1';
+    el.jumpLatest.hidden = true;
+    el.logConsole.scrollTop = el.logConsole.scrollHeight;
+  }
+
+  function currentDesc() {
+    if (state.phase === 'ready') return '沙箱已就绪，终端会话已连接';
+    if (state.phase === 'stopped') return '已终止本次启动流程，可随时重新开始';
+    const def = STEP_DEFS[Math.min(state.stageIdx, 4)];
+    if (state.stageIdx === 1) {
+      const n = state.pingCount;
+      if (state.phase === 'prompt') return `等待来宾 Agent 响应 · 已超过 90s 提醒阈值（第 ${n} 次重试），等待你的选择`;
+      if (state.phase === 'continued') return `等待来宾 Agent 响应 · 已选择继续等待（第 ${n} 次重试），初始化保持运行`;
+      if (n > 0) return `${state.scenario === 'tcg' ? 'WHPX 不可用 → TCG 软件模拟' : 'WHPX 硬件加速可用'} · 等待来宾 Agent 响应（第 ${n} 次重试）`;
+      return state.scenario === 'tcg'
+        ? 'WHPX 不可用 → 使用 TCG 软件模拟 · 拉起来宾虚拟机'
+        : 'WHPX 硬件加速可用 · 拉起 QEMU 并等待来宾 Agent';
+    }
+    return def.desc;
+  }
+
+  // 虚拟机活性条：QEMU 进程存活状态 + 最近一次 VM 内部串口输出距今时间
+  function updateVmHealth() {
+    let st = 'ok';
+    let text = '';
+    if (state.phase === 'stopped') {
+      st = 'down';
+      text = 'VM 已停止';
+    } else if (state.phase === 'ready') {
+      st = 'ok';
+      text = 'VM 运行中 · 已就绪';
+    } else if (state.stageIdx < 1 || state.simTime < 1.0) {
+      st = 'idle';
+      text = 'VM 等待拉起';
+    } else if (state.lastGuestAt == null) {
+      st = 'ok';
+      text = 'VM 运行中 · 等待串口输出';
+    } else {
+      const age = Math.max(0, state.simTime - state.lastGuestAt);
+      const ageTxt = age < 1 ? `${age.toFixed(1)}s` : `${Math.round(age)}s`;
+      if (age <= 12) {
+        st = 'ok';
+        text = `VM 存活 · 串口 ${ageTxt} 前有输出`;
+      } else {
+        st = 'quiet';
+        text = `VM 存活 · 串口已静默 ${ageTxt}`;
+      }
+    }
+    el.vmHealth.dataset.state = st;
+    el.vmHealthText.textContent = text;
+    el.vmHealth.title = 'QEMU 进程存活 + 最近一次虚拟机串口输出时间（kernel / init / guest-agent / containerd 任一行）';
+  }
+
+  function updateHeader() {
+    const stopped = state.phase === 'stopped';
+    el.overlay.classList.toggle('is-stopped', stopped);
+    el.overlay.classList.toggle('is-prompt', state.phase === 'prompt');
+    if (state.phase === 'ready') {
+      el.bootTitle.textContent = '沙箱已就绪';
+      el.bhStage.textContent = '启动完成';
+    } else if (stopped) {
+      el.bootTitle.textContent = '初始化已停止';
+      el.bhStage.textContent = '已由用户取消';
+    } else {
+      el.bootTitle.textContent = '正在启动沙箱';
+      const idx = Math.min(state.stageIdx, 4);
+      el.bhStage.textContent = `阶段 ${idx + 1} / 5 · ${STEP_DEFS[idx].short}`;
+    }
+    el.bhDesc.textContent = currentDesc();
+    el.bhDesc.title = el.bhDesc.textContent;
+    el.clock.classList.toggle('warn', state.phase === 'prompt');
+    el.clock.classList.toggle('stopped', stopped);
+    updateVmHealth();
+  }
+
+  function updateStatusPill() {
+    const secs = Math.floor(state.simTime);
+    const stageShort = STEP_DEFS[Math.min(state.stageIdx, 4)].short;
+    el.statusPill.dataset.kind = 'busy';
+    if (state.phase === 'ready') {
+      el.statusPill.dataset.kind = 'ok';
+      el.statusText.textContent = '已连接';
+    } else if (state.phase === 'stopped') {
+      el.statusPill.dataset.kind = 'error';
+      el.statusText.textContent = '已取消 · 启动已停止';
+    } else if (state.phase === 'prompt') {
+      el.statusPill.dataset.kind = 'warn';
+      el.statusText.textContent = `等待确认 · 已用 ${secs}s`;
+    } else if (state.phase === 'continued') {
+      el.statusText.textContent = `继续等待 · ${stageShort} ${secs}s`;
+    } else {
+      el.statusText.textContent = `连接中 · ${stageShort} ${secs}s`;
+    }
+    const shown = state.phase === 'ready' ? state.finalElapsed : state.simTime;
+    el.clock.textContent = fmtClock(shown);
+    el.clockNote.textContent = state.phase === 'ready' ? '总耗时' : (state.phase === 'stopped' ? '已停止' : '已用时间');
+    el.accel.textContent = state.scenario === 'tcg' ? 'TCG 软件模拟' : 'WHPX 硬件加速';
+    el.demoSub.textContent = state.scenario === 'tcg' ? '场景：WHPX 不可用 · 仅 TCG 软件模拟' : '场景：WHPX 可用 · 硬件加速启动';
+  }
+
+  function syncControls() {
+    el.skipBtn.disabled = !(state.scenario === 'tcg' && state.phase === 'running');
+    $$('#scenarioSeg button').forEach((b) => b.classList.toggle('active', b.dataset.scenario === state.scenario));
+    $$('#speedSeg button').forEach((b) => b.classList.toggle('active', Number(b.dataset.speed) === state.speed));
+  }
+
+  function setSpeed(v) {
+    state.speed = v;
+    $$('#speedSeg button').forEach((b) => b.classList.toggle('active', Number(b.dataset.speed) === v));
+  }
+
+  function advanceStage(stageKey, t) {
+    const idx = STEP_DEFS.findIndex((d) => d.key === stageKey);
+    if (idx < 0 || idx <= state.stageIdx) return;
+    state.stepDur[state.stageIdx] = Math.max(0, t - (state.stepStart[state.stageIdx] ?? 0));
+    state.stageIdx = idx;
+    state.stepStart[idx] = t;
+    renderSteps();
+  }
+
+  /* ---------- 状态流转 ---------- */
+  function showPrompt() {
+    if (state.phase !== 'running') return;
+    state.phase = 'prompt';
+    state.nextRetryAt = state.simTime + 5.5;
+    el.promptElapsed.textContent = fmtClock(state.simTime);
+    el.promptDock.hidden = false;
+    el.extendedBar.hidden = true;
+    updateHeader();
+    updateStatusPill();
+    syncControls();
+    if (state.follow) {
+      requestAnimationFrame(() => { el.logConsole.scrollTop = el.logConsole.scrollHeight; });
+    }
+  }
+
+  function continueBoot() {
+    if (state.phase !== 'prompt') return;
+    state.phase = 'continued';
+    state.continueAt = state.simTime;
+    state.nextRetryAt = Infinity;
+    state.pending = tcgContinuation()
+      .map((ev) => ({ ...ev, at: state.continueAt + ev.dt }))
+      .sort((a, b) => a.at - b.at);
+    el.promptDock.hidden = true;
+    el.extendedBar.hidden = false;
+    updateHeader();
+    updateStatusPill();
+    syncControls();
+    if (state.follow) {
+      requestAnimationFrame(() => { el.logConsole.scrollTop = el.logConsole.scrollHeight; });
+    }
+  }
+
+  function stopBoot() {
+    if (!['running', 'prompt', 'continued'].includes(state.phase)) return;
+    state.phase = 'stopped';
+    state.nextRetryAt = Infinity;
+    state.finalElapsed = state.simTime;
+    el.promptDock.hidden = true;
+    el.extendedBar.hidden = true;
+    state.follow = true;
+    el.followChip.dataset.on = '1';
+    el.jumpLatest.hidden = true;
+    addLog('host', 'warn', '用户选择停止初始化，正在终止当前启动流程…', state.simTime);
+    addLog('vm', '', '向 QEMU（PID 18234）发送停止信号，回收本次初始化进度…', state.simTime + 0.1);
+    addLog('vm', 'ok', '虚拟机已停止，未写入不完整状态', state.simTime + 0.2);
+    state.allDone = false;
+    renderSteps();
+    updateHeader();
+    updateStatusPill();
+    syncControls();
+    el.stoppedBar.hidden = false;
+    el.logConsole.scrollTop = el.logConsole.scrollHeight;
+  }
+
+  function finishBoot(t) {
+    if (state.phase === 'ready') return;
+    state.stepDur[state.stageIdx] = Math.max(0, t - (state.stepStart[state.stageIdx] ?? 0));
+    state.phase = 'ready';
+    state.finalElapsed = t;
+    state.simTime = t;
+    state.allDone = true;
+    state.nextRetryAt = Infinity;
+    el.promptDock.hidden = true;
+    el.extendedBar.hidden = true;
+    el.stoppedBar.hidden = true;
+    renderSteps();
+    updateHeader();
+    updateStatusPill();
+    syncControls();
+    setTimeout(() => {
+      if (state.phase !== 'ready') return;
+      el.overlay.classList.add('is-leaving');
+      setTimeout(() => {
+        if (state.phase === 'ready') el.overlay.hidden = true;
+      }, 430);
+    }, 900);
+  }
+
+  function drainDueEvents() {
+    while (state.pending.length && state.pending[0].at <= state.simTime + 1e-6) {
+      const ev = state.pending.shift();
+      emitEvent(ev);
+      if (state.phase === 'ready' || state.phase === 'stopped') return;
+    }
+  }
+
+  function emitEvent(ev) {
+    const t = ev.at != null ? ev.at : state.simTime;
+    if (ev.retry) state.pingCount += 1;
+    if (ev.stage) advanceStage(ev.stage, t);
+    const text = typeof ev.text === 'function' ? ev.text(t, state.pingCount) : ev.text;
+    addLog(ev.src || 'host', ev.level || '', text, t, ev.liveKey);
+    if (ev.triggerTimeout) {
+      updateHeader();
+      updateStatusPill();
+      showPrompt();
+      return;
+    }
+    if (ev.finish) {
+      finishBoot(t);
+      return;
+    }
+    updateHeader();
+    updateStatusPill();
+  }
+
+  function resetAndStart(scenario) {
+    state.scenario = scenario;
+    state.phase = 'running';
+    state.simTime = 0;
+    state.finalElapsed = 0;
+    state.stageIdx = 0;
+    state.stepStart = { 0: 0 };
+    state.stepDur = {};
+    state.allDone = false;
+    state.pingCount = 0;
+    state.nextRetryAt = Infinity;
+    state.continueAt = 0;
+    state.follow = true;
+    state.lineCount = 0;
+    state.liveRows = new Map();
+    state.lastGuestAt = null;
+    const source = scenario === 'tcg' ? tcgPreEvents() : normalEvents();
+    state.pending = source.map((ev) => ({ ...ev })).sort((a, b) => a.at - b.at);
+
+    el.logInner.innerHTML = '';
+    el.logCount.textContent = '0 行';
+    el.logConsole.scrollTop = 0;
+    el.overlay.hidden = false;
+    el.overlay.classList.remove('is-leaving', 'is-stopped', 'is-prompt');
+    el.promptDock.hidden = true;
+    el.extendedBar.hidden = true;
+    el.stoppedBar.hidden = true;
+    el.jumpLatest.hidden = true;
+    el.followChip.dataset.on = '1';
+
+    setSpeed(scenario === 'tcg' ? 4 : 1);
+    renderSteps();
+    updateHeader();
+    updateStatusPill();
+    syncControls();
+
+    drainDueEvents();
+  }
+
+  function skipToTimeout() {
+    resetAndStart('tcg');
+    state.simTime = THRESHOLD;
+    state.stageIdx = 0;
+    state.stepStart = { 0: 0 };
+    state.stepDur = {};
+    state.pingCount = 0;
+    state.allDone = false;
+    renderSteps();
+    drainDueEvents();
+    if (state.phase === 'running') showPrompt();
+    updateStatusPill();
+    syncControls();
+  }
+
+  /* ---------- 主循环 ---------- */
+  let rafId = 0;
+  function tick(now) {
+    if (!state.lastFrame) state.lastFrame = now;
+    const dt = Math.min(0.12, (now - state.lastFrame) / 1000);
+    state.lastFrame = now;
+
+    if (state.phase !== 'ready' && state.phase !== 'stopped') {
+      const prev = state.simTime;
+      state.simTime += dt * state.speed;
+      if (state.scenario === 'tcg' && state.phase === 'running' && prev < THRESHOLD && state.simTime >= THRESHOLD) {
+        state.simTime = THRESHOLD;
+      }
+      drainDueEvents();
+      if (state.phase === 'prompt' && state.simTime >= state.nextRetryAt) {
+        state.nextRetryAt += 6.2;
+        state.pingCount += 1;
+        addLog('vm', '', retryText(state.simTime, state.pingCount), state.simTime, 'ping-wait');
+        updateHeader();
+      }
+      if (state.phase === 'prompt') el.promptElapsed.textContent = fmtClock(state.simTime);
+      updateActiveStepDur();
+      updateVmHealth();
+      updateStatusPill();
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+
+  /* ---------- 事件绑定 ---------- */
+  el.logConsole.addEventListener('scroll', () => {
+    const gap = el.logConsole.scrollHeight - el.logConsole.scrollTop - el.logConsole.clientHeight;
+    const near = gap < 28;
+    if (near !== state.follow) {
+      state.follow = near;
+      el.followChip.dataset.on = near ? '1' : '0';
+      if (near) el.jumpLatest.hidden = true;
+    }
+  });
+
+  el.followChip.addEventListener('click', () => {
+    if (state.follow) {
+      state.follow = false;
+      el.followChip.dataset.on = '0';
+    } else {
+      resumeFollow();
+    }
+  });
+
+  el.jumpLatest.addEventListener('click', resumeFollow);
+  el.btnContinue.addEventListener('click', continueBoot);
+  el.btnStop.addEventListener('click', stopBoot);
+  el.btnStopLate.addEventListener('click', stopBoot);
+  el.btnRestart.addEventListener('click', () => resetAndStart(state.scenario));
+  el.skipBtn.addEventListener('click', skipToTimeout);
+  el.replayBtn.addEventListener('click', () => resetAndStart(state.scenario));
+
+  el.scenarioSeg.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-scenario]');
+    if (!b) return;
+    resetAndStart(b.dataset.scenario);
+  });
+
+  el.speedSeg.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-speed]');
+    if (!b) return;
+    setSpeed(Number(b.dataset.speed));
+  });
+
+  function toggleTheme() {
+    const dark = document.documentElement.classList.toggle('dark');
+    try { localStorage.setItem('pwnbox-demo-theme', dark ? 'dark' : 'light'); } catch (_) { /* ignore */ }
+  }
+  el.themeBtn.addEventListener('click', toggleTheme);
+
+  /* ---------- 启动（支持 #prompt / #normal / #stopped / #dark 等直达状态） ---------- */
+  try {
+    if (localStorage.getItem('pwnbox-demo-theme') === 'dark') document.documentElement.classList.add('dark');
+  } catch (_) { /* ignore */ }
+
+  function applyHash() {
+    const tokens = location.hash.replace(/^#/, '').split(/[-+]/).filter(Boolean);
+    if (tokens.includes('dark')) document.documentElement.classList.add('dark');
+    if (tokens.includes('normal') || tokens.includes('done')) {
+      resetAndStart('normal');
+      if (tokens.includes('done')) {
+        state.simTime = 12;
+        drainDueEvents();
+      }
+      return;
+    }
+    resetAndStart('tcg');
+    if (tokens.includes('continued')) {
+      skipToTimeout();
+      continueBoot();
+    } else if (tokens.includes('stopped')) {
+      skipToTimeout();
+      stopBoot();
+    } else if (tokens.includes('prompt')) {
+      skipToTimeout();
+    }
+  }
+
+  window.addEventListener('hashchange', applyHash);
+  applyHash();
+  rafId = requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

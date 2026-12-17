@@ -354,8 +354,20 @@ func connectAgentQuick(agentPort int) (agentv1.AgentServiceClient, *grpc.ClientC
 }
 
 func waitForAgentPing(ctx context.Context, client agentv1.AgentServiceClient, timeout time.Duration, tracePrefix string, exited <-chan struct{}) error {
-	deadline := time.Now().Add(timeout)
+	return waitForAgentPingWithCallback(ctx, client, timeout, tracePrefix, exited, nil)
+}
+
+// waitForAgentPingWithCallback 等待来宾 Agent 响应首次 Ping。
+// timeout > 0：到点返回 timeout 错误（CLI / 连接池等非交互路径保持原行为）；
+// timeout <= 0：不设硬截止，只由 ctx 取消或 VM 退出结束（交互式启动用软阈值提醒，不终止 VM）。
+func waitForAgentPingWithCallback(ctx context.Context, client agentv1.AgentServiceClient, timeout time.Duration, tracePrefix string, exited <-chan struct{}, onRetry func(attempt int, elapsed time.Duration, pingErr error)) error {
+	start := time.Now()
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = start.Add(timeout)
+	}
 	backoff := time.Second
+	attempt := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -372,7 +384,11 @@ func waitForAgentPing(ctx context.Context, client agentv1.AgentServiceClient, ti
 		if pingErr == nil {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		attempt++
+		if onRetry != nil {
+			onRetry(attempt, time.Since(start), pingErr)
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
 			agentTracef("%s: gRPC connect timeout (last Ping: %v)", tracePrefix, pingErr)
 			return fmt.Errorf("connect agent: timeout waiting for gRPC Ping: %w", pingErr)
 		}
@@ -390,6 +406,33 @@ func waitForAgentPing(ctx context.Context, client agentv1.AgentServiceClient, ti
 			backoff = backoff * 3 / 2
 		}
 	}
+}
+
+// connectAgentInteractive 启动路径的来宾 Agent 等待：无 90s 硬超时，重试进度按 key
+// 写入初始化日志中心（前端合并为一条原地更新的实时行）；仅 ctx 取消或 VM 退出才失败。
+func connectAgentInteractive(ctx context.Context, agentPort int, exited <-chan struct{}, vm string) (agentv1.AgentServiceClient, *grpc.ClientConn, error) {
+	addr := fmt.Sprintf("127.0.0.1:%d", agentPort)
+	agentTraceTCPProbe(addr)
+	agentTracef("host → agent: dialing gRPC %s ...", addr)
+
+	conn, err := vmlib.DialGuestAgentWithToken(addr, agentTokenForPort(agentPort))
+	if err != nil {
+		initHub.add(vm, "", "vm", "warn", "", fmt.Sprintf("连接来宾 Agent 失败：%v", err))
+		return nil, nil, fmt.Errorf("connect agent: %w", err)
+	}
+	client := agentv1.NewAgentServiceClient(conn)
+	start := time.Now()
+	if err := waitForAgentPingWithCallback(ctx, client, 0, "host → agent", exited, func(attempt int, elapsed time.Duration, _ error) {
+		initHub.add(vm, "", "vm", "", "ping-wait",
+			fmt.Sprintf("等待来宾 Agent 响应（%s → guest:9090）… 第 %d 次 Ping 失败，重试中（已等待 %.1fs）", addr, attempt, elapsed.Seconds()))
+	}); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	initHub.add(vm, "", "vm", "ok", "",
+		fmt.Sprintf("来宾 Agent Ping 成功（%s → guest:9090，累计等待 %.1fs）", addr, time.Since(start).Seconds()))
+	agentTracef("host → agent: gRPC connected (Ping OK)")
+	return client, conn, nil
 }
 
 type pooledAgentConn struct {
@@ -963,20 +1006,39 @@ func autoStartVM(ctx context.Context, name, arch string) error {
 	}
 
 	daemon := getDaemon()
+	initHub.add(name, "vm", "vm", "", "", fmt.Sprintf("启动虚拟机 %s · %s · %d vCPU · %d MB 内存 · 内核 %s", name, vmArch, vmDef.CPUs, vmDef.Memory, kernelVersion))
 	state, exited, err := daemon.Start(name, kernelPath, initrdPath, vmArch, vmDef.Memory, vmDef.CPUs, vmDef.Port, vmDef.DiskSize, currentRegistryPort(), 30*time.Minute)
 	if err != nil {
+		initHub.add(name, "vm", "vm", "warn", "", fmt.Sprintf("启动虚拟机失败：%v", err))
 		return err
 	}
 
 	agentTracef("VM %s started (PID %d, port %d)", name, state.PID, state.AgentPort)
+	initHub.add(name, "vm", "vm", "", "", fmt.Sprintf("QEMU 已启动（PID %d）· 加速器 %s · agent 端口 %d", state.PID, state.QEMUAccel, state.AgentPort))
+	if strings.EqualFold(state.QEMUAccel, "tcg") {
+		initHub.add(name, "vm", "vm", "warn", "", "硬件加速不可用 → 使用 TCG 软件模拟（速度较慢，首次启动可能需数分钟）")
+	} else if state.QEMUAccel != "" {
+		initHub.add(name, "vm", "vm", "ok", "", fmt.Sprintf("使用 %s 硬件加速", strings.ToUpper(state.QEMUAccel)))
+	}
+	if state.LogFile != "" {
+		initHub.add(name, "vm", "vm", "", "", fmt.Sprintf("串口日志接入：%s", state.LogFile))
+		go tailVMLog(name, state.LogFile, exited)
+	}
 
 	if hostArch := hostRuntimeArch(); hostArch != "" && vmArch != hostArch {
 		fmt.Fprintf(os.Stderr, "Cross-arch VM (%s on %s), this may take a while...\n", vmArch, hostArch)
 	}
-	client, conn, err := connectAgentWithExited(ctx, state.AgentPort, exited)
+	client, conn, err := connectAgentInteractive(ctx, state.AgentPort, exited, name)
 	if err != nil {
+		// 只有用户取消（ctx 取消）或 VM 进程退出才会走到这里；不再因为"慢"自动停止。
 		if stopErr := daemon.Stop(name); stopErr != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("初始化已停止: %w (cleanup failed: %v)", err, stopErr)
+			}
 			return fmt.Errorf("VM started but agent not ready: %w (cleanup failed: %v)", err, stopErr)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("初始化已停止: %w", err)
 		}
 		return fmt.Errorf("VM started but agent not ready: %w", err)
 	}
