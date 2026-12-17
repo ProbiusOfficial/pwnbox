@@ -43,6 +43,9 @@ func TestDaemonIsRunningCleansReusedPID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := d.MarkDiskReady(name); err != nil {
+		t.Fatal(err)
+	}
 	if d.IsRunning(name) {
 		t.Fatal("IsRunning = true for non-qemu reused PID")
 	}
@@ -69,6 +72,9 @@ func TestDaemonCleanupRuntimeFilesKeepsDisk(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := d.MarkDiskReady(name); err != nil {
+		t.Fatal(err)
+	}
 	d.cleanupRuntimeFiles(name)
 	for _, ext := range []string{".agent-token", ".log"} {
 		if _, err := os.Stat(filepath.Join(dir, name+ext)); !os.IsNotExist(err) {
@@ -77,5 +83,45 @@ func TestDaemonCleanupRuntimeFilesKeepsDisk(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, name+".qcow2")); err != nil {
 		t.Fatalf(".qcow2 should be kept for reuse, err=%v", err)
+	}
+}
+
+func TestDaemonCleanupRemovesUnfinishedDisk(t *testing.T) {
+	dir := t.TempDir()
+	d := NewDaemon(dir)
+	name := "unfinished"
+	state := &VMState{Name: name, PID: 192938293, StartedAt: time.Now()}
+	if err := d.saveState(state); err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(dir, name+".qcow2")
+	if err := os.WriteFile(disk, []byte("partial image copy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if d.DiskReady(name) {
+		t.Fatal("fresh disk must not be ready before a successful container start")
+	}
+
+	d.cleanupRuntimeFiles(name)
+	if _, err := os.Stat(disk); !os.IsNotExist(err) {
+		t.Fatalf("unfinished disk should be removed, err=%v", err)
+	}
+}
+
+func TestDaemonMarkDiskReadyRoundTrip(t *testing.T) {
+	d := NewDaemon(t.TempDir())
+	name := "ready-vm"
+	if d.DiskReady(name) {
+		t.Fatal("DiskReady true before mark")
+	}
+	if err := d.MarkDiskReady(name); err != nil {
+		t.Fatalf("MarkDiskReady: %v", err)
+	}
+	if !d.DiskReady(name) {
+		t.Fatal("DiskReady false after mark")
+	}
+	d.ClearDiskReady(name)
+	if d.DiskReady(name) {
+		t.Fatal("DiskReady still true after clear")
 	}
 }

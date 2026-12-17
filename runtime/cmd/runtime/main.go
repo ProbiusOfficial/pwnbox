@@ -221,8 +221,21 @@ func registryAuthFromFlags(imageRef, username, password string, passwordStdin bo
 	}, nil
 }
 
-// ensureImage 确保 Host 端有该镜像，没有则自动 pull
-func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth, platform string) error {
+// ensureImage 确保 Host 端有该镜像，没有则自动 pull。
+// progress 可选：把“本地命中 / 开始拉取 / 拉取完成”同步到初始化日志中心。
+func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth, platform string, progress ...func(level, text string)) error {
+	notify := func(level, text string) {
+		if len(progress) > 0 && progress[0] != nil {
+			progress[0](level, text)
+		}
+	}
+	describe := func(info *image.ImageInfo) string {
+		size := formatSize(info.Size)
+		if arch := strings.TrimSpace(info.Arch); arch != "" {
+			return fmt.Sprintf("linux/%s，%s", arch, size)
+		}
+		return size
+	}
 	platform = effectiveImagePlatform(platform)
 	imgMgr, err := getImageManagerWithAuthAndPlatform(auth, platform)
 	if err != nil {
@@ -237,19 +250,46 @@ func ensureImage(ctx context.Context, imageName string, auth *image.RegistryAuth
 				return fmt.Errorf("image %s exists for linux/%s, want %s", imageName, info.Arch, platform)
 			}
 		}
+		notify("ok", fmt.Sprintf("宿主镜像已缓存：%s（%s，无需联网）", imageName, describe(info)))
 		return nil
 	}
 	if config.OfflineMode() {
 		return fmt.Errorf("offline mode (PWNBOX_OFFLINE=1): image %s is not available locally: %w", imageName, getErr)
 	}
 
+	notify("", fmt.Sprintf("宿主机未找到镜像 %s，开始从镜像仓库拉取（需联网，可能需要一些时间）…", imageName))
+	pullStart := time.Now()
 	fmt.Fprintf(os.Stderr, "Image %s not found locally, pulling...\n", imageName)
-	if err := imgMgr.Pull(ctx, imageName); err != nil {
+	pullDone := make(chan struct{})
+	pullExited := make(chan struct{})
+	go func() {
+		defer close(pullExited)
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pullDone:
+				return
+			case <-ticker.C:
+				notify("", fmt.Sprintf("仍在拉取宿主镜像 %s… 已耗时 %.1fs", imageName, time.Since(pullStart).Seconds()))
+			}
+		}
+	}()
+	pullErr := imgMgr.Pull(ctx, imageName)
+	close(pullDone)
+	<-pullExited
+	if pullErr != nil {
 		// 并发 create 不再持 s.mu，另一个 pull 可能已抢先完成
-		if _, getErr := imgMgr.Get(ctx, imageName); getErr == nil {
+		if pulled, getErr := imgMgr.Get(ctx, imageName); getErr == nil {
+			notify("ok", fmt.Sprintf("宿主镜像已由并发任务拉取完成：%s（%s）", imageName, describe(pulled)))
 			return nil
 		}
-		return fmt.Errorf("pull %s failed: %w", imageName, err)
+		return fmt.Errorf("pull %s failed: %w", imageName, pullErr)
+	}
+	if pulled, getErr := imgMgr.Get(ctx, imageName); getErr == nil {
+		notify("ok", fmt.Sprintf("宿主镜像拉取完成：%s（%s，耗时 %.1fs）", imageName, describe(pulled), time.Since(pullStart).Seconds()))
+	} else {
+		notify("ok", fmt.Sprintf("宿主镜像拉取完成：%s（耗时 %.1fs）", imageName, time.Since(pullStart).Seconds()))
 	}
 	fmt.Fprintf(os.Stderr, "Successfully pulled %s\n", imageName)
 	return nil
@@ -415,6 +455,7 @@ func connectAgentInteractive(ctx context.Context, agentPort int, exited <-chan s
 	agentTraceTCPProbe(addr)
 	agentTracef("host → agent: dialing gRPC %s ...", addr)
 
+	initHub.add(vm, "", "vm", "", "", fmt.Sprintf("开始等待来宾 Agent 响应（127.0.0.1:%d → guest:9090）…", agentPort))
 	conn, err := vmlib.DialGuestAgentWithToken(addr, agentTokenForPort(agentPort))
 	if err != nil {
 		initHub.add(vm, "", "vm", "warn", "", fmt.Sprintf("连接来宾 Agent 失败：%v", err))
@@ -1000,13 +1041,17 @@ func autoStartVM(ctx context.Context, name, arch string) error {
 	}
 
 	kernelVersion := effectiveKernelVersion(vmDef.Kernel)
+	initHub.add(name, "vm", "vm", "", "", fmt.Sprintf("检查启动资产：内核 %s / initramfs / 磁盘模板（%s）…", kernelVersion, vmArch))
 	kernelPath, initrdPath, err := bootAssetsFor(kernelVersion, vmArch)
 	if err != nil {
+		initHub.add(name, "vm", "vm", "warn", "", fmt.Sprintf("启动资产检查失败：%v", err))
 		return err
 	}
+	initHub.add(name, "vm", "vm", "", "", fmt.Sprintf("启动资产就绪：kernel=%s · initramfs=%s", kernelPath, initrdPath))
 
 	daemon := getDaemon()
 	initHub.add(name, "vm", "vm", "", "", fmt.Sprintf("启动虚拟机 %s · %s · %d vCPU · %d MB 内存 · 内核 %s", name, vmArch, vmDef.CPUs, vmDef.Memory, kernelVersion))
+	initHub.add(name, "vm", "vm", "", "", "准备虚拟机磁盘（首次启动或上次初始化中断会使用干净磁盘，避免残留占用）并探测硬件加速器，随后拉起 QEMU…")
 	state, exited, err := daemon.Start(name, kernelPath, initrdPath, vmArch, vmDef.Memory, vmDef.CPUs, vmDef.Port, vmDef.DiskSize, currentRegistryPort(), 30*time.Minute)
 	if err != nil {
 		initHub.add(name, "vm", "vm", "warn", "", fmt.Sprintf("启动虚拟机失败：%v", err))

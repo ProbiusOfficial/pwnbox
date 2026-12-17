@@ -19,17 +19,18 @@ import (
 	"syscall"
 	"time"
 
-	agentv1 "pwnbox/runtime/api/agent/v1"
 	"github.com/containerd/containerd"
 	"github.com/containerd/containerd/cio"
 	"github.com/containerd/containerd/containers"
 	"github.com/containerd/containerd/errdefs"
 	"github.com/containerd/containerd/images"
+	"github.com/containerd/containerd/leases"
 	"github.com/containerd/containerd/namespaces"
 	"github.com/containerd/containerd/oci"
 	"github.com/containerd/containerd/remotes/docker"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/protobuf/encoding/protojson"
+	agentv1 "pwnbox/runtime/api/agent/v1"
 )
 
 const (
@@ -49,6 +50,8 @@ type ContainerdBackend struct {
 
 	mu     sync.Mutex
 	client *containerd.Client
+	// pullMu 串行化镜像导入：便于在每次导入前清理上次中断遗留的租约/快照，避免并发导入互相清理。
+	pullMu sync.Mutex
 }
 
 // NewContainerdBackend creates a containerd backend.
@@ -99,27 +102,91 @@ func (b *ContainerdBackend) imageExists(ctx context.Context, image string) bool 
 	return err == nil
 }
 
+// cleanupOrphanLeases 删除中断的镜像导入遗留的 containerd lease，并触发同步 GC。
+// containerd 客户端 Pull 会在成功后删除自己的 lease；进程被强杀时 lease 会保留，
+// 其引用的未完成 ingest / snapshot / content 会被 GC 视为根而一直占用磁盘。
+func cleanupOrphanLeases(ctx context.Context, client *containerd.Client) (int, error) {
+	ls := client.LeasesService()
+	list, err := ls.List(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(list) == 0 {
+		return 0, nil
+	}
+	removed := 0
+	for _, l := range list {
+		if err := ls.Delete(ctx, l); err != nil && !errdefs.IsNotFound(err) {
+			return removed, err
+		}
+		removed++
+	}
+	// 删除 lease 本身只是解除引用；创建一个临时 lease 再同步删除以触发一次 GC。
+	tmp, err := ls.Create(ctx, leases.WithRandomID(), leases.WithExpiration(time.Hour))
+	if err == nil {
+		_ = ls.Delete(ctx, tmp, leases.SynchronousDelete)
+	}
+	return removed, nil
+}
+
 // PullImage pulls from the 9p-mounted host image store when available; otherwise falls back to
 // the host's HTTP registry (10.0.2.2:$HOST_REGISTRY_PORT via slirp).
 func (b *ContainerdBackend) PullImage(ctx context.Context, ref string) error {
+	// 同一次虚拟机生命周期内的重试也串行化，避免前一次中断残留与并发导入冲突。
+	b.pullMu.Lock()
+	defer b.pullMu.Unlock()
+
 	client, err := b.connect(ctx)
 	if err != nil {
 		return fmt.Errorf("containerd client: %w", err)
 	}
 	ctx = withNS(ctx)
 
+	if removed, err := cleanupOrphanLeases(ctx, client); err != nil {
+		log.Printf("[image] 清理上次导入遗留的租约失败：%v", err)
+	} else if removed > 0 {
+		log.Printf("[image] 已清理上次未完成导入遗留的 %d 个租约并执行 GC", removed)
+	}
+
 	localRef := toLocalRegistryRef(ref)
 	hostRef := toHostRegistryRef(ref)
 	fullRef := normalizeImageRef(ref)
+	startedAt := time.Now()
+	stats := newImageTransferStats()
+
+	// 镜像导入/解包在 TCG 下可能持续数分钟；每 10s 输出一次心跳，避免长静默让人误以为卡死。
+	heartbeatStop := make(chan struct{})
+	heartbeatExited := make(chan struct{})
+	go func() {
+		defer close(heartbeatExited)
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatStop:
+				return
+			case <-ticker.C:
+				blobs, total := stats.snapshot()
+				log.Printf("[image] 镜像 %s 仍在导入中（已耗时 %.1fs，已读取 %d 个层/blob，合计 %s）",
+					ref, time.Since(startedAt).Seconds(), blobs, formatTransferSize(total))
+			}
+		}
+	}()
+	defer func() {
+		close(heartbeatStop)
+		<-heartbeatExited
+	}()
+
+	log.Printf("[image] 开始导入镜像 %s → 虚拟机磁盘（目标引用 %s）", ref, fullRef)
 
 	var img containerd.Image
 
 	if fi, statErr := os.Stat(hostImagesMount); statErr == nil && fi.IsDir() {
-		log.Printf("pulling via 9p host image store: %s", localRef)
+		log.Printf("[image] 使用 9p 共享镜像目录 %s 读取镜像层", hostImagesMount)
 		resolver := docker.NewResolver(docker.ResolverOptions{
 			PlainHTTP: true,
 			Client: &http.Client{
-				Transport: hostImagesRegistryTransport{},
+				Transport: hostImagesRegistryTransport{stats: stats},
 			},
 		})
 		var pullErr error
@@ -128,19 +195,21 @@ func (b *ContainerdBackend) PullImage(ctx context.Context, ref string) error {
 			containerd.WithResolver(resolver),
 		)
 		if pullErr == nil {
-			log.Printf("pulled %s via 9p host image store", localRef)
+			blobs, total := stats.snapshot()
+			log.Printf("[image] 9p 镜像导入完成：%s（读取 %d 个层/blob，合计 %s，含解包总耗时 %.1fs）",
+				localRef, blobs, formatTransferSize(total), time.Since(startedAt).Seconds())
 		} else {
-			log.Printf("9p pull failed, falling back to host registry: %v", pullErr)
+			log.Printf("[image] 9p 导入失败，回退到宿主 registry：%v", pullErr)
 		}
 	} else {
-		log.Printf("host image store not mounted at %s, using host registry", hostImagesMount)
+		log.Printf("[image] 未挂载 9p 共享镜像目录 %s，改用宿主 registry", hostImagesMount)
 	}
 
 	if img == nil {
 		if hostRegistryPort() == 0 {
 			return fmt.Errorf("image %s unavailable via 9p host image store and HOST_REGISTRY_PORT is not set", ref)
 		}
-		log.Printf("pulling from host registry: %s", hostRef)
+		log.Printf("[image] 开始从宿主 registry 拉取镜像：%s", hostRef)
 		resolver := docker.NewResolver(docker.ResolverOptions{PlainHTTP: true})
 		img, err = client.Pull(ctx, hostRef,
 			containerd.WithPullUnpack,
@@ -149,7 +218,7 @@ func (b *ContainerdBackend) PullImage(ctx context.Context, ref string) error {
 		if err != nil {
 			return fmt.Errorf("pull from host registry failed: %w", err)
 		}
-		log.Printf("pulled %s via host registry", hostRef)
+		log.Printf("[image] 宿主 registry 镜像拉取完成：%s（含解包总耗时 %.1fs）", hostRef, time.Since(startedAt).Seconds())
 	}
 
 	if fullRef != localRef && fullRef != hostRef && fullRef != img.Name() {
@@ -253,14 +322,17 @@ func (b *ContainerdBackend) CreateContainer(ctx context.Context, config *agentv1
 	ctx = withNS(ctx)
 
 	fullRef := normalizeImageRef(config.Image)
-	log.Printf("containerd: create container id=%s ref=%s", config.Id, fullRef)
+	createStartedAt := time.Now()
+	log.Printf("[container] 创建容器 %s（镜像 %s）", config.Id, fullRef)
 
-	if !b.imageExists(ctx, fullRef) {
-		log.Printf("image %s not found in containerd, pulling...", fullRef)
+	if b.imageExists(ctx, fullRef) {
+		log.Printf("[image] 虚拟机内已有镜像 %s，跳过导入", fullRef)
+	} else {
+		log.Printf("[image] 虚拟机内未找到镜像 %s，开始导入到虚拟机磁盘…", fullRef)
 		if err := b.PullImage(ctx, fullRef); err != nil {
 			return fmt.Errorf("auto-pull image failed: %w", err)
 		}
-		log.Printf("image %s pulled successfully", fullRef)
+		log.Printf("[image] 镜像 %s 已导入虚拟机", fullRef)
 	}
 
 	img, err := client.GetImage(ctx, fullRef)
@@ -323,6 +395,7 @@ func (b *ContainerdBackend) CreateContainer(ctx context.Context, config *agentv1
 		labelConfig:  protojson.MarshalOptions{}.Format(config),
 	}
 
+	log.Printf("[container] 准备容器可写层与 OCI 配置：id=%s image=%s", config.Id, fullRef)
 	_, err = client.NewContainer(ctx, config.Id,
 		containerd.WithNewSnapshot(config.Id, img),
 		containerd.WithNewSpec(specOpts...),
@@ -331,6 +404,7 @@ func (b *ContainerdBackend) CreateContainer(ctx context.Context, config *agentv1
 	if err != nil {
 		return fmt.Errorf("containerd create: %w", err)
 	}
+	log.Printf("[container] 容器 %s 创建完成（镜像导入+快照+配置，耗时 %.1fs）", config.Id, time.Since(createStartedAt).Seconds())
 	return nil
 }
 
@@ -345,6 +419,7 @@ func (b *ContainerdBackend) StartTask(ctx context.Context, id string, cfg *agent
 	logDir := "/var/log/containers"
 	_ = os.MkdirAll(logDir, 0755)
 	logFile := filepath.Join(logDir, id+".log")
+	log.Printf("[container] 启动容器任务 id=%s…", id)
 
 	ctr, err := client.LoadContainer(ctx, id)
 	if err != nil {
@@ -413,11 +488,12 @@ func (b *ContainerdBackend) StartTask(ctx context.Context, id string, cfg *agent
 		return fmt.Errorf("task start: %w", err)
 	}
 	taskStarted = true
+	log.Printf("[container] 容器进程已创建 id=%s pid=%d，等待进入 RUNNING…", id, task.Pid())
 
 	for i := 0; i < 50; i++ {
 		st, err := task.Status(ctx)
 		if err == nil && strings.EqualFold(string(st.Status), string(containerd.Running)) {
-			log.Printf("task %s is RUNNING", id)
+			log.Printf("[container] 容器 %s 运行中（pid=%d）", id, task.Pid())
 			break
 		}
 		time.Sleep(100 * time.Millisecond)

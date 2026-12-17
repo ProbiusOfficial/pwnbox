@@ -565,12 +565,17 @@ func (d *Daemon) prepareColdBootDisk(name, diskSize, arch, initrdPath string) (s
 	}
 	reusable := false
 	if _, statErr := os.Stat(diskPath); statErr == nil {
-		reusable = qemuDiskUsable(qemuImg, diskPath)
+		if d.DiskReady(name) {
+			reusable = qemuDiskUsable(qemuImg, diskPath)
+		} else {
+			fmt.Fprintf(os.Stderr, "[vm] resetting unfinished VM disk %s (no ready marker)\n", diskPath)
+		}
 	}
 	if !reusable {
 		if err := os.Remove(diskPath); err != nil && !os.IsNotExist(err) {
 			return "", fmt.Errorf("remove stale disk %s: %w", diskPath, err)
 		}
+		d.ClearDiskReady(name)
 		// 磁盘重建意味着之前保存的快照基盘已不可用，清理快照文件避免 stale restore。
 		d.removeSnapshotFiles(name)
 		if templatePath := templateDiskPath(arch, initrdPath); templatePath != "" {
@@ -1016,11 +1021,54 @@ func (d *Daemon) cleanupRuntimeFilesForState(state *VMState) {
 			_ = os.Remove(path)
 		}
 	}
-	// 磁盘 (.qcow2) 保留，下次启动复用其中的 containerd 镜像，避免重新拉取
+	// 磁盘 (.qcow2) 保留，下次启动复用其中的 containerd 镜像，避免重新拉取。
+	// 但只有上次初始化真正完成过（存在 .disk-ready 标记）才保留；中断的镜像导入
+	// 可能留下大量未完成快照/内容，磁盘继续复用会越滚越大，直接丢弃重建。
+	if !d.DiskReady(state.Name) {
+		if path, err := d.containedPath(state.Name, ".qcow2"); err == nil {
+			_ = os.Remove(path)
+		}
+		d.removeSnapshotFiles(state.Name)
+	}
 	for _, ext := range []string{".agent-token", ".log", ".monitor.sock", ".restore.qcow2"} {
 		if path, err := d.containedPath(state.Name, ext); err == nil {
 			_ = os.Remove(path)
 		}
+	}
+}
+
+// diskReadyExt 标记当前 VM 磁盘已完成过一次容器创建（工具链镜像已完整导入）。
+// 初始化中途停止/崩溃时不写该标记，清理或下次启动会重建磁盘，避免半份镜像
+// 数据在 qcow2 里反复累积。
+const diskReadyExt = ".disk-ready"
+
+func (d *Daemon) diskReadyPath(name string) (string, error) {
+	return d.containedPath(name, diskReadyExt)
+}
+
+// DiskReady 判断 VM 磁盘是否处于可复用的就绪状态。
+func (d *Daemon) DiskReady(name string) bool {
+	path, err := d.diskReadyPath(name)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
+	return err == nil
+}
+
+// MarkDiskReady 在容器创建/启动成功后标记磁盘可复用。
+func (d *Daemon) MarkDiskReady(name string) error {
+	path, err := d.diskReadyPath(name)
+	if err != nil {
+		return err
+	}
+	return writePrivateFile(path, []byte(time.Now().Format(time.RFC3339)+"\n"))
+}
+
+// ClearDiskReady 清除磁盘就绪标记（例如容器被删除重建），下次启动/停止会重建磁盘。
+func (d *Daemon) ClearDiskReady(name string) {
+	if path, err := d.diskReadyPath(name); err == nil {
+		_ = os.Remove(path)
 	}
 }
 

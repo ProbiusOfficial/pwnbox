@@ -1620,11 +1620,13 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 		defer s.removeImageInflight(keepRef)
 	}
 	initHub.add(vmLabel, "image", "image", "", "", fmt.Sprintf("检查工具链镜像：%s", req.Image))
-	if err := ensureImage(ctx, req.Image, req.RegistryAuth, imagePlatform); err != nil {
+	if err := ensureImage(ctx, req.Image, req.RegistryAuth, imagePlatform, func(level, text string) {
+		initHub.add(vmLabel, "image", "image", level, "", text)
+	}); err != nil {
 		initHub.add(vmLabel, "image", "image", "warn", "", fmt.Sprintf("工具链镜像准备失败：%v", err))
 		return nil, err
 	}
-	initHub.add(vmLabel, "image", "image", "ok", "", fmt.Sprintf("工具链镜像就绪：%s", req.Image))
+	initHub.add(vmLabel, "image", "image", "ok", "", fmt.Sprintf("宿主机工具链镜像就绪：%s", req.Image))
 	mgr, err := getImageManager()
 	if err != nil {
 		return nil, err
@@ -1664,6 +1666,9 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 	// 并发同名由 guest 侧 already exists 兜底），避免持锁序列化慢 RPC
 	if err := s.ensureNetwork(ctx, req.Network, vmState); err != nil {
 		return nil, err
+	}
+	if isUserBridgeNetwork(req.Network) {
+		initHub.add(vmLabel, "container", "container", "", "", fmt.Sprintf("容器网络已就绪：%s", req.Network))
 	}
 
 	// 锁内复核端口/网络并准备 guest 调用参数（锁外期间其他 create 可能抢占了端口，按最新端口索引复核）
@@ -1727,6 +1732,7 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 		return nil, err
 	}
 	initHub.add(vmLabel, "container", "container", "", "", fmt.Sprintf("创建做题容器 %s（镜像 %s）", req.ID, req.Image))
+	initHub.add(vmLabel, "container", "container", "", "", "已连接来宾 Agent，等待虚拟机内导入镜像并创建容器…")
 
 	// guest 内建网/拉镜像/建容器可能分钟级，慢 RPC 在 s.mu 外执行，避免阻塞 start/stop/remove。
 	// 同网络的并发 create 按网络名串行：IPAM 每次从磁盘重建，锁覆盖 IP 分配到容器状态落库，
@@ -1738,6 +1744,7 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 	if err := hydrateBridgeNetworking(ctx, s.store, client, req.Network, req.ID, cfg); err != nil {
 		return nil, err
 	}
+	createStart := time.Now()
 	if _, err := client.CreateContainer(ctx, &agentv1.CreateContainerRequest{Config: cfg}); err != nil {
 		// guest 里残留同名容器（host 状态丢失、上次删除中途失败）时，create 会报 already exists 且
 		// start/delete 都会因 host 无记录而失败。此时把 guest 残留删掉重试一次，避免永久卡死。
@@ -1793,7 +1800,7 @@ func (s *daemonServer) createContainer(ctx context.Context, req containerCreateR
 			}
 		}
 	}
-	initHub.add(vmLabel, "container", "container", "ok", "", fmt.Sprintf("做题容器已创建：%s", req.ID))
+	initHub.add(vmLabel, "container", "container", "ok", "", fmt.Sprintf("做题容器已创建：%s（耗时 %.1fs）", req.ID, time.Since(createStart).Seconds()))
 	// guest 容器已创建，后续失败需补偿删除，避免 guest 内孤儿容器；脱离请求 ctx 保证补偿能送达
 	compensateOrphan := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1926,12 +1933,13 @@ func (s *daemonServer) startContainer(ctx context.Context, id string) (*containe
 		initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("连接来宾 Agent 失败：%v", err))
 		return nil, err
 	}
-	initHub.add(vmLabel, "container", "container", "", "", fmt.Sprintf("启动做题容器 %s", state.ID))
+	initHub.add(vmLabel, "container", "container", "", "", fmt.Sprintf("启动做题容器 %s（准备进程/网络/可写层）", state.ID))
+	startBegin := time.Now()
 	if _, err := client.StartContainer(ctx, &agentv1.StartContainerRequest{ContainerId: state.ID}); err != nil {
 		initHub.add(vmLabel, "container", "container", "warn", "", fmt.Sprintf("启动容器失败：%v", err))
 		return nil, err
 	}
-	initHub.add(vmLabel, "container", "container", "ok", "", fmt.Sprintf("做题容器已启动：%s", state.ID))
+	initHub.add(vmLabel, "container", "container", "ok", "", fmt.Sprintf("做题容器已启动：%s（耗时 %.2fs）", state.ID, time.Since(startBegin).Seconds()))
 	state.Status = "running"
 	newProxies, err := proxiesForState(state)
 	if err != nil {
@@ -1966,6 +1974,10 @@ func (s *daemonServer) startContainer(ctx context.Context, id string) (*containe
 	if err := s.store.SaveContainer(state); err != nil {
 		rollbackStart()
 		return nil, err
+	}
+	// 容器已创建并成功启动：标记 VM 磁盘包含完整可复用的工具链镜像。
+	if err := getDaemon().MarkDiskReady(initVMName(state.VMName)); err != nil {
+		log.Printf("mark VM disk ready (%s): %v", state.VMName, err)
 	}
 	return stateToContainerResponse(state), nil
 }
@@ -2098,7 +2110,12 @@ func (s *daemonServer) removeContainer(ctx context.Context, id string) error {
 	s.statusRefreshMu.Lock()
 	delete(s.statusRefreshCache, state.ID)
 	s.statusRefreshMu.Unlock()
-	return s.store.DeleteContainer(state.ID)
+	if err := s.store.DeleteContainer(state.ID); err != nil {
+		return err
+	}
+	// 删除容器后镜像可能随后被替换/重建，清除磁盘就绪标记；若新初始化中断，下次会重建磁盘。
+	getDaemon().ClearDiskReady(initVMName(state.VMName))
+	return nil
 }
 
 // reconcileContainersAfterVMStart VM 启动/重启后将 host 容器状态与 guest 真实状态对齐：

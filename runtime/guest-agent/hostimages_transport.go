@@ -16,11 +16,13 @@ import (
 const hostImagesMount = "/mnt/hostimages"
 
 // hostImagesRegistryTransport serves the same paths as pkg/registry.Server but reads from the 9p-mounted host image store.
-type hostImagesRegistryTransport struct{}
+type hostImagesRegistryTransport struct {
+	stats *imageTransferStats
+}
 
 var manifestDigestCache sync.Map // digest(string) -> manifest data([]byte)
 
-func (hostImagesRegistryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t hostImagesRegistryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
 		return textResp(http.StatusMethodNotAllowed, ""), nil
 	}
@@ -35,7 +37,11 @@ func (hostImagesRegistryTransport) RoundTrip(req *http.Request) (*http.Response,
 	trimmed := strings.TrimPrefix(path, "/v2/")
 	if i := strings.Index(trimmed, "/blobs/"); i > 0 {
 		digest := trimmed[i+len("/blobs/"):]
-		return serveBlobHTTP(req.Method, hostImagesMount, digest)
+		resp, err := serveBlobHTTP(req.Method, hostImagesMount, digest)
+		if err == nil && req.Method == http.MethodGet && resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil && resp.ContentLength > 0 {
+			resp.Body = newBlobProgressReader(resp.Body, digest, resp.ContentLength, t.stats)
+		}
+		return resp, err
 	}
 
 	body, ctype, code := serveManifestBytes(hostImagesMount, trimmed)
