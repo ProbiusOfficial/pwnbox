@@ -475,6 +475,31 @@
     </div>
   </div>
 </div>
+
+<!-- 多行粘贴确认：可编辑 / 逐条预览 / 高危标注；出口：填入预输入 或 粘贴并执行 -->
+<div class="modal-layer paste-layer" id="pasteLayer" hidden>
+  <div class="paste-card" role="dialog" aria-modal="true" aria-labelledby="pasteTitle">
+    <div class="paste-head">
+      <span class="modal-dot"></span>
+      <span class="paste-title" id="pasteTitle">粘贴多行内容</span>
+      <span class="paste-stats" id="pasteStats"></span>
+      <button class="paste-x" type="button" data-paste-close aria-label="关闭">×</button>
+    </div>
+    <div class="paste-body">
+      <div class="paste-warn" id="pasteWarn" hidden></div>
+      <textarea class="paste-edit" id="pasteEdit" spellcheck="false" aria-label="待粘贴内容（可编辑）"></textarea>
+      <div class="paste-pv-head">执行预览 · 按行依次执行（空行与 # 注释行忽略）</div>
+      <ol class="paste-preview" id="pastePreview"></ol>
+    </div>
+    <div class="paste-foot">
+      <span class="paste-target" id="pasteTarget"></span>
+      <span class="grow"></span>
+      <button class="btn sm ghost" type="button" data-paste-close>取消</button>
+      <button class="btn sm" id="pasteToTerm" type="button">粘贴并执行</button>
+      <button class="btn sm primary" id="pasteToPre" type="button">填入预输入</button>
+    </div>
+  </div>
+</div>
 <input type="file" id="filePicker" multiple hidden/>
 <footer class="statusbar">
   <span class="item"><i class="dot"></i><b id="stState">就绪</b></span>

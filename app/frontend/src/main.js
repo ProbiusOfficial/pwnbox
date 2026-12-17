@@ -471,7 +471,11 @@ function activate(id) {
       p.floatWin.style.zIndex = String(++floatSeq + 40);
       p.floatWin.focus();
     }
-    if (p.term) p.term.focus();
+    if (p.term) {
+      // 预输入打开时焦点留在面板；焦点已在 pane 内（例如点击 textarea / 面板按钮）则不打扰光标位置
+      if (p.preOpen) { if (!p.el.contains(document.activeElement)) focusPreInput(p); }
+      else p.term.focus();
+    }
     else if (p.textarea) p.textarea.focus();
     if (p.type === 'term') syncConnStatus();
   }
@@ -480,7 +484,7 @@ function activate(id) {
 function paneHeader(p, meta = '') {
   return `<div class="pane-head">
     ${meta}
-    <span class="pane-tools"><button data-act="splitH" title="左右分屏 Ctrl+Shift+D">▤</button><button data-act="splitV" title="上下分屏 Ctrl+Shift+E">▥</button><button data-act="detach" title="拆出独立窗口">⧉</button><button data-act="close" title="关闭">×</button></span>
+    <span class="pane-tools"><button class="pane-pre-btn" data-act="preinput" type="button" title="预输入：多行编辑后推送（Enter 推送 · Shift+Enter 换行 · Esc 收起）"><i class="pre-dot"></i>预输入</button><button data-act="splitH" title="左右分屏 Ctrl+Shift+D">▤</button><button data-act="splitV" title="上下分屏 Ctrl+Shift+E">▥</button><button data-act="detach" title="拆出独立窗口">⧉</button><button data-act="close" title="关闭">×</button></span>
   </div>`;
 }
 
@@ -492,6 +496,7 @@ function bindPaneTools(p) {
       if (act === 'close') { confirmDirtyClose(p).then((ok) => { if (ok) closePane(p.id); }); }
       else if (act === 'splitH') splitPane(p, 'h');
       else if (act === 'splitV') splitPane(p, 'v');
+      else if (act === 'preinput') { activate(p.id); togglePreInput(p); }
       else p.detached ? p.floatWin.focus() : detachPane(p);
     });
   });
@@ -693,6 +698,466 @@ async function clipWriteText(text) {
 // 后端 writeFrame 单帧上限 1MB（app/app.go），超大粘贴分片写入。
 const PASTE_FRAME_CHUNK = 64 * 1024;
 
+// ---------- 终端输入增强：粘贴分流 / 多行粘贴确认 / 预输入 ----------
+// 边界：终端本体保持原生 PTY 直通（xterm 按键 → onData → TerminalInput 不变，不做本地行缓冲）。
+// 这里只在「写入 PTY 之前」加一层编辑与确认：
+//   · 单行粘贴 → term.paste() 直接入行（不自动执行，原生键盘交互照旧）
+//   · 多行粘贴 → 粘贴确认弹窗（可编辑 / 逐条预览 / 高危标注；出口：填入预输入 或 粘贴并执行）
+//   · 预输入面板 → 独立 textarea（不占用 xterm）；Enter 推送时一次性写入 PTY 并补回车执行
+const PRE_HISTORY_MAX = 50;
+const preHistory = [];
+let preHistCursor = -1;
+const pasteCtx = { paneId: null };
+
+function normalizeText(text) {
+  return String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+}
+
+function cmdLinesOf(text) {
+  return normalizeText(text).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+}
+
+function insertAtCursor(el, text) {
+  const v = el.value;
+  if (typeof el.selectionStart === 'number') {
+    const s = v.slice(0, el.selectionStart);
+    const e = v.slice(el.selectionEnd);
+    el.value = s + text + e;
+    const pos = s.length + text.length;
+    try { el.setSelectionRange(pos, pos); } catch (_) { /* ignore */ }
+  } else {
+    el.value = v + text;
+  }
+}
+
+// 危险命令分类：只用于粘贴确认弹窗里的提示，不拦截、不改写、不执行任何内容。
+const DANGER_RM_TARGETS = ['/', '/*', '~', '~/', '~/*', '$HOME', '/root', '/home', '/etc', '/usr', '/var', '/bin', '/sbin', '/boot', '/lib', '/opt', '/dev', '*'];
+function isDangerRm(c) {
+  const m = c.match(/\brm\s+([^;&|]+)/);
+  if (!m) return false;
+  const toks = m[1].trim().split(/\s+/);
+  const flags = toks.filter((t) => t.charAt(0) === '-');
+  if (!flags.some((f) => f === '--recursive' || /^-[a-zA-Z]*[rR]/.test(f))) return false;
+  return toks.filter((t) => t.charAt(0) !== '-').some((t) => DANGER_RM_TARGETS.includes(t) || t.includes('/*'));
+}
+const PASTE_DANGER_RULES = [
+  (c) => /\bmkfs(\.[a-z0-9]+)?\b/i.test(c),
+  (c) => /\bdd\b[^;&|]*\bof=\/dev\//i.test(c),
+  (c) => /(?:^|[^0-9])>\s*\/dev\/(?:sd|nvme|hd|vd|mmcblk)/i.test(c),
+  (c) => /\bchmod\s+(?:-\w+\s+)*777\s+\/(?:\s|$)/.test(c),
+  (c) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(c),
+  isDangerRm,
+];
+const PASTE_WARN_RULES = [
+  (c) => /\brm\s+/.test(c),
+  (c) => /\b(curl|wget)\b[^|;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i.test(c),
+  (c) => /\b(chmod|chown)\b[^;&|]*\s-R\b/.test(c),
+  (c) => /\b(shutdown|reboot|halt|poweroff)\b/.test(c),
+  (c) => /\b(kill(all)?|pkill)\s+-9\b/.test(c),
+  (c) => /\bchmod\b[^;&|]*\s777\b/.test(c),
+  (c) => /:\s*\(\)\s*\{/.test(c),
+];
+function classifyPasteLine(cmd) {
+  const c = String(cmd || '').trim();
+  if (PASTE_DANGER_RULES.some((fn) => fn(c))) return 'danger';
+  if (PASTE_WARN_RULES.some((fn) => fn(c))) return 'warn';
+  return 'ok';
+}
+
+function rememberPreHistory(text) {
+  const t = normalizeText(text).replace(/\s+$/, '');
+  if (!t) return;
+  if (preHistory[preHistory.length - 1] !== t) preHistory.push(t);
+  while (preHistory.length > PRE_HISTORY_MAX) preHistory.shift();
+  preHistCursor = -1;
+}
+
+// 将整段命令文本一次性写入 PTY 并执行（粘贴并执行 / 预输入推送共用）。
+// bracketed paste 开启时 term.paste 只把内容插入行编辑缓冲，需再单独发一个裸回车触发执行；
+// 未开启时 term.paste 内的换行会逐条执行，末行仍需同一个裸回车提交。两种模式统一为「粘贴 + \r」。
+async function sendTextToPty(p, text, opts = {}) {
+  if (!p || p.type !== 'term' || p.closing || !p.term) return false;
+  const t = normalizeText(text).replace(/\s+$/, '');
+  if (!t.trim()) return false;
+  if (opts.record !== false) rememberPreHistory(t);
+  p.term.focus();
+  p.term.paste(t);
+  // 等 paste 产生的 onData → TerminalInput 落地，再发回车，避免两条写入乱序
+  try { await p.lastInputPromise; } catch (_) { /* onData 已报错 */ }
+  if (p.closing || !p.term) return false;
+  try {
+    await api.TerminalInput(p.id, '\r');
+  } catch (err) {
+    if (!p.closing) toast('推送失败：' + (err?.message || err), 'error');
+    return false;
+  }
+  return true;
+}
+
+// 粘贴入口分流：预输入打开 → 进编辑器；单行 → 直接入行；多行 → 粘贴确认弹窗。
+function routeTermPaste(p, raw) {
+  if (!p || p.type !== 'term' || p.closing || !p.term) return;
+  const text = normalizeText(raw);
+  if (!text) return;
+  if (p.preOpen) {
+    insertPreInput(p, text, true);
+    focusPreInput(p);
+    return;
+  }
+  const trimmed = text.replace(/\n+$/, '');
+  if (trimmed.indexOf('\n') !== -1) {
+    openPasteConfirm(p, text);
+    return;
+  }
+  if (!trimmed) return;
+  pasteIntoTermLine(p, trimmed);
+}
+
+function pasteIntoTermLine(p, text) {
+  if (!p || !p.term || p.closing) return;
+  p.term.focus();
+  if (text.length <= PASTE_FRAME_CHUNK * 4) {
+    p.term.paste(text);
+  } else {
+    for (let i = 0; i < text.length;) {
+      let end = Math.min(i + PASTE_FRAME_CHUNK, text.length);
+      const c = text.charCodeAt(end - 1);
+      if (c >= 0xd800 && c <= 0xdbff && end < text.length) end += 1; // 不拆代理对
+      p.term.paste(text.slice(i, end));
+      i = end;
+    }
+  }
+  toast('已粘贴到终端输入行（未执行）', 'ok');
+}
+
+/* ---- 多行粘贴确认弹窗 ---- */
+function pasteTargetPane() {
+  const p = pasteCtx.paneId ? paneById(pasteCtx.paneId) : null;
+  return p && p.type === 'term' && !p.closing ? p : null;
+}
+
+function openPasteConfirm(p, raw) {
+  const layer = $('#pasteLayer');
+  if (!layer || !p) return;
+  pasteCtx.paneId = p.id;
+  $('#pasteEdit').value = normalizeText(raw).replace(/\s+$/, '');
+  $('#pasteTarget').textContent = '目标 ' + (p.title || 'shell') + (p.cwd ? ' · ' + p.cwd : '');
+  renderPasteConfirm();
+  layer.hidden = false;
+  const edit = $('#pasteEdit');
+  requestAnimationFrame(() => {
+    edit.focus();
+    try { edit.setSelectionRange(edit.value.length, edit.value.length); } catch (_) { /* ignore */ }
+    edit.scrollTop = 0;
+  });
+}
+
+function closePasteConfirm(restoreFocus = true) {
+  const layer = $('#pasteLayer');
+  if (!layer || layer.hidden) { pasteCtx.paneId = null; return; }
+  layer.hidden = true;
+  const p = pasteTargetPane();
+  pasteCtx.paneId = null;
+  if (!restoreFocus || !p) return;
+  if (p.preOpen) focusPreInput(p);
+  else if (p.term) p.term.focus();
+}
+
+function renderPasteConfirm() {
+  const layer = $('#pasteLayer');
+  if (!layer) return;
+  const edit = $('#pasteEdit');
+  const statsEl = $('#pasteStats');
+  const warnEl = $('#pasteWarn');
+  const previewEl = $('#pastePreview');
+  const toPre = $('#pasteToPre');
+  const toTerm = $('#pasteToTerm');
+  if (!edit || !statsEl || !warnEl || !previewEl || !toPre || !toTerm) return;
+
+  const text = normalizeText(edit.value);
+  const rawLines = text.split('\n');
+  const cmds = [];
+  let ignored = 0;
+  rawLines.forEach((raw, i) => {
+    const c = raw.trim();
+    if (!c || c.startsWith('#')) { ignored += 1; return; }
+    cmds.push({ no: i + 1, text: c, kind: classifyPasteLine(c) });
+  });
+  let dangerN = 0, warnN = 0;
+  cmds.forEach((x) => { if (x.kind === 'danger') dangerN += 1; else if (x.kind === 'warn') warnN += 1; });
+
+  statsEl.textContent = cmds.length + ' 条命令 · ' + text.length + ' 字符' + (ignored ? ' · 忽略 ' + ignored + ' 行' : '');
+
+  if (dangerN || warnN) {
+    warnEl.hidden = false;
+    warnEl.className = 'paste-warn' + (dangerN ? ' danger' : '');
+    const parts = [];
+    if (dangerN) parts.push('<b>检测到 ' + dangerN + ' 条高危命令</b>');
+    if (warnN) parts.push((dangerN ? '另有 ' : '') + warnN + ' 条需注意');
+    warnEl.innerHTML = '<span class="pw-ic">' + (dangerN ? '⚠' : '!') + '</span><span>' + parts.join('，') + '。' +
+      (dangerN ? '建议先「填入预输入」核对，再推送。' : '确认无误后再执行。') + '</span>';
+  } else {
+    warnEl.hidden = true;
+  }
+
+  if (!cmds.length) {
+    previewEl.innerHTML = '<li class="pv-empty">没有可执行的命令（空行与 # 注释行会被忽略）</li>';
+  } else {
+    previewEl.innerHTML = cmds.map((x) => {
+      const tag = x.kind === 'danger' ? '<span class="pv-tag danger">高危</span>'
+        : x.kind === 'warn' ? '<span class="pv-tag warn">注意</span>' : '';
+      const cls = x.kind === 'danger' ? ' is-danger' : x.kind === 'warn' ? ' is-warn' : '';
+      return '<li class="pv-item' + cls + '"><span class="pv-no">' + x.no + '</span><code class="pv-cmd">' + esc(x.text) + '</code>' + tag + '</li>';
+    }).join('');
+  }
+
+  toPre.disabled = !text.trim();
+  toTerm.disabled = !cmds.length;
+  toTerm.textContent = cmds.length ? '粘贴并执行（' + cmds.length + ' 条）' : '粘贴并执行';
+  toTerm.classList.toggle('danger-outline', dangerN > 0);
+}
+
+function bindPasteConfirm() {
+  const layer = $('#pasteLayer');
+  if (!layer) return;
+  const edit = $('#pasteEdit');
+  layer.addEventListener('mousedown', (e) => { if (e.target === layer) closePasteConfirm(true); });
+  layer.querySelectorAll('[data-paste-close]').forEach((b) => b.addEventListener('click', () => closePasteConfirm(true)));
+  edit.addEventListener('input', renderPasteConfirm);
+  $('#pasteToPre').addEventListener('click', () => {
+    const p = pasteTargetPane();
+    const text = edit.value;
+    if (!p) { closePasteConfirm(false); return; }
+    if (!text.trim()) { toast('没有可填入的内容', ''); return; }
+    closePasteConfirm(false);
+    openPreInput(p, text);
+    toast('已填入预输入，编辑后 Enter 推送', 'ok');
+  });
+  $('#pasteToTerm').addEventListener('click', () => {
+    const p = pasteTargetPane();
+    const text = edit.value;
+    if (!p) { closePasteConfirm(false); return; }
+    const lines = cmdLinesOf(text);
+    if (!lines.length) { toast('没有可执行的命令', ''); return; }
+    closePasteConfirm(false);
+    sendTextToPty(p, text);
+    toast('已粘贴并执行 ' + lines.length + ' 条命令', 'ok');
+  });
+  // 捕获阶段：Esc 关闭、Tab 锁在弹窗内，避免按键漏给 xterm / 全局快捷键
+  document.addEventListener('keydown', (e) => {
+    if (layer.hidden) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePasteConfirm(true); return; }
+    if (e.key !== 'Tab') return;
+    const items = [edit, $('#pasteToPre'), $('#pasteToTerm'), layer.querySelector('[data-paste-close]')].filter(Boolean);
+    const i = items.indexOf(document.activeElement);
+    e.preventDefault();
+    const step = e.shiftKey ? -1 : 1;
+    items[(i + step + items.length) % items.length]?.focus();
+  }, true);
+}
+
+/* ---- 预输入面板（每终端 pane 一个） ---- */
+function focusPreInput(p, toEnd = true) {
+  if (!p || !p.preArea) return;
+  try {
+    p.preArea.focus();
+    if (toEnd) {
+      const n = p.preArea.value.length;
+      p.preArea.setSelectionRange(n, n);
+    }
+  } catch (_) { /* ignore */ }
+}
+
+function insertPreInput(p, text, atCursor = false) {
+  if (!p || !p.preArea) return;
+  if (atCursor) insertAtCursor(p.preArea, normalizeText(text));
+  else p.preArea.value += normalizeText(text);
+  p.preHistCursor = -1;
+  syncPreInput(p);
+}
+
+function schedulePaneFit(p) {
+  if (!p || !p.term) return;
+  if (p._preFitRaf) cancelAnimationFrame(p._preFitRaf);
+  p._preFitRaf = requestAnimationFrame(() => {
+    p._preFitRaf = 0;
+    if (!p.term || p.closing) return;
+    fitTerm(p.term, p.el);
+    p.term.refresh(0, p.term.rows - 1);
+  });
+}
+
+function syncPreInput(p) {
+  if (!p || !p.preArea || !p.preEl) return;
+  const a = p.preArea;
+  a.style.height = 'auto';
+  const sh = a.scrollHeight;
+  const maxH = 160;
+  const h = Math.min(Math.max(sh, 34), maxH);
+  a.style.height = h + 'px';
+  a.style.overflowY = sh > maxH ? 'auto' : 'hidden';
+  if (p.preStats) {
+    const v = a.value;
+    p.preStats.textContent = !v.trim() ? '空' : (v.split('\n').length + ' 行 · ' + v.length + ' 字符');
+  }
+  if (p.preBtn) p.preBtn.classList.toggle('has-draft', !!a.value.trim());
+  if (!p.preOpen) return;
+  const panelH = p.preEl.offsetHeight;
+  if (p._preH !== panelH) {
+    p._preH = panelH;
+    p.el.style.setProperty('--pre-h', panelH + 'px');
+    schedulePaneFit(p);
+  }
+}
+
+function openPreInput(p, prefill) {
+  if (!p || p.type !== 'term' || p.closing || !p.preEl) return;
+  if (paneById(p.id) && activeId !== p.id) activate(p.id);
+  if (prefill != null) p.preArea.value = normalizeText(prefill);
+  p.preOpen = true;
+  p.preHistCursor = -1;
+  p.preEl.hidden = false;
+  p.el.classList.add('pre-open');
+  if (p.preBtn) p.preBtn.classList.add('on');
+  p._preH = -1;
+  syncPreInput(p);
+  focusPreInput(p);
+}
+
+function closePreInput(p, opts = {}) {
+  if (!p || !p.preOpen) return;
+  p.preOpen = false;
+  p.preEl.hidden = true;
+  p.el.classList.remove('pre-open');
+  if (p.preBtn) {
+    p.preBtn.classList.remove('on');
+    p.preBtn.classList.toggle('has-draft', !!(p.preArea && p.preArea.value.trim()));
+  }
+  p.el.style.removeProperty('--pre-h');
+  p._preH = -1;
+  schedulePaneFit(p);
+  if (opts.focus !== false && p.term) p.term.focus();
+}
+
+function togglePreInput(p) {
+  if (!p) return;
+  if (p.preOpen) closePreInput(p);
+  else openPreInput(p);
+}
+
+function navigatePreHistory(p, dir) {
+  if (!preHistory.length || !p || !p.preArea) return;
+  let idx = preHistCursor;
+  if (idx === -1) {
+    if (dir > 0) return;
+    idx = preHistory.length - 1;
+  } else {
+    idx += dir;
+    if (idx >= preHistory.length) {
+      preHistCursor = -1;
+      p.preArea.value = '';
+      syncPreInput(p);
+      return;
+    }
+    if (idx < 0) idx = 0;
+  }
+  preHistCursor = idx;
+  p.preArea.value = preHistory[idx];
+  syncPreInput(p);
+  try { p.preArea.setSelectionRange(p.preArea.value.length, p.preArea.value.length); } catch (_) { /* ignore */ }
+}
+
+function pushPreInput(p) {
+  if (!p || !p.preArea || !p.term) return;
+  const text = normalizeText(p.preArea.value).replace(/\s+$/, '');
+  if (!text.trim()) { toast('预输入为空，没有可推送的内容', ''); return; }
+  const lines = cmdLinesOf(text);
+  if (!lines.length) { toast('只有注释行，没有可执行的命令', ''); return; }
+  p.preArea.value = '';
+  closePreInput(p, { focus: false });
+  syncPreInput(p);
+  sendTextToPty(p, text);
+}
+
+function bindTerminalInput(p) {
+  const pre = $('.preinput', p.el);
+  const area = $('.preinput-area', pre);
+  if (!pre || !area) return;
+  p.preEl = pre;
+  p.preArea = area;
+  p.preStats = $('.preinput-stats', pre);
+  p.preBtn = $('.pane-pre-btn', p.el);
+  p.preOpen = false;
+  p.preHistCursor = -1;
+
+  area.addEventListener('input', () => {
+    p.preHistCursor = -1;
+    syncPreInput(p);
+  });
+  area.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePreInput(p); return; }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); pushPreInput(p); return; }
+    const key = String(e.key || '').toLowerCase();
+    const pasteMod = ((e.ctrlKey && !e.altKey && !e.metaKey) || (e.metaKey && !e.altKey && !e.ctrlKey)) && key === 'v'
+      || (!e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey && key === 'insert');
+    if (pasteMod) {
+      e.preventDefault();
+      e.stopPropagation();
+      pasteFromClipboardInto(p);
+      return;
+    }
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (area.value.indexOf('\n') !== -1) return; // 多行时 ↑↓ 正常移动光标
+      if (e.key === 'ArrowUp') {
+        if (area.value === '' || p.preHistCursor !== -1) { e.preventDefault(); navigatePreHistory(p, -1); }
+      } else if (p.preHistCursor !== -1) {
+        e.preventDefault();
+        navigatePreHistory(p, 1);
+      }
+    }
+  });
+  pre.querySelectorAll('[data-pre]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const kind = btn.dataset.pre;
+      if (kind === 'push') pushPreInput(p);
+      else if (kind === 'close') closePreInput(p);
+      else if (kind === 'paste') pasteFromClipboardInto(p);
+    });
+  });
+  // 预输入打开时点击终端（焦点落到 xterm）→ 自动收起面板回到原生直通，草稿仍保留在「预输入」按钮上
+  p.el.addEventListener('focusin', (e) => {
+    if (!p.preOpen) return;
+    if (e.target && e.target.closest && e.target.closest('.xterm')) closePreInput(p, { focus: false });
+  }, true);
+  // 原生 paste 兜底（右键菜单 / 系统「粘贴」等未经过键位拦截的入口）。
+  // 预输入 textarea 内保持原生粘贴，input 事件会同步高度与统计。
+  p.el.addEventListener('paste', (e) => {
+    if (e.target === p.preArea) return;
+    const text = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+    if (!text) return;
+    e.preventDefault();
+    e.stopPropagation();
+    routeTermPaste(p, text);
+  }, true);
+}
+
+async function pasteFromClipboardInto(p) {
+  if (!p || !p.term || p.closing) return;
+  let text = '';
+  try {
+    text = await clipReadText();
+  } catch (err) {
+    toast('粘贴失败：' + (err?.message || err), 'error');
+    return;
+  }
+  if (!text || typeof text !== 'string' || !p.term || p.closing) return;
+  routeTermPaste(p, text);
+}
+
+bindPasteConfirm();
+
 function bindTerminalClipboard(p) {
   const isWin = hostPlatform === 'windows';
   const isMac = hostPlatform === 'darwin';
@@ -719,20 +1184,8 @@ function bindTerminalClipboard(p) {
       return;
     }
     if (!text || typeof text !== 'string' || !p.term || p.closing) return;
-    const term = p.term;
-    term.focus();
-    // term.paste() 会做换行归一化（\r?\n → \r）、bracketed paste 包裹，再经 onData → TerminalInput。
-    if (text.length <= PASTE_FRAME_CHUNK * 4) {
-      term.paste(text);
-      return;
-    }
-    for (let i = 0; i < text.length;) {
-      let end = Math.min(i + PASTE_FRAME_CHUNK, text.length);
-      const c = text.charCodeAt(end - 1);
-      if (c >= 0xd800 && c <= 0xdbff && end < text.length) end += 1; // 不拆代理对
-      term.paste(text.slice(i, end));
-      i = end;
-    }
+    // 单行直接入行、多行进入粘贴确认弹窗、预输入打开时进入编辑框
+    routeTermPaste(p, text);
   };
 
   // 单层捕获阶段拦截：命中的组合 preventDefault + stopPropagation，事件到不了 xterm 的隐藏 textarea，
@@ -778,12 +1231,34 @@ async function createTerminal(title = 'shell', cwd = currentDir, startup = '', o
   el.className = 'pane term-wrap';
   el.innerHTML = paneHeader({ id },
     `<span class="pane-path" title="${esc(cwd)}">${esc(cwd)}</span><span class="pane-meta">UTF-8</span><span class="pane-meta">PTY</span>`) +
-    '<div class="term-host"></div><div class="drop-overlay"><span>放到当前目录</span></div>';
+    '<div class="term-host"></div>' +
+    `<div class="preinput" hidden>
+      <div class="preinput-row">
+        <span class="preinput-prompt" aria-hidden="true">›</span>
+        <textarea class="preinput-area" rows="1" spellcheck="false" autocomplete="off" placeholder="预输入命令，可多行编辑后推送（Enter 推送 · Shift+Enter 换行 · Esc 收起）" aria-label="预输入命令"></textarea>
+        <div class="preinput-actions">
+          <button class="pbtn" data-pre="paste" type="button" title="读取剪贴板并插入预输入">粘贴</button>
+          <button class="pbtn primary" data-pre="push" type="button" title="推送到终端（Enter）">推送</button>
+          <button class="pbtn ghost" data-pre="close" type="button" title="收起（草稿保留）">收起</button>
+        </div>
+      </div>
+      <div class="preinput-foot">
+        <span><kbd>Enter</kbd> 推送</span>
+        <span><kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</span>
+        <span><kbd>Esc</kbd> 收起</span>
+        <span><kbd>↑</kbd><kbd>↓</kbd> 历史</span>
+        <span class="preinput-stats"></span>
+      </div>
+    </div>` +
+    '<div class="drop-overlay"><span>放到当前目录</span></div>';
   const overlay = $('.drop-overlay', el);
   const p = {
     id, el, type: 'term', title, cwd, startup, pendingStartup: startup || '',
     startupTimer: null, activeNonce: null, attachAttempt: null, attachInFlightAttempt: null,
     detached: false, floatWin: null, gid: null, pathEl: $('.pane-path', el),
+    preEl: null, preArea: null, preStats: null, preBtn: null,
+    preOpen: false, preHistCursor: -1, _preH: -1, _preFitRaf: 0,
+    lastInputPromise: null,
   };
   panes.push(p);
   bindPaneTools(p);
@@ -803,6 +1278,7 @@ async function createTerminal(title = 'shell', cwd = currentDir, startup = '', o
   p.term.open($('.term-host', el));
 
   bindTerminalClipboard(p);
+  bindTerminalInput(p);
 
   // bash 的 PROMPT_COMMAND 会发 OSC 7，让文件树跟随终端 cd。
   if (p.term.parser?.registerOscHandler) {
@@ -818,7 +1294,8 @@ async function createTerminal(title = 'shell', cwd = currentDir, startup = '', o
 
   p.term.onData((data) => {
     if (p.closing || !p.term) return;
-    api.TerminalInput(id, data).catch((err) => {
+    // 记录本次写入的 Promise，供「推送 / 粘贴并执行」在补发回车前等待写入落地
+    p.lastInputPromise = api.TerminalInput(id, data).catch((err) => {
       if (!p.closing && p.term) p.term.write(`\r\n\x1b[31m${err}\x1b[0m\r\n`);
     });
   });
@@ -1217,6 +1694,13 @@ function disposeTerminal(p) {
   p.activeNonce = null;
   p.attachInFlight = false;
   p.attachInFlightAttempt = null;
+  p.preOpen = false;
+  if (p._preFitRaf) { cancelAnimationFrame(p._preFitRaf); p._preFitRaf = 0; }
+  if (pasteCtx.paneId === p.id) {
+    const layer = $('#pasteLayer');
+    if (layer) layer.hidden = true;
+    pasteCtx.paneId = null;
+  }
   const term = p.term;
   p.term = null;
   if (term?.dispose) {
@@ -2076,6 +2560,7 @@ $('#splitV').addEventListener('click', () => splitPane(activePane(), 'v'));
 // 分屏快捷键：document 捕获阶段拦截，避免被 xterm 当成普通按键发给 PTY
 document.addEventListener('keydown', (e) => {
   if (!e.ctrlKey || !e.shiftKey || e.altKey) return;
+  if (!$('#modalLayer').hidden || !$('#pasteLayer').hidden) return;
   const k = e.key.toLowerCase();
   if (k === 'd' || k === 'e') {
     e.preventDefault();
