@@ -86,6 +86,9 @@ type ManifestComponent struct {
 	OS   string `json:"os,omitempty"`
 	Arch string `json:"arch,omitempty"`
 
+	// Incremental 是 image 组件可选的增量层更新描述（schema 4 扩展字段）。
+	Incremental *ManifestIncremental `json:"incremental,omitempty"`
+
 	manifestSchema int
 }
 
@@ -1308,6 +1311,14 @@ func validateManifestComponentPaths(comp *ManifestComponent) error {
 		}
 		seen[clean] = true
 	}
+	if inc := comp.Incremental; inc != nil {
+		if !manifestRelativePathOK(inc.Asset) || strings.ContainsAny(inc.Asset, "/\\") {
+			return fmt.Errorf("组件 %s 的增量层路径非法：%s", comp.ID, inc.Asset)
+		}
+		if strings.TrimSpace(inc.From) == "" || inc.Size <= 0 || len(strings.TrimSpace(inc.Sha256)) != 64 {
+			return fmt.Errorf("组件 %s 的增量元数据非法", comp.ID)
+		}
+	}
 	return nil
 }
 
@@ -1700,6 +1711,17 @@ func (a *App) FetchComponent(id string) error {
 	_, dataDir := componentRoots()
 	if dataDir == "" {
 		return errors.New("无法定位数据目录")
+	}
+	// image 组件带增量层描述时，先尝试只下载新增的一层、本地合成并导入；
+	// 条件不满足或任一步失败都会回退到下面的完整镜像下载。
+	if comp.ID == "image" && comp.Incremental != nil {
+		free, _ := diskSpace(dataDir)
+		if free <= 0 || free >= comp.Size+256<<20 {
+			if a.tryFetchImageIncremental(comp, dataDir) {
+				return nil
+			}
+			a.emitComp(id, "download", 0, "增量更新不可用，回退完整镜像下载")
+		}
 	}
 	if free, _ := diskSpace(dataDir); free > 0 {
 		// 下载包 + 解开后的占用，留 256MB 余量

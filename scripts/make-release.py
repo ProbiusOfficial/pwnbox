@@ -389,6 +389,28 @@ def process_component(cid, version, tier, required, kind, target,
 # ---------- 补丁 ----------
 
 
+def image_asset_name(image_version):
+    """版本化的镜像资产名（r4 起）：pwnbox-pwn-<image_version>.oci.tar。"""
+    return "pwnbox-pwn-{}.oci.tar".format(image_version)
+
+
+def snapshot_image_incremental(image_version, image_digest):
+    """从嵌入清单快照里取同版本 image 节点的增量元数据（增量层更新用）。"""
+    snap = load_json(os.path.join(ROOT, "app", "manifest_snapshot.json"), None)
+    if not isinstance(snap, dict):
+        return None
+    components = (((snap.get("channels") or {}).get("windows-amd64") or {})
+                  .get("components") or snap.get("components") or [])
+    for node in components:
+        if not isinstance(node, dict) or node.get("id") != "image":
+            continue
+        if (node.get("version") == image_version and
+                str(node.get("sha256", "")).lower() == str(image_digest).lower() and
+                isinstance(node.get("incremental"), dict)):
+            return copy.deepcopy(node["incremental"])
+    return None
+
+
 def sync_release_outputs(app_path):
     """把主程序与发布清单原子同步到 out/release。"""
     paths.ensure(paths.RELEASE)

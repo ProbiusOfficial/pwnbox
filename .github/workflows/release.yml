@@ -991,11 +991,14 @@ jobs:
           for cid, component_version in (("runtime", runtime_version), ("qemu", qemu_version)):
               if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", component_version):
                   raise SystemExit(f"invalid previous {cid} version: {component_version!r}")
+          previous_image = by_id["image"]
           expected = {
               "runtime": (runtime_version, f"pwnbox-runtime-{runtime_version}-win64.zip", "zip", "install"),
               "qemu": (qemu_version, f"pwnbox-qemu-{qemu_version}-win64.zip", "zip", "data"),
               "kernel": (versions["kernel"], f"pwnbox-kernel-{versions['kernel']}.zip", "zip", "data"),
-              "image": (versions["image"], "pwnbox-pwn-ubuntu24.oci.tar", "file", "data/incoming"),
+              # 镜像版本可以随本次发布更新：上一版节点按它自己的 version/asset 校验。
+              "image": (str(previous_image.get("version") or ""),
+                        str(previous_image.get("asset") or ""), "file", "data/incoming"),
           }
 
           def validate_node(cid, node):
@@ -1088,9 +1091,33 @@ jobs:
           verify_zip("kernel", kernel_destination)
           au.atomic_link_or_copy(downloaded["qemu"], components_out / by_id["qemu"]["asset"])
           au.atomic_link_or_copy(downloaded["kernel"], components_out / by_id["kernel"]["asset"])
-          au.atomic_link_or_copy(downloaded["image"], stage / "assets" / by_id["image"]["asset"])
           shutil.copy2("LICENSE", stage / "LICENSE")
           shutil.copy2("NOTICE", stage / "NOTICE")
+          # 新版镜像与增量层包：由 previous release 上的额外资产提供（发版前预置）。
+          # 旧 release 的 manifest / 旧镜像资产保持不动，旧版本客户端不会被触发整包下载。
+          snap = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          snap_components = (((snap.get("channels") or {}).get("windows-amd64") or {})
+                             .get("components") or snap.get("components") or [])
+          snap_image = next((n for n in snap_components
+                             if isinstance(n, dict) and n.get("id") == "image"), None)
+          if snap_image is None:
+              raise SystemExit("embedded snapshot lacks image component")
+          if snap_image.get("asset") != f"pwnbox-pwn-{versions['image']}.oci.tar":
+              raise SystemExit("embedded snapshot image asset differs from components.json")
+          new_image_asset = snap_image["asset"]
+          new_layer = snap_image.get("incremental") or {}
+          extra_assets = [(new_image_asset, snap_image["size"], snap_image["sha256"])]
+          if new_layer.get("asset"):
+              extra_assets.append((new_layer["asset"], new_layer["size"], new_layer["sha256"]))
+          extra_dir = Path("out/component-assets")
+          for name, size, digest in extra_assets:
+              verify_remote(name, size, digest)
+              target = download(name, destination=extra_dir)
+              au.verify_file(target, size, digest)
+          au.atomic_link_or_copy(extra_dir / new_image_asset, stage / "assets" / new_image_asset)
+          if new_layer.get("asset"):
+              au.atomic_link_or_copy(extra_dir / new_layer["asset"],
+                                     Path("out/release") / new_layer["asset"])
           if target_version != previous_version:
               au.atomic_link_or_copy(downloaded["pwnbox.exe"], "out/state/old-pwnbox.exe")
           else:
@@ -1183,9 +1210,24 @@ jobs:
               "windows-amd64", "windows-arm64", "darwin-amd64", "darwin-arm64",
               "linux-amd64", "linux-arm64",
           ]
+          locked_snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
+          locked_components = ((locked_snapshot.get("channels") or {})
+                               .get("windows-amd64") or {}).get("components")
+          locked_image = next((copy.deepcopy(n) for n in (locked_components or [])
+                               if isinstance(n, dict) and n.get("id") == "image"), None)
+          if locked_image is None:
+              raise SystemExit("embedded snapshot lacks image component")
+
           for cid in ("qemu", "kernel", "image"):
               previous_node = copy.deepcopy(previous["components"][cid])
-              if cid == "qemu" and previous_node["version"] != versions[cid]:
+              if cid == "image":
+                  # 镜像版本可随本次发布更新：节点以嵌入快照为准，文件来自预置的新镜像资产。
+                  node = locked_image
+                  if node.get("version") != versions[cid]:
+                      raise SystemExit("embedded snapshot image version differs from components.json")
+                  source = Path("out/stage/assets") / node["asset"]
+                  au.verify_file(source, node["size"], node["sha256"])
+              elif cid == "qemu" and previous_node["version"] != versions[cid]:
                   entries = []
                   for full, relative in au.iter_files(Path("out/stage") / "qemu"):
                       entries.append({
@@ -1221,16 +1263,10 @@ jobs:
                   if node["version"] != versions[cid]:
                       raise SystemExit(f"{cid} version changed without a seeded Windows component")
                   source = Path("out/components") / node["asset"]
-                  if cid == "image":
-                      source = Path("out/stage/assets") / node["asset"]
                   au.verify_file(source, node["size"], node["sha256"])
               node["platforms"] = shared_platforms if cid in ("kernel", "image") else ["windows-amd64"]
               node.pop("source", None)
               components.append(node)
-
-          locked_snapshot = json.loads(Path("app/manifest_snapshot.json").read_text(encoding="utf-8"))
-          locked_components = ((locked_snapshot.get("channels") or {})
-                               .get("windows-amd64") or {}).get("components")
 
           def component_content_identity(node):
               return {
@@ -1662,7 +1698,7 @@ jobs:
               "runtime": (versions["runtime"], f"pwnbox-runtime-{versions['runtime']}-win64.zip", "zip", "install"),
               "qemu": (versions["qemu"], f"pwnbox-qemu-{versions['qemu']}-win64.zip", "zip", "data"),
               "kernel": (versions["kernel"], f"pwnbox-kernel-{versions['kernel']}.zip", "zip", "data"),
-              "image": (versions["image"], "pwnbox-pwn-ubuntu24.oci.tar", "file", "data/incoming"),
+              "image": (versions["image"], f"pwnbox-pwn-{versions['image']}.oci.tar", "file", "data/incoming"),
           }
           by_id = {node["id"]: node for node in components}
           for cid, node in by_id.items():
@@ -1673,9 +1709,11 @@ jobs:
               return {key: value for key, value in node.items()
                       if key not in ("source", "platforms")}
 
-          for cid in ("kernel", "image"):
-              if reusable_identity(by_id[cid]) != reusable_identity(previous["components"][cid]):
-                  raise SystemExit(f"reused {cid} manifest node changed")
+          if reusable_identity(by_id["kernel"]) != reusable_identity(previous["components"]["kernel"]):
+              raise SystemExit("reused kernel manifest node changed")
+          if (by_id["image"]["version"] == previous["components"]["image"]["version"]
+                  and reusable_identity(by_id["image"]) != reusable_identity(previous["components"]["image"])):
+              raise SystemExit("reused image manifest node changed")
           if (by_id["qemu"]["version"] == previous["components"]["qemu"]["version"]
                   and reusable_identity(by_id["qemu"]) != reusable_identity(previous["components"]["qemu"])):
               raise SystemExit("qemu changed without a component version bump")
@@ -1689,9 +1727,11 @@ jobs:
                   name or "") for name in patch_names):
               raise SystemExit(f"non-canonical Windows patch set: {patch_names}")
           artifact_names = [item.get("name") for item in index.get("files") or []]
+          image_layer_asset = (by_id["image"].get("incremental") or {}).get("asset")
           required_names = {
               "manifest.json", "pwnbox.exe", f"pwnbox-full-setup-{version}-win64.exe",
               "SHA256SUMS.txt", *(node["asset"] for node in components),
+              *([image_layer_asset] if image_layer_asset else []),
               *(node["app"]["asset"] for key, node in channels.items() if key != "windows-amd64"),
               *(node["bundles"]["full"]["asset"] for key, node in channels.items()
                 if key != "windows-amd64"),

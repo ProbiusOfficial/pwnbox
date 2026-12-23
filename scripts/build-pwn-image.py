@@ -34,6 +34,7 @@ EXPORT_EXE = os.path.join(ROOT, ".export-layer.exe")
 LAYER = os.path.join(ROOT, "pwn-layer.tar.gz")
 ARCHIVE = os.path.join(ROOT, "pwnbox-pwn-ubuntu24.oci.tar")
 ARCHIVE_V2 = os.path.join(ROOT, "pwnbox-pwn-ubuntu24.v2.oci.tar")
+ARCHIVE_V3 = os.path.join(ROOT, "pwnbox-pwn-ubuntu24.v3.oci.tar")
 # PWNBOX_HOME 可指向任意数据目录（便携安装的 <安装位置>\data 也适用）；
 # 不设时退回旧的 ~/.helloctf。
 HOME_DIR = os.environ.get("PWNBOX_HOME") or os.path.join(os.path.expanduser("~"), ".helloctf")
@@ -46,6 +47,10 @@ VM_JSON = os.path.join(HOME_DIR, "vms", "helloctf-vm.json")
 SNAPSHOT = "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/5/fs"
 EXCLUDES = (
     "--exclude=./root/.cache "
+    "--exclude=./root/workspace --exclude=./root/workspace/* "
+    "--exclude=./root/workspace-backup-* --exclude=./root/reset_workspace.sh "
+    "--exclude=./root/.bash_history "
+    "--exclude=./tmp --exclude=./var/tmp --exclude=./var/log "
     "--exclude=./opt/pwndbg/.git --exclude=./opt/pwndbg/tests --exclude=./opt/pwndbg/docs "
     "--exclude=./var/cache/apt --exclude=./var/lib/apt/lists"
 )
@@ -78,7 +83,7 @@ def sha_file(p):
     return h.hexdigest(), os.path.getsize(p)
 
 
-def step_export():
+def step_export(snapshot_src=SNAPSHOT):
     vm = json.load(open(VM_JSON))
     addr = "127.0.0.1:%d" % vm["agent_port"]
     tok = vm["agent_token"]
@@ -89,9 +94,9 @@ def step_export():
     env = os.environ.copy()
     env["MSYS_NO_PATHCONV"] = "1"
     env["MSYS2_ARG_CONV_EXCL"] = "*"
-    cmd = [EXPORT_EXE, "-addr", addr, "-token", tok, "-src", SNAPSHOT,
+    cmd = [EXPORT_EXE, "-addr", addr, "-token", tok, "-src", snapshot_src,
            "-out", LAYER, "-tar-args", EXCLUDES, "-timeout", "1800"]
-    print("exporting guest layer via gRPC stream ...")
+    print("exporting guest layer via gRPC stream (src=%s) ..." % snapshot_src)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
 
@@ -161,13 +166,13 @@ def step_build_archive():
     print("archive=%s size=%d" % (ARCHIVE, os.path.getsize(ARCHIVE)))
 
 
-def step_load():
+def step_load(archive_path=ARCHIVE):
     # remove stale index so load doesn't hit tag conflict
     for sub in ("manifests", "index"):
         p = os.path.join(IMAGES, sub, "pwnbox", "ubuntu24.json")
         if os.path.exists(p):
             os.remove(p)
-    with open(ARCHIVE, "rb") as f:
+    with open(archive_path, "rb") as f:
         data = f.read()
     req = urllib.request.Request(BASE + "/v1/images/load?tag=" + REF.replace("/", "%2F"),
         data=data, method="POST", headers={"Authorization": "Bearer " + token(),
@@ -273,22 +278,100 @@ def step_add_layer():
     print("archive=%s size=%d" % (out_path, os.path.getsize(out_path)))
 
 
+def step_append_layer(layer_path=LAYER, out_path=ARCHIVE_V3,
+                      comment="pwnbox toolchain update"):
+    """把已导出的 layer.tar.gz 追加到当前 pwnbox/pwn:ubuntu24 之上。
+
+    与 step_add_layer 不同，层内容来自 guest 导出的 tar.gz（而不是
+    .tmp-overlay 目录），用于在现有镜像上叠加新装的工具链，保留
+    镜像已有的全部层（不会像 --build-archive 那样丢层）。
+    产物写到 pwnbox-pwn-ubuntu24.v3.oci.tar。
+    """
+    if not os.path.exists(layer_path):
+        sys.exit("missing layer: " + layer_path)
+    manifest_path = os.path.join(IMAGES, "manifests", "pwnbox", "pwn", "ubuntu24.json")
+    if not os.path.exists(manifest_path):
+        sys.exit("image not found in local store: " + manifest_path)
+    manifest = json.load(open(manifest_path))
+    cfg_digest = manifest["config"]["digest"].split(":", 1)[1]
+    cfg = json.load(open(os.path.join(BLOBS, cfg_digest)))
+
+    blob_sha, blob_sz = sha_file(layer_path)
+    raw = hashlib.sha256()
+    with open(layer_path, "rb") as f:
+        g = gzip.GzipFile(fileobj=f, mode="rb")
+        while True:
+            c = g.read(1 << 20)
+            if not c:
+                break
+            raw.update(c)
+    diff_id = "sha256:" + raw.hexdigest()
+    print("layer: diff_id=%s blob=%s size=%d" % (diff_id[:16], blob_sha[:16], blob_sz))
+
+    cfg["rootfs"]["diff_ids"] = list(cfg["rootfs"]["diff_ids"]) + [diff_id]
+    hist = list(cfg.get("history", []))
+    hist.append({"created": "2026-12-23T00:00:00Z", "created_by": "pwnbox toolchain update",
+                 "comment": comment})
+    cfg["history"] = hist
+    cfg_bytes = json.dumps(cfg, separators=(",", ":")).encode()
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+
+    layers = list(manifest["layers"]) + [
+        {"mediaType": MT_LAYER, "digest": "sha256:" + blob_sha, "size": blob_sz}
+    ]
+    new_manifest = {
+        "schemaVersion": 2, "mediaType": MT_MANIFEST,
+        "config": {"mediaType": MT_CONFIG, "digest": "sha256:" + cfg_sha, "size": len(cfg_bytes)},
+        "layers": layers,
+    }
+    mb = json.dumps(new_manifest, separators=(",", ":")).encode()
+    m_sha = hashlib.sha256(mb).hexdigest()
+
+    with tarfile.open(out_path, "w") as out:
+        def add_bytes(name, data):
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(data)
+            out.addfile(ti, io.BytesIO(data))
+
+        add_bytes("oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+        add_bytes("blobs/sha256/" + cfg_sha, cfg_bytes)
+        add_bytes("blobs/sha256/" + m_sha, mb)
+        out.add(layer_path, arcname="blobs/sha256/" + blob_sha)
+        for desc in manifest["layers"]:
+            d = desc["digest"].split(":", 1)[1]
+            p = os.path.join(BLOBS, d)
+            if not os.path.exists(p):
+                sys.exit("missing base blob: " + p)
+            out.add(p, arcname="blobs/sha256/" + d)
+        index = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+                 "manifests": [{"mediaType": MT_MANIFEST, "digest": "sha256:" + m_sha,
+                                "size": len(mb),
+                                "annotations": {"org.opencontainers.image.ref.name": REF}}]}
+        add_bytes("index.json", json.dumps(index, separators=(",", ":")).encode())
+    print("archive=%s size=%d" % (out_path, os.path.getsize(out_path)))
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--export", action="store_true")
     p.add_argument("--build-archive", action="store_true")
     p.add_argument("--add-layer", action="store_true")
+    p.add_argument("--append-layer", action="store_true")
     p.add_argument("--load", action="store_true")
     p.add_argument("--all", action="store_true")
+    p.add_argument("--snapshot-src", default=SNAPSHOT)
+    p.add_argument("--archive", default=ARCHIVE)
     args = p.parse_args()
     if args.export or args.all:
-        step_export()
+        step_export(args.snapshot_src)
     if args.build_archive or args.all:
         step_build_archive()
     if args.add_layer:
         step_add_layer()
+    if args.append_layer:
+        step_append_layer()
     if args.load or args.all:
-        step_load()
+        step_load(args.archive)
 
 
 if __name__ == "__main__":

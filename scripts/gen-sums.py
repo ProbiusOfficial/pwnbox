@@ -175,6 +175,21 @@ def collect(version, with_context=False):
             raise SystemExit("channel {} 资产 {} 无效：{}".format(
                 channel, asset, exc))
 
+    # image 组件的增量层包也是发布资产（app 用它在本地合成新镜像）。
+    for channel, _app, components in au.manifest_channels(manifest):
+        for node in components or []:
+            inc = (node or {}).get("incremental") if isinstance(node, dict) else None
+            if not isinstance(inc, dict) or not inc.get("asset"):
+                continue
+            layer_name = inc["asset"]
+            layer_path = au.safe_join(paths.RELEASE, layer_name)
+            try:
+                _add(items, layer_name, layer_path, "image-layer", channel,
+                     size=inc.get("size"), digest=inc.get("sha256"))
+            except (OSError, ValueError, TypeError) as exc:
+                raise SystemExit("channel {} 增量资产 {} 无效：{}".format(
+                    channel, layer_name, exc))
+
     # The legacy Windows installer may have no manifest node. Select only the
     # exact current-version name; _add merges a matching bundles.full entry.
     channel_names = {channel for channel, _app, _components

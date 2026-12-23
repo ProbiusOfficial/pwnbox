@@ -282,13 +282,42 @@ def validate_component_platforms(value, platform, label):
         raise PlatformComponentsError(f"{label} 未包含当前平台: {platform}")
 
 
+def validate_image_incremental(value, label):
+    import base64
+    if not isinstance(value, dict):
+        raise PlatformComponentsError(f"{label} 必须是对象")
+    if set(value) != {"from", "asset", "size", "sha256", "diffId", "config", "manifest"}:
+        raise PlatformComponentsError(f"{label} 字段不符合增量元数据 schema")
+    for key in ("from", "asset"):
+        if not isinstance(value.get(key), str) or not value[key].strip():
+            raise PlatformComponentsError(f"{label}.{key} 必须是非空字符串")
+    if "/" in value["asset"] or "\\" in value["asset"]:
+        raise PlatformComponentsError(f"{label}.asset 必须是 basename")
+    validate_size(value.get("size"), f"{label}.size", positive=True)
+    validate_sha256(value.get("sha256"), f"{label}.sha256")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(value.get("diffId") or "")):
+        raise PlatformComponentsError(f"{label}.diffId 格式非法")
+    for key in ("config", "manifest"):
+        raw = value.get(key)
+        if not isinstance(raw, str) or not raw:
+            raise PlatformComponentsError(f"{label}.{key} 必须是非空 base64 字符串")
+        try:
+            base64.b64decode(raw, validate=True)
+        except Exception as exc:
+            raise PlatformComponentsError(f"{label}.{key} 不是合法 base64: {exc}")
+
+
 def validate_standard_component(component, component_id, label):
     if not isinstance(component, dict):
         raise PlatformComponentsError(f"{label} 必须是对象")
-    if set(component) != COMMON_COMPONENT_KEYS:
+    allowed_keys = COMMON_COMPONENT_KEYS | (
+        {"incremental"} if (component_id == "image" and "incremental" in component) else set())
+    if set(component) != allowed_keys:
         raise PlatformComponentsError(
             f"{label} 字段不符合标准组件 schema"
         )
+    if component_id == "image" and "incremental" in component:
+        validate_image_incremental(component.get("incremental"), f"{label}.incremental")
     if component.get("id") != component_id:
         raise PlatformComponentsError(f"{label}.id 必须为 {component_id}")
     validate_version(component.get("version"), f"{label}.version")

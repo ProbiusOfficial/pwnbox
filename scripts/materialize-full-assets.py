@@ -218,8 +218,17 @@ def validate_source_and_license(source, license_data, file_paths, label):
 
 
 def validate_standard_component(component, component_id, label):
-    if not isinstance(component, dict) or set(component) != COMMON_COMPONENT_KEYS:
+    if not isinstance(component, dict):
         raise MaterializeError(f"{label} 字段不符合标准组件 schema")
+    allowed_keys = COMMON_COMPONENT_KEYS | (
+        {"incremental"} if (component_id == "image" and "incremental" in component) else set())
+    if set(component) != allowed_keys:
+        raise MaterializeError(f"{label} 字段不符合标准组件 schema")
+    if component_id == "image" and "incremental" in component:
+        inc = component.get("incremental")
+        if (not isinstance(inc, dict)
+                or set(inc) != {"from", "asset", "size", "sha256", "diffId", "config", "manifest"}):
+            raise MaterializeError(f"{label}.incremental 字段不符合增量元数据 schema")
     if component.get("id") != component_id:
         raise MaterializeError(f"{label}.id 必须为 {component_id}")
     validate_version(component.get("version"), f"{label}.version")

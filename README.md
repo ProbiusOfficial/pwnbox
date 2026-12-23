@@ -88,8 +88,15 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 | `gcc` / `g++` | 已装 `gcc-multilib`，支持 `-m32` 编译 32 位程序 |
 | `ROPgadget` / `ropper` | 全局可用 |
 | `checksec` | 全局可用 |
-| `python3` | Python 3.12 + `pwntools` |
-| 常规工具 | `vim`、`tmux`、`git`、`objdump`、`readelf`、`strings` 等 |
+| `one_gadget` | 全局可用，查找 libc 中的 one-gadget |
+| `seccomp-tools` | 全局可用，`seccomp-tools dump ./pwn` 查看沙箱规则 |
+| `pwninit` | 全局可用，自动配置题目 libc/ld 并生成脚本模板 |
+| `patchelf` | 修改 ELF（切换 libc/ld、`--replace-needed` 等） |
+| `file` | 识别文件类型与 ELF 架构 |
+| `strace` / `ltrace` | 跟踪系统调用与库函数 |
+| `socat` / `nasm` / `upx` | 本地起服务、汇编 shellcode、UPX 脱壳 |
+| `python3` | Python 3.12 + `pwntools`、`pycryptodome`、`LibcSearcher` |
+| 常规工具 | `vim`、`tmux`、`git`、`objdump`、`readelf`、`strings`、`hexdump` 等 |
 
 ---
 
@@ -153,10 +160,10 @@ pwnbox_dbg.attach_proc(p, gdbscript='b *0x401699\nc')
 - 在「镜像」页导入已有的 `.oci.tar` 文件或离线包
 - 国内网盘分流：[夸克网盘](https://pan.quark.cn/s/aa30d0a30ee5)
 
-当前镜像校验值（`pwnbox-pwn-ubuntu24.oci.tar`）：
+当前镜像校验值（`pwnbox-pwn-ubuntu24-r4.oci.tar`）：
 
 ```text
-SHA256  d97c8b717a755aa50f51da9a1531f5b112f2e03d0154d8a52aaa7c84bee22502
+SHA256  c6fa3ceb2c27c16c42be06360ae30ed4a49988b7a319102b6acc124b306b115a
 ```
 
 ---

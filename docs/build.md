@@ -132,6 +132,30 @@ cp scripts/pwnbox_dbg.py .tmp-overlay/opt/pwn-venv/lib/python3.12/site-packages/
 PWNBOX_HOME=/path/to/data python3 scripts/build-pwn-image.py --add-layer
 ```
 
+在运行中的容器里安装新工具后，可把容器可写层（overlayfs upperdir）导出并追加到现有镜像之上（保留原有全部层，不丢工作区 seed 层）：
+
+```bash
+# 1) 确认容器可写层快照号（容器内 `cat /proc/self/mountinfo | grep upperdir`）
+PWNBOX_HOME=/path/to/data python3 scripts/build-pwn-image.py \
+  --export --snapshot-src /var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/<N>/fs
+# 2) 追加为镜像新层并导入（生成 pwnbox-pwn-ubuntu24.v3.oci.tar）
+PWNBOX_HOME=/path/to/data python3 scripts/build-pwn-image.py --append-layer
+PWNBOX_HOME=/path/to/data python3 scripts/build-pwn-image.py \
+  --load --archive pwnbox-pwn-ubuntu24.v3.oci.tar
+```
+
+> 导出默认排除 `/root/workspace`、`/root/workspace-backup-*`、`/tmp`、`/var/cache/apt` 等，避免把做题残留带进镜像。注意：虚拟机内已缓存同名 tag 的旧镜像时，`CreateContainer` 会跳过重新导入（`guest-agent/containerd.go` 的 `imageExists`），需先在 VM 内 `ctr -n default images rm` 删掉旧 tag 才会拉取新镜像。
+
+### 镜像增量层更新（r4 起）
+
+镜像版本更新时，老用户不必重下 598MB 整包：`manifest.json` 的 image 组件带 `incremental` 字段（`from` / 新增层包的 `asset`、`size`、`sha256`、`diffId`，以及 base64 内嵌的新 config / manifest），app 下载增量层包后用本地旧镜像 tar 里的层 blob 合成新 OCI archive 再导入，失败自动回退整包下载。
+
+发版流程（CI）：
+
+1. 本地导出新层（`--append-layer`）后，把新镜像改名为 `pwnbox-pwn-<image_version>.oci.tar`（如 `pwnbox-pwn-ubuntu24-r4.oci.tar`），连同增量层包 `pwnbox-pwn-<image_version>.layer.tar.gz` 上传到**上一版 release** 作为额外资产（不改旧 manifest、不覆盖旧镜像资产），并把两行校验值追加进上一版的 `SHA256SUMS.txt`；
+2. 同步更新 `app/manifest_snapshot.json` 的 image 节点（version / asset / size / sha256 / incremental）与 `scripts/components.json` 的 `image` 版本号；
+3. 推 tag 发版：CI 从上一版 release 读取新镜像与层包，随本次 release 一起发布。
+
 ---
 
 ## 4. 本地打包与 CI 发版
