@@ -509,6 +509,8 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        # 自托管 runner 上 wails 已装在本机 go bin，不走 GitHub 缓存上传。
+        if: ${{ !contains(matrix.runner, 'self-hosted') }}
         with:
           path: ${{ steps.setup_go.outputs.go-bin-path }}
           key: wails-${{ env.WAILS_VERSION }}-go-${{ env.GO_VERSION }}-${{ runner.os }}-${{ runner.arch }}
