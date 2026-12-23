@@ -496,7 +496,8 @@ jobs:
           - arch: amd64
             runner: macos-15-intel
           - arch: arm64
-            runner: macos-latest
+            # 仓库自托管 macOS arm64 runner（GitHub 托管 arm64 容量不足时会长期排队）；不可用时改回 macos-latest。
+            runner: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
