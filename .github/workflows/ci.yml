@@ -58,7 +58,8 @@ jobs:
             app_tags: desktop,production,webkit2_41
             cache_scope: native-linux-amd64
           - contract: macOS (native host + both app architectures)
-            runner: macos-latest
+            # 仓库自托管 macOS arm64 runner（GitHub 托管 arm64 容量不足时长时间排队/被取消）；不可用时改回 macos-latest。
+            runner: [self-hosted, macOS, ARM64]
             goos: darwin
             goarch: host
             app_mode: wails
