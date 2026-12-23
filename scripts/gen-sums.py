@@ -176,13 +176,27 @@ def collect(version, with_context=False):
                 channel, asset, exc))
 
     # image 组件的增量层包也是发布资产（app 用它在本地合成新镜像）。
+    # 文件优先取 out/release，其次取组件/暂存目录（CI 各步骤清理口径不同）。
+    layer_search_dirs = [
+        paths.RELEASE,
+        os.path.join(paths.OUT, "component-assets"),
+        os.path.join(paths.STAGE, "assets"),
+        paths.COMPONENTS,
+    ]
     for channel, _app, components in au.manifest_channels(manifest):
         for node in components or []:
             inc = (node or {}).get("incremental") if isinstance(node, dict) else None
             if not isinstance(inc, dict) or not inc.get("asset"):
                 continue
             layer_name = inc["asset"]
-            layer_path = au.safe_join(paths.RELEASE, layer_name)
+            layer_path = None
+            for directory in layer_search_dirs:
+                candidate = au.safe_join(directory, layer_name)
+                if candidate and os.path.isfile(candidate):
+                    layer_path = candidate
+                    break
+            if layer_path is None:
+                layer_path = au.safe_join(paths.RELEASE, layer_name)
             try:
                 _add(items, layer_name, layer_path, "image-layer", channel,
                      size=inc.get("size"), digest=inc.get("sha256"))

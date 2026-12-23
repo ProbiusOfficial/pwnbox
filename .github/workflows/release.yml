@@ -1118,6 +1118,9 @@ jobs:
           if new_layer.get("asset"):
               au.atomic_link_or_copy(extra_dir / new_layer["asset"],
                                      Path("out/release") / new_layer["asset"])
+              au.atomic_link_or_copy(extra_dir / new_layer["asset"],
+                                     components_out / new_layer["asset"])
+          print(f"extra assets staged: {[name for name, _size, _digest in extra_assets]}")
           if target_version != previous_version:
               au.atomic_link_or_copy(downloaded["pwnbox.exe"], "out/state/old-pwnbox.exe")
           else:
