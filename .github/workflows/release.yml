@@ -521,9 +521,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p out/component-assets out/platform-meta
-          gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
-            --dir out/component-assets \
-            --pattern "$KERNEL_ASSET" --pattern "$IMAGE_ASSET"
+          # 自托管 runner 可预置资产缓存（PWNBOX_ASSET_CACHE）避免慢速外网下载。
+          if [ -n "${PWNBOX_ASSET_CACHE:-}" ] \
+            && [ -f "$PWNBOX_ASSET_CACHE/$KERNEL_ASSET" ] \
+            && [ -f "$PWNBOX_ASSET_CACHE/$IMAGE_ASSET" ]; then
+            echo "use local asset cache: $PWNBOX_ASSET_CACHE"
+            cp "$PWNBOX_ASSET_CACHE/$KERNEL_ASSET" "$PWNBOX_ASSET_CACHE/$IMAGE_ASSET" out/component-assets/
+          else
+            gh release download "$COMPONENT_SOURCE_TAG" --repo "$GH_REPO" \
+              --dir out/component-assets \
+              --pattern "$KERNEL_ASSET" --pattern "$IMAGE_ASSET"
+          fi
       - name: Download and verify locked native QEMU
         env:
           GH_TOKEN: ${{ github.token }}
@@ -541,8 +549,13 @@ jobs:
           QEMU_COMPONENT_ASSET="$(python -c \
             'import json,sys; print(json.load(open(sys.argv[1]))["archive"]["asset"])' \
             "out/platform-meta/qemu-lock-$platform.json")"
-          gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
-            --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
+          if [ -n "${PWNBOX_ASSET_CACHE:-}" ] && [ -f "$PWNBOX_ASSET_CACHE/$QEMU_COMPONENT_ASSET" ]; then
+            echo "use local asset cache: $PWNBOX_ASSET_CACHE/$QEMU_COMPONENT_ASSET"
+            cp "$PWNBOX_ASSET_CACHE/$QEMU_COMPONENT_ASSET" out/qemu-component-download/
+          else
+            gh release download "$QEMU_COMPONENT_TAG" --repo "$GH_REPO" \
+              --dir out/qemu-component-download --pattern "$QEMU_COMPONENT_ASSET"
+          fi
           python scripts/qemu-component.py extract \
             --archive "out/qemu-component-download/$QEMU_COMPONENT_ASSET" \
             --lock-entry "out/platform-meta/qemu-lock-$platform.json" \
